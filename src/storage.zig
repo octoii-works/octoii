@@ -60,6 +60,7 @@ pub const Control = struct {
 };
 pub const Reason = enum { standalone, manual, automatic, overflow };
 pub const SummaryJob = struct {
+    config_revision: u64 = 0,
     start: u32 = 0,
     end: u32,
     previous: ?[]const u8 = null,
@@ -154,6 +155,7 @@ pub const Entry = struct {
 };
 
 pub const Execution = struct {
+    config_revision: u64 = 0,
     turn: ids.EntryId,
     ticket: ids.Ticket,
     cutoff: ids.EntryId,
@@ -183,6 +185,17 @@ pub const Blob = struct {
 pub const ThreadConfig = struct {
     revision: u64 = 0,
     model: ?model.ModelRef = null,
+    reasoning: ?model.Reasoning = null,
+    reserve_tokens: ?u32 = null,
+    keep_recent_tokens: ?u32 = null,
+
+    pub fn empty(self: ThreadConfig) bool {
+        return self.model == null and self.reasoning == null and self.reserve_tokens == null and self.keep_recent_tokens == null;
+    }
+
+    pub fn options(self: ThreadConfig, base: model.ModelOptions) model.ModelOptions {
+        return .{ .reasoning = self.reasoning orelse base.reasoning, .max_output_tokens = base.max_output_tokens };
+    }
 };
 
 pub const State = struct {

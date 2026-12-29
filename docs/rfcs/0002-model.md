@@ -123,6 +123,8 @@ Provider 将下列 ModelEvent 通过 Input.model_event 逐项送回。Thread 可
 | Ended(index, item) | 结束该位置，保留最初分配的调用 ID |
 | Finished(response) | 唯一终态，按位置汇总 Item、完成原因和 Usage |
 
+嵌入协议将块序号写为 block，类型写为 part，默认块号为 0。Began 声明首块类型。工具调用以 arguments 和 name 开始，内核立即保留 CallId，参数仅允许块 0。Ended 可附带指定块的完整 snapshot，核对前缀后关闭整个输出位置。Finished 携带完整 content 时，按位置和块号展平核对。参数按解析后的 JSON 值核对，对象键顺序不影响匹配。拒答可作为可见文字交付，不能与工具调用共同派发。
+
 ### 组装规则
 
 1. HTTP 适配器接收字节，Provider 按尝试内序号投递规范化分片。传输序号、输出位置 index 和内容块序号各有用途。一个 Item 可以有多个同类型块，单个参数字符串使用块 0。按位置及块号分别累积，按输出位置和块顺序组装，不能按到达时间拼接不同块。

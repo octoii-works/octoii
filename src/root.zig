@@ -40,6 +40,8 @@ test {
 const thread = @import("thread.zig");
 pub const embedding = @import("embedding.zig");
 pub const Thread = thread.Thread;
+pub const ConfigPatch = thread.ConfigPatch;
+pub const ThreadConfig = @import("storage.zig").ThreadConfig;
 pub const ThreadOptions = thread.Options;
 pub const ThreadStatus = thread.ThreadStatus;
 pub const Prompt = thread.Prompt;
@@ -99,6 +101,7 @@ pub const ShellProgress = @import("env/shell.zig").Progress;
 pub const Provider = @import("model/provider.zig").Provider;
 pub const ProviderDefinition = @import("model.zig").ProviderDefinition;
 pub const ModelDefinition = @import("model.zig").ModelDefinition;
+pub const Reasoning = @import("model.zig").Reasoning;
 pub const ModelOptions = @import("model.zig").ModelOptions;
 pub const ModelError = @import("model.zig").ModelError;
 pub const RetryPolicy = @import("model.zig").RetryPolicy;

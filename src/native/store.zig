@@ -635,6 +635,131 @@ pub const DiskStore = struct {
         if (offset != 0 and (try file.readPositionalAll(self.io, &prev, offset - 1) != 1 or prev[0] != '\n')) return error.Corrupt;
     }
 
+    pub const GuidanceCursor = struct {
+        thread: ids.ThreadId,
+        revision: u64,
+        before: storage.Location,
+        skip: usize,
+    };
+
+    pub const GuidanceQuery = struct {
+        cursor: ?GuidanceCursor = null,
+        id: ?ids.EntryId = null,
+        limit: usize = 10,
+    };
+
+    pub const GuidancePage = struct {
+        entries: []const storage.Entry = &.{},
+        next: ?GuidanceCursor = null,
+    };
+
+    const Reverse = struct {
+        disk: *DiskStore,
+        head: storage.Position,
+        buf: []u8,
+        before: storage.Location,
+        loaded: u32 = 0,
+
+        fn previous(r: *Reverse) !?[]const u8 {
+            while (true) {
+                if (r.loaded != r.before.segment) {
+                    const file = try r.disk.segment(r.before.segment, false);
+                    defer file.close(r.disk.io);
+                    const len = if (r.before.segment == r.head.segment) r.head.offset else try file.length(r.disk.io);
+                    if (len > r.buf.len or (len == 0 and r.before.segment != r.head.segment)) return error.Corrupt;
+                    if (r.loaded != 0) r.before.offset = len;
+                    if (r.before.offset > len) return error.InvalidCursor;
+                    const data = r.buf[0..@intCast(r.before.offset)];
+                    if (try file.readPositionalAll(r.disk.io, data, 0) != data.len) return error.Corrupt;
+                    r.loaded = r.before.segment;
+                }
+                if (r.before.offset != 0) break;
+                if (r.before.segment == 1) return null;
+                r.before.segment -= 1;
+            }
+            const end: usize = @intCast(r.before.offset - 1);
+            if (r.buf[end] != '\n') return error.Corrupt;
+            const start = if (std.mem.findScalarLast(u8, r.buf[0..end], '\n')) |i| i + 1 else 0;
+            if (end == start or end - start >= codec.max_line) return error.Corrupt;
+            r.before.offset = start;
+            return r.buf[start..end];
+        }
+
+        fn terminal(r: *Reverse, scratch: *std.heap.ArenaAllocator) !?storage.TurnEnd {
+            while (try r.previous()) |bytes| {
+                // The storage writer emits compact JSON. Always verify the
+                // decoded tag, including matches inside nested JSON fields.
+                if (std.mem.find(u8, bytes, "\"type\":\"turn_end\"") == null) continue;
+                _ = scratch.reset(.retain_capacity);
+                const row = try codec.decodeLine(scratch.allocator(), bytes);
+                if (row.data == .turn_end) return row.data.turn_end;
+            }
+            return null;
+        }
+    };
+
+    fn reverse(self: *DiskStore, scratch: Allocator, cursor: ?GuidanceCursor) !?Reverse {
+        try self.checkWriter();
+        const head = (try self.current(scratch) orelse return null).position;
+        var before: storage.Location = .{ .segment = head.segment, .offset = head.offset };
+        if (cursor) |c| {
+            if (c.thread != self.id or c.revision != head.revision or c.before.segment == 0 or before.before(c.before)) return error.InvalidCursor;
+            before = c.before;
+        }
+        return .{ .disk = self, .head = head, .buf = try scratch.alloc(u8, codec.max_segment), .before = before };
+    }
+
+    /// Return the last published terminal disposition, even outside the active window.
+    pub fn latestTurn(self: *DiskStore, gpa: Allocator, arena: Allocator) !?storage.TurnEnd {
+        var temp = std.heap.ArenaAllocator.init(gpa);
+        defer temp.deinit();
+        var reader = try self.reverse(temp.allocator(), null) orelse return null;
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        var end = try reader.terminal(&scratch) orelse return null;
+        end.unprocessed = try arena.dupe(ids.EntryId, end.unprocessed);
+        return end;
+    }
+
+    /// Newest turns first, in original acceptance order within each turn.
+    /// The cursor is valid only for this published revision. Results belong to arena.
+    pub fn unprocessed(self: *DiskStore, gpa: Allocator, arena: Allocator, query: GuidanceQuery) !GuidancePage {
+        if (query.limit == 0 or query.limit > 32 or (query.id != null and query.cursor != null)) return error.InvalidQuery;
+        var temp = std.heap.ArenaAllocator.init(gpa);
+        defer temp.deinit();
+        var reader = try self.reverse(temp.allocator(), query.cursor) orelse return .{};
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        var page: std.ArrayList(storage.Entry) = .empty;
+        var skip = if (query.cursor) |c| c.skip else 0;
+        while (true) {
+            const before = reader.before;
+            const end = try reader.terminal(&scratch) orelse break;
+            const keys = end.unprocessed;
+            if (keys.len == 0) continue;
+            if (skip >= keys.len) return error.InvalidCursor;
+            if (query.id) |id| if (std.mem.findScalar(ids.EntryId, keys, id) == null) continue;
+            const count = @min(keys.len - skip, query.limit - page.items.len);
+            if (count == 0) return .{ .entries = page.items, .next = .{ .thread = self.id, .revision = reader.head.revision, .before = before, .skip = skip } };
+            const base = page.items.len;
+            var i = keys.len;
+            while (i > 0) {
+                i -= 1;
+                const bytes = try reader.previous() orelse return error.Corrupt;
+                if (if (query.id) |id| keys[i] != id else i < skip or i >= skip + count) continue;
+                var row = try codec.decodeLine(arena, bytes);
+                if (row.id != keys[i] or row.id == end.turn or row.turn != end.turn or row.data != .message or row.data.message != .user) return error.Corrupt;
+                row.location = reader.before;
+                try page.append(arena, row);
+            }
+            std.mem.reverse(storage.Entry, page.items[base..]);
+            if (query.id != null) break;
+            if (skip + count < keys.len) return .{ .entries = page.items, .next = .{ .thread = self.id, .revision = reader.head.revision, .before = before, .skip = skip + count } };
+            skip = 0;
+        }
+        return .{ .entries = page.items };
+    }
+
     // Request IDs are rare. Scan only on a cache miss, never at startup.
     fn lookup(self: *DiskStore, a: Allocator, q: storage.Lookup) !?[]const u8 {
         if (q.before.segment == 0 or q.before.segment > q.position.segment or q.before.offset > codec.max_segment or

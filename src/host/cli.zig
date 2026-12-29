@@ -67,7 +67,7 @@ pub fn parse(args: []const Text) !Options {
     return opts;
 }
 
-pub fn safe(a: A, bytes: Text) !Text {
+pub fn safe(a: A, bytes: Text) ![]u8 {
     var text: std.ArrayList(u8) = .empty;
     for (bytes) |byte| if ((byte >= 32 and byte != 127) or byte == '\n' or byte == '\t') {
         try text.append(a, byte);

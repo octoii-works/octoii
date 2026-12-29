@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 pub const Change = struct {
     timestamp: u64,
     binding: ?model.Binding = null,
+    inherited_options: ?model.ModelOptions = null,
     config: ?storage.ThreadConfig = null,
     imports: []const storage.outputs.Import = &.{},
     attachments: []const storage.Attachment = &.{},

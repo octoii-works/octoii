@@ -280,6 +280,38 @@ async function run(host, mode, durable, change, expected) {
   return { trace, file, calls, restoreMs };
 }
 
+async function configuredStream(host) {
+  await host.send(encode({ options: { id, model: "demo/one", modelOptions: { reasoning: "low" } } }));
+  const trace = [];
+  const step = async input => {
+    const result = await host.send(encode({ input }));
+    assert.equal(result.error, undefined, input.type);
+    trace.push(result.outputs);
+    return result.outputs;
+  };
+  const first = (await step(prompt)).at(-1).effect;
+  assert.equal(first.configRevision, "0");
+  const event = data => step({ type: "model_event", timestamp: 3, ticket: first.ticket, data });
+  await event({ type: "began", index: 0, part: "text" });
+  const update = await event({ type: "delta", index: 0, block: 1, part: "text", text: "B" });
+  assert.equal(update[0].event.delta.block, 1);
+  const saved = await step({ type: "configure", timestamp: 4, reasoning: "high", reserveTokens: 2000, keepRecentTokens: 0 });
+  assert.deepEqual(saved[0].event.entries, []);
+  await step({ ...prompt, requestId: "two", timestamp: 5 });
+  await event({ type: "ended", index: 0, block: 0, part: "text", snapshot: "A" });
+  const next = (await event({ type: "finished", content: [text("A"), text("B")] })).at(-1).effect;
+  assert.equal(next.options.reasoning, "high");
+  assert.equal(next.configRevision, "1");
+  assert.deepEqual(next.items[1].content, [text("A"), text("B")]);
+  await step({ type: "configure", timestamp: 6, clear: ["reasoning", "reserveTokens", "keepRecentTokens"] });
+  await step({ type: "model_event", timestamp: 7, ticket: next.ticket, data: { type: "finished", content: [text("ok")] } });
+  const last = (await step({ ...prompt, requestId: "three", timestamp: 8 })).at(-1).effect;
+  assert.equal(last.configRevision, "2");
+  assert.equal(last.options.reasoning, "low");
+  await host.send("");
+  return trace;
+}
+
 async function environment(host) {
   await host.send(encode({ options: { id, model: "demo/one" } }));
   const step = input => host.send(encode({ input }));
@@ -344,6 +376,8 @@ const hosts = [subprocess(native, true), subprocess(c, false), await reactor(was
 try {
   assert.deepEqual(await bounds(hosts[1]), await bounds(hosts[2]));
   assert.deepEqual(await environment(hosts[1]), await environment(hosts[2]));
+  const configured = await configuredStream(hosts[0]);
+  for (const host of hosts.slice(1)) assert.deepEqual(await configuredStream(host), configured);
   const times = [];
   const tasks = [["chat", false, original, original]];
   for (const mode of ["direct", "script"]) {
@@ -359,7 +393,7 @@ try {
   times.sort((a, b) => a - b);
   const mid = Math.floor(times.length / 2);
   const median = times.length % 2 ? times[mid] : (times[mid - 1] + times[mid]) / 2;
-  console.log("PASS", tasks.length, "matching Zig, C and WASI traces. WASI restore median ms", median.toFixed(2));
+  console.log("PASS", tasks.length + 1, "matching Zig, C and WASI traces. WASI restore median ms", median.toFixed(2));
 } finally {
   await Promise.all(hosts.map(h => h.finish()));
 }

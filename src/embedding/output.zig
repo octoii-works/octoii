@@ -21,7 +21,10 @@ const Encoder = struct {
             const item = @field(data, key);
             if (@typeInfo(T) != .optional or item != null) {
                 try self.out.objectField(comptime wire.key(key));
-                try self.value(item);
+                if (comptime std.mem.eql(u8, key, "config_revision")) {
+                    var digits: [20]u8 = undefined;
+                    try self.out.write(try std.fmt.bufPrint(&digits, "{d}", .{item}));
+                } else try self.value(item);
             }
         }
     }

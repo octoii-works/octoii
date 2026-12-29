@@ -93,6 +93,8 @@ State.config 只保存当前 Thread 的显式选择和 revision（u64，递增�
 }
 ```
 
+对话请求及摘要任务分别在 execution.configRevision 和 execution.summary.configRevision 固定配置版本，按十进制字符串编码。该值不得超过 State.config.revision。恢复、重试或续接原摘要分块沿用冻结版本。下一次逻辑请求才使用新的版本。
+
 仅配置变化时，用一次 Commit 原子替换 State.config 和受影响的执行状态。position.revision 和 config.revision 各递增一次，历史末端和摘要位置不变，committed.entries 为空。普通提交只推进提交版本。重投同一候选不重复计数。配置没有独立的变更日志，无法按历史位置查询旧偏好。在途请求从已冻结的 Execution 恢复，不能用新偏好重建旧尝试。
 
 ### Entry
@@ -122,6 +124,8 @@ entries 可以为空，一次 Commit 可发布多行。四种 Entry 共用 id、
 ### Turn 终态
 
 每个已受理的 Turn 恰好追加一条 turn_end，与最后的消息或处置及 execution=null 一起发布。turn 引用启动用户消息的 EntryId，终态记录另分配自己的 EntryId。status 为 completed、failed 或 cancelled。失败或取消时，在 turn_end 前追加尚未注入的指导，按受理顺序将这些用户 EntryId 写入 unprocessed，空时可省略。失败时可附脱敏的 errorMessage。waiting、单次请求失败、工具结束、压缩和追加指导都不单独结束 Turn。
+
+原生 DiskStore.latestTurn 返回最近一次已发布的轮次处置。DiskStore.unprocessed 从指定版本的已确认段末回查，按轮次从新到旧、轮内按受理顺序分页。游标绑定 ThreadId 和 Position.revision，跨版本使用须重新查询。单条查询必须先确认 ID 位于 turn_end.unprocessed，再校验消息所属轮次和角色，不允许按任意用户消息 ID 回显内容。
 
 按需从历史末端向前查询本线程的 turn_end，最近终态和未处理输入的查询可越过摘要切点。execution=null 只表达空闲，不能据此推断成功。正在执行的输入归属保存在 Execution，结束后按 turn_end 查找。turn_end 不汇总额外用量。
 

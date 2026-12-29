@@ -140,7 +140,11 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
                                 calls[declared] = call;
                                 declared += 1;
                             };
-                            if (m.assistant.stop_reason != if (declared != 0) @as(@TypeOf(m.assistant.stop_reason), .tool_calls) else .stop) return error.Corrupt;
+                            switch (m.assistant.stop_reason) {
+                                .stop, .refusal => if (declared != 0) return error.Corrupt,
+                                .tool_calls => if (declared == 0) return error.Corrupt,
+                                .length => return error.Corrupt,
+                            }
                         } else if (m == .tool_result) {
                             if (paired >= declared or calls[paired].id != m.tool_result.call_id or
                                 !std.mem.eql(u8, calls[paired].name, m.tool_result.name)) return error.Corrupt;

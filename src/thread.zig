@@ -53,8 +53,43 @@ pub const Options = struct {
 const input_data = @import("thread/prompt.zig");
 pub const Prompt = input_data.Prompt;
 
+pub const ConfigPatch = struct {
+    timestamp: u64,
+    binding: ?model.Binding = null,
+    inherit: bool = false,
+    reasoning: ?model.Reasoning = null,
+    reserve_tokens: ?u32 = null,
+    keep_recent_tokens: ?u32 = null,
+    clear: []const Field = &.{},
+    pub const Field = enum { reasoning, reserveTokens, keepRecentTokens };
+
+    fn apply(patch: ConfigPatch, current: storage.ThreadConfig) !storage.ThreadConfig {
+        if (patch.inherit and patch.binding == null) return error.InvalidConfig;
+        var result = current;
+        if (patch.clear.len > std.EnumSet(Field).len) return error.InvalidConfig;
+        var fields = std.EnumSet(Field).empty;
+        for (patch.clear) |key| {
+            if (fields.contains(key)) return error.InvalidConfig;
+            fields.insert(key);
+        }
+        var changed = patch.binding != null;
+        inline for (.{ "reasoning", "reserve_tokens", "keep_recent_tokens" }) |key| {
+            const clear = fields.contains(@field(Field, wire.key(key)));
+            const value = @field(patch, key);
+            if (clear and value != null) return error.InvalidConfig;
+            if (clear or value != null) {
+                @field(result, key) = value;
+                changed = true;
+            }
+        }
+        if (!changed or result.reserve_tokens == 0) return error.InvalidConfig;
+        result.revision = try std.math.add(u64, current.revision, 1);
+        return result;
+    }
+};
+
 pub const Input = union(enum) {
-    select_model: struct { timestamp: u64, binding: model.Binding, inherit: bool = false },
+    configure: ConfigPatch,
     wake: struct { ticket: Ticket, timestamp: u64 },
     loaded: storage.Loaded,
     committed: storage.Receipt,
@@ -74,6 +109,7 @@ pub const Output = union(enum) { event: event.Event, effect: Effect };
 pub const ThreadStatus = enum { idle, running, waiting };
 
 const Active = struct {
+    config_revision: u64,
     model: model.ModelRef,
     source: ?[]const u8,
     turn: ids.EntryId,
@@ -101,6 +137,9 @@ pub const Thread = struct {
     instructions: []const u8,
     source: ?[]const u8,
     model_options: model.ModelOptions,
+    inherited_options: model.ModelOptions,
+    inherited_reserve: u32,
+    inherited_keep: u32,
     limits: schedule.Limits,
     control: storage.Control = .{},
     config: storage.ThreadConfig = .{},
@@ -197,6 +236,9 @@ pub const Thread = struct {
             .gpa = gpa,
             .source = bound.source,
             .model_options = options.model_options,
+            .inherited_options = options.model_options,
+            .inherited_reserve = options.reserve_tokens,
+            .inherited_keep = options.keep_recent_tokens,
             .images = options.images,
             .compaction_model = try cloneCompaction(a, options.compaction_model),
             .limits = .{ .context_window = options.context_window, .reserve_tokens = options.reserve_tokens, .keep_recent_tokens = options.keep_recent_tokens },
@@ -346,6 +388,12 @@ pub const Thread = struct {
         self.images = next.images;
     }
 
+    fn applyPreferences(self: *Thread) void {
+        self.model_options = self.config.options(self.inherited_options);
+        self.limits.reserve_tokens = self.config.reserve_tokens orelse self.inherited_reserve;
+        self.limits.keep_recent_tokens = self.config.keep_recent_tokens orelse self.inherited_keep;
+    }
+
     const restore_ticket: Ticket = .{ .id = @fromBackingInt(1) };
 
     fn restoreInput(self: *Thread, input: Input) ![]const Output {
@@ -379,8 +427,10 @@ pub const Thread = struct {
         if (self.after_restore) |next| {
             const a = fresh.owners.items[0].allocator();
             fresh.bind(try next.conversation.clone(a));
+            fresh.inherited_options = next.conversation.options;
             fresh.compaction_model = try cloneCompaction(a, next.compaction);
         }
+        fresh.applyPreferences();
         const summarizing = fresh.summary != null;
         const preparing = fresh.preparing != null;
         if (summarizing) {
@@ -412,7 +462,7 @@ pub const Thread = struct {
         } else if (preparing) {
             _ = try fresh.continuePreparation(timestamp, .start);
         } else if (active) |ex| {
-            fresh.active = .{ .model = ex.model, .source = ex.source, .turn = ex.turn, .ticket = ex.ticket, .retry_at = ex.retry_at, .policy = ex.retry_policy, .options = ex.options };
+            fresh.active = .{ .config_revision = ex.config_revision, .model = ex.model, .source = ex.source, .turn = ex.turn, .ticket = ex.ticket, .retry_at = ex.retry_at, .policy = ex.retry_policy, .options = ex.options };
             fresh.loading = timestamp;
             if (ex.tool != null or ex.reads != null) {
                 fresh.active.?.tool = ex.tool;
@@ -500,17 +550,20 @@ pub const Thread = struct {
             self.lookup = null;
             return out;
         }
-        if (input == .select_model) {
+        if (input == .configure) {
             if (self.initial != null or self.pump != null) return error.Busy;
-            const selection = input.select_model;
+            const selection = input.configure;
             var arena = Arena.init(self.gpa);
             errdefer arena.deinit();
-            const binding = try selection.binding.clone(arena.allocator());
-            const config: storage.ThreadConfig = .{
-                .model = if (selection.inherit) null else binding.ref,
-                .revision = try std.math.add(u64, self.config.revision, 1),
-            };
-            return self.submit(&arena, self.sequence, .{ .timestamp = selection.timestamp, .binding = binding, .config = config });
+            var config = try selection.apply(self.config);
+            var binding = try (selection.binding orelse self.conversationBinding()).clone(arena.allocator());
+            if (selection.binding != null) config.model = if (selection.inherit) null else binding.ref;
+            const defaults = if (selection.binding) |target| target.options else self.inherited_options;
+            binding.options = config.options(defaults);
+            if (binding.options.max_output_tokens) |cap| {
+                if (binding.context_window) |size| if (cap >= size) return error.InvalidLimits;
+            }
+            return self.submit(&arena, self.sequence, .{ .timestamp = selection.timestamp, .binding = binding, .inherited_options = defaults, .config = config });
         }
         if (self.preparing) |turn| {
             switch (input) {
@@ -558,7 +611,7 @@ pub const Thread = struct {
             else => parent,
         };
         switch (input) {
-            .select_model => unreachable,
+            .configure => unreachable,
             .compact => |c| return self.compact(c.timestamp, c.keep_recent_tokens),
             .cancel_compaction => return &.{},
             .discovered => |response| {
@@ -630,7 +683,7 @@ pub const Thread = struct {
         var seq = parent.sequence;
         var imports: storage.outputs.Imports = .empty;
         var config = parent.config;
-        config.revision = @intFromBool(config.model != null);
+        config.revision = @intFromBool(!config.empty());
         if (config.model) |ref| config.model = try ref.clone(a);
         var rows: std.ArrayList(Entry) = .empty;
         var text: ?[]const u8 = null;
@@ -693,17 +746,17 @@ pub const Thread = struct {
             .model_event => |event_| {
                 if (job.retry_at != null or !std.meta.eql(event_.ticket, job.ticket)) return &.{};
                 switch (event_.data) {
-                    .began => |part| self.summary_stream.begin(self.gpa, part) catch |err| switch (err) {
+                    .began => |part| self.summary_stream.begin(self.gpa, part, null) catch |err| switch (err) {
                         error.InvalidStream => return self.endSummary(event_.timestamp, .failed, null),
                         else => return err,
                     },
                     inline .delta, .ended => |part| {
-                        _ = self.summary_stream.append(self.gpa, part.index, part.part, if (event_.data == .delta) event_.data.delta.text else event_.data.ended.snapshot, event_.data == .ended) catch |err| switch (err) {
+                        _ = self.summary_stream.append(self.gpa, part.index, part.block, part.part, if (event_.data == .delta) event_.data.delta.text else event_.data.ended.snapshot, event_.data == .ended) catch |err| switch (err) {
                             error.InvalidStream => return self.endSummary(event_.timestamp, .failed, null),
                             else => return err,
                         };
                     },
-                    .finished => |response| return self.endSummary(event_.timestamp, if (response.status == .completed and response.failure == null and !response.refused) .completed else .failed, response),
+                    .finished => |response| return self.endSummary(event_.timestamp, if (response.status == .completed and response.failure == null and !response.refused and !self.summary_stream.refused) .completed else .failed, response),
                 }
             },
             .prompt => |p| return self.prompt(p, null, false),
@@ -1021,7 +1074,10 @@ pub const Thread = struct {
             };
         }
         if (change.summary) |*job| {
-            if (self.summary == null) job.retry_policy = self.retry_policy;
+            if (self.summary == null) {
+                job.retry_policy = self.retry_policy;
+                job.config_revision = self.config.revision;
+            }
             if (job.retry_at == null) change.chunk_items = try schedule.chunkItems(self, owner.allocator(), job.*, change.items);
         }
         try self.entries.ensureUnusedCapacity(self.gpa, change.entries.len);
@@ -1143,6 +1199,7 @@ pub const Thread = struct {
                 .turn = self.currentTurn() orelse change.entries[0].id,
                 .binding = self.catalog.binding,
                 .cutoff = cutoff,
+                .config_revision = if (change.resuming) self.active.?.config_revision else self.config.revision,
                 .retry_policy = if (change.resuming) self.active.?.policy else self.retry_policy,
                 .options = if (change.resuming) self.active.?.options else self.model_options,
                 .source = if (change.resuming) self.active.?.source else self.source,
@@ -1185,7 +1242,7 @@ pub const Thread = struct {
 
     fn activeSnapshot(self: *const Thread) storage.Execution {
         const active = self.active.?;
-        return .{ .ticket = active.ticket, .turn = active.turn, .model = active.model, .binding = self.catalog.binding, .tool = active.tool, .reads = active.reads, .cancelling = active.cancelling(), .cutoff = if (active.provisional) |row| row.id else self.requestCutoff(), .source = active.source, .options = active.options, .retry_policy = active.policy, .retry_at = active.retry_at, .steering = self.steering.items };
+        return .{ .config_revision = active.config_revision, .ticket = active.ticket, .turn = active.turn, .model = active.model, .binding = self.catalog.binding, .tool = active.tool, .reads = active.reads, .cancelling = active.cancelling(), .cutoff = if (active.provisional) |row| row.id else self.requestCutoff(), .source = active.source, .options = active.options, .retry_policy = active.policy, .retry_at = active.retry_at, .steering = self.steering.items };
     }
 
     fn retryCommit(self: *Thread) ![]const Output {
@@ -1289,6 +1346,8 @@ pub const Thread = struct {
         if (self.active) |*active| active.provisional = null;
         self.config = state.config;
         if (change.binding) |binding| self.bind(binding);
+        if (change.inherited_options) |options| self.inherited_options = options;
+        if (change.config != null) self.applyPreferences();
         if (change.config != null and change.window == null) self.summary = state.summary;
         if (self.vm.machine) |m| {
             if (change.end != null or change.next != null or (change.tool != null and (change.tool.?.script == null or change.tool.?.ticket.id != m.parent or change.tool.?.cancelling or change.tool.?.script.?.stopping))) self.vm.reset(self.gpa);
@@ -1381,6 +1440,7 @@ pub const Thread = struct {
             }
             self.outputs[i] = .{ .effect = .{ .model = .{
                 .purpose = .summary,
+                .config_revision = job.config_revision,
                 .ticket = job.ticket,
                 .model = job.binding.ref,
                 .source = job.binding.source,
@@ -1442,6 +1502,7 @@ pub const Thread = struct {
             return self.outputs[0 .. i + 1];
         }
         const turn = self.currentTurn() orelse change.entries[0].id;
+        const revision = if (change.resuming) self.active.?.config_revision else self.config.revision;
         const ref = if (change.resuming) self.active.?.model else self.model;
         const source = if (change.resuming) self.active.?.source else self.source;
         const policy = if (change.resuming) self.active.?.policy else self.retry_policy;
@@ -1467,7 +1528,7 @@ pub const Thread = struct {
             self.outputs[i + 1] = .{ .event = .{ .turn_start = turn } };
             i += 2;
         }
-        if (change.next) |ticket| self.active = .{ .model = ref, .source = source, .turn = turn, .ticket = ticket, .retry_at = change.retry_at, .policy = policy, .options = options };
+        if (change.next) |ticket| self.active = .{ .config_revision = revision, .model = ref, .source = source, .turn = turn, .ticket = ticket, .retry_at = change.retry_at, .policy = policy, .options = options };
         if (change.retry_at) |due| {
             const next = change.next.?;
             self.outputs[i] = .{ .event = .{ .retry_start = .{ .ticket = next, .due_ms = due } } };
@@ -1506,6 +1567,7 @@ pub const Thread = struct {
         self.outputs[index + 1] = .{ .effect = .{ .model = .{
             .ticket = ticket,
             .model = self.active.?.model,
+            .config_revision = self.active.?.config_revision,
             .instructions = self.system.rendered orelse self.instructions,
             .items = self.context.items,
             .measured_after = self.measuredFor(self.active.?.model),
@@ -1533,19 +1595,20 @@ pub const Thread = struct {
             .began => |begin| {
                 var seq = self.sequence;
                 const id = active.assistant orelse try seq.take(ids.EntryId);
-                try active.response.begin(self.gpa, begin);
-                if (active.assistant != null) return &.{};
+                const call_id = if (begin.part == .arguments) try seq.take(ids.CallId) else null;
+                try active.response.begin(self.gpa, begin, call_id);
                 self.sequence = seq;
+                if (active.assistant != null) return &.{};
                 active.assistant = id;
                 return self.one(.{ .message_start = .{ .id = id, .ticket = e.ticket, .role = .assistant } });
             },
             inline .delta, .ended => |data| {
-                const bytes = try active.response.append(self.gpa, data.index, data.part, if (e.data == .delta) e.data.delta.text else e.data.ended.snapshot, e.data == .ended);
-                if (bytes.len == 0) return &.{};
+                const bytes = try active.response.append(self.gpa, data.index, data.block, data.part, if (e.data == .delta) e.data.delta.text else e.data.ended.snapshot, e.data == .ended);
+                if (bytes.len == 0 or data.part == .arguments) return &.{};
                 return self.one(.{ .message_update = .{
                     .id = active.assistant.?,
                     .ticket = e.ticket,
-                    .delta = .{ .index = data.index, .part = data.part, .text = bytes },
+                    .delta = .{ .index = data.index, .block = data.block, .part = data.part, .text = bytes },
                 } });
             },
             .finished => |response| {
@@ -1612,11 +1675,11 @@ pub const Thread = struct {
             for (content) |block| if (block == .tool_call) {
                 calls += 1;
             };
-            if (calls > 32 or (response.?.refused and calls != 0)) return error.InvalidStream;
+            if (calls > 32 or ((response.?.refused or active.response.refused) and calls != 0)) return error.InvalidStream;
             const assistant: msg.Message = .{ .assistant = .{
                 .model = active.model,
                 .content = content,
-                .stop_reason = if (calls != 0) .tool_calls else .stop,
+                .stop_reason = if (calls != 0) .tool_calls else if (response.?.refused or active.response.refused) .refusal else .stop,
                 .usage = usage,
             } };
             _ = try wire.encodedSize(assistant);

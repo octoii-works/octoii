@@ -103,6 +103,7 @@ const Session = struct {
     next_compaction: ?oct.ModelBinding,
     tools_enabled: bool,
     thread: oct.Thread,
+    guidance_cursor: ?oct.DiskStore.GuidanceCursor,
     driver: oct.NativeDriver,
     config: cfg.Config,
     mcp: oct.McpClient,
@@ -145,16 +146,37 @@ const Session = struct {
         return http.interface();
     }
 
+    fn supportsReasoning(choice: cfg.Choice) bool {
+        return choice.def.reasoning and (choice.def.protocol orelse choice.provider.protocol) != .messages;
+    }
+
+    fn reasoning(self: *Session, a: A, arg: Text) !void {
+        const io = self.app.init.io;
+        const choice = try self.config.lookup(self.thread.model);
+        if (arg.len == 0) {
+            if (!supportsReasoning(choice)) return cli.write(io, "This model does not support reasoning selection.\n");
+            const level = if (self.thread.model_options.reasoning) |value| @tagName(value) else "model default";
+            const inherited = self.thread.config.reasoning == null;
+            return cli.write(io, try std.fmt.allocPrint(a, "Reasoning {s}{s}\nLevels  off minimal low medium high xhigh max default\n", .{ level, if (inherited) " (inherited)" else "" }));
+        }
+        const clear = eq(u8, arg, "default");
+        if (!clear and !supportsReasoning(choice)) return error.UnsupportedReasoning;
+        const level = if (clear) null else std.meta.stringToEnum(oct.Reasoning, arg) orelse return error.InvalidReasoning;
+        try self.driver.configure(&self.thread, .{ .timestamp = now(io), .reasoning = level, .clear = if (clear) &.{.reasoning} else &.{} });
+        try cli.write(io, if (clear) "Reasoning preference cleared.\n" else "Reasoning preference saved.\n");
+    }
+
     fn selectModel(ctx: *anyopaque, name: Text) !void {
         const self: *Session = @ptrCast(@alignCast(ctx));
         const inherit = eq(u8, name, "default");
         const choice = try self.config.select(if (inherit) null else name);
+        if (self.thread.config.reasoning != null and !supportsReasoning(choice)) return error.UnsupportedReasoning;
         if (choice.def.tools != self.tools_enabled) return error.ToolSetMismatch;
         var scratch = std.heap.ArenaAllocator.init(self.app.init.gpa);
         defer scratch.deinit();
         const a = scratch.allocator();
         _ = try resolve(self, a, choice.ref);
-        try self.driver.selectModel(&self.thread, .{
+        try self.driver.configure(&self.thread, .{
             .timestamp = now(self.app.init.io),
             .binding = try self.binding(a, choice),
             .inherit = inherit,
@@ -237,6 +259,7 @@ const Session = struct {
         const io = app.init.io;
         const gpa = app.init.gpa;
         self.app = app;
+        self.guidance_cursor = null;
         self.arena = .init(gpa);
         errdefer self.arena.deinit();
         self.images = .init(gpa);
@@ -265,6 +288,7 @@ const Session = struct {
             gpa.destroy(self.disk);
         };
         var preference: ?oct.ModelRef = inherited;
+        var preferred_reasoning: ?oct.Reasoning = null;
         var frozen: ?oct.ModelRef = null;
         var frozen_summary: ?oct.ModelBinding = null;
         if (resuming) {
@@ -273,6 +297,7 @@ const Session = struct {
             const state = try oct.decodeState(a, try self.disk.dir.readFileAlloc(io, "state.json", a, .limited(6 * 1024 * 1024)));
             if (state.id != id) return error.WrongThread;
             preference = state.config.model;
+            preferred_reasoning = state.config.reasoning;
             if (state.execution) |ex| {
                 if (!ex.cancelling) frozen = ex.model;
             } else if (state.summary) |job| {
@@ -283,8 +308,9 @@ const Session = struct {
             }
         }
         const selected = if (app.options.model == null and preference != null) try config.find(preference.?) else try config.select(app.options.model);
+        if (preferred_reasoning != null and !supportsReasoning(selected)) return error.UnsupportedReasoning;
         self.next_binding = try self.binding(a, selected);
-        const choice = if (frozen) |ref| try config.find(ref) else selected;
+        const choice = if (frozen) |ref| try config.lookup(ref) else selected;
         if (choice.def.tools != selected.def.tools) return error.ToolSetMismatch;
         const conversation = try self.binding(a, choice);
         self.tools_enabled = choice.def.tools;
@@ -374,6 +400,40 @@ const Session = struct {
         }
         self.images.deinit();
         self.arena.deinit();
+    }
+
+    fn showUnprocessed(self: *Session, a: A, arg: Text) !void {
+        const io = self.app.init.io;
+        const next = eq(u8, arg, "next");
+        if (next and self.guidance_cursor == null) return cli.write(io, "No more guidance. Run /unprocessed to start again.\n");
+        const id = if (arg.len == 0 or next) null else oct.EntryId.parse(arg) catch return cli.write(io, "Usage: /unprocessed [next|ID]\n");
+        const page = self.disk.unprocessed(self.app.init.gpa, a, .{ .cursor = if (next) self.guidance_cursor else null, .id = id }) catch |err| switch (err) {
+            error.InvalidCursor => return cli.write(io, "History changed. Run /unprocessed again.\n"),
+            else => return err,
+        };
+        if (id == null) self.guidance_cursor = page.next;
+        if (page.entries.len == 0) return cli.write(io, "No unprocessed guidance found.\n");
+        for (page.entries) |row| {
+            try cli.write(io, try std.fmt.allocPrint(a, "Entry {d}  ", .{@backingInt(row.id)}));
+            var remaining: usize = if (id == null) 160 else limit;
+            for (row.data.message.user.content) |block| {
+                const raw = if (block == .text) block.text.text else "[image]";
+                var n = @min(raw.len, remaining);
+                while (n > 0 and n < raw.len and raw[n] & 0xc0 == 0x80) n -= 1;
+                const clean = try cli.safe(a, raw[0..n]);
+                if (id == null) for (clean) |*b| {
+                    if (b.* == '\n' or b.* == '\t') b.* = ' ';
+                };
+                try cli.write(io, clean);
+                if (n < raw.len) {
+                    try cli.write(io, "...");
+                    break;
+                }
+                remaining -= n;
+            }
+            try cli.write(io, "\n");
+        }
+        if (page.next != null) try cli.write(io, "More guidance: /unprocessed next\n");
     }
 
     fn run(self: *Session, restore: bool, prompt: ?oct.Prompt) !void {
@@ -574,7 +634,7 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
         }
         if (eq(u8, line, "/exit") or eq(u8, line, "/quit")) break;
         if (eq(u8, line, "/help")) {
-            try cli.write(io, "/new  /resume [id]  /fork  /gc  /context  /compact  /model [provider/model|default]  /mcp [reconnect|enable NAME|disable NAME|login NAME|logout NAME]  /login [provider]  /logout [provider]  /reload  /unprocessed  /exit\nEnter sends or steers, Shift+Enter inserts a newline, Esc cancels. Ctrl+C clears first, Ctrl+D exits, Ctrl+O toggles tool details.\n");
+            try cli.write(io, "/new  /resume [id]  /fork  /gc  /context  /compact  /model [provider/model|default]  /reasoning [level|default]  /mcp [reconnect|enable NAME|disable NAME|login NAME|logout NAME]  /login [provider]  /logout [provider]  /reload  /unprocessed [next|ID]  /exit\nEnter sends or steers, Shift+Enter inserts a newline, Esc cancels. Ctrl+C clears first, Ctrl+D exits, Ctrl+O toggles tool details.\n");
             continue;
         }
         var scratch = std.heap.ArenaAllocator.init(init.gpa);
@@ -629,15 +689,17 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
             }
             continue;
         }
-        if (eq(u8, line, "/unprocessed")) {
-            var found = false;
-            for (session.thread.history()) |row| if (row.data == .turn_end) {
-                for (row.data.turn_end.unprocessed) |key| {
-                    found = true;
-                    try cli.write(io, try std.fmt.allocPrint(temp, "Entry {d}\n", .{@backingInt(key)}));
-                }
+        if (eq(u8, line, "/unprocessed") or std.mem.startsWith(u8, line, "/unprocessed ")) {
+            session.showUnprocessed(temp, std.mem.trim(u8, line["/unprocessed".len..], " ")) catch |err| {
+                _ = try report.fail(err);
             };
-            if (!found) try cli.write(io, "No unprocessed guidance in this window.\n");
+            continue;
+        }
+        if (eq(u8, line, "/reasoning") or std.mem.startsWith(u8, line, "/reasoning ")) {
+            session.reasoning(temp, std.mem.trim(u8, line["/reasoning".len..], " ")) catch |err| {
+                if (session.thread.status() != .idle) return err;
+                _ = try report.fail(err);
+            };
             continue;
         }
         if (std.mem.startsWith(u8, line, "/model ")) {
@@ -678,7 +740,7 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
                 _ = try report.fail(err);
                 continue;
             };
-            const out = session.thread.step(.{ .compact = .{ .timestamp = now(io), .keep_recent_tokens = session.config.keep } }) catch |err| switch (err) {
+            const out = session.thread.step(.{ .compact = .{ .timestamp = now(io), .keep_recent_tokens = session.thread.limits.keep_recent_tokens } }) catch |err| switch (err) {
                 error.SummaryStepTooLarge => {
                     _ = try report.fail(err);
                     continue;

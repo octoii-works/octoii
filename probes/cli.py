@@ -590,7 +590,15 @@ def summary_model():
             assert req["model"] == "alternate" and req["reasoning"]["effort"] == "high"
             assert "separate handoff" in str(req["input"]) and "first response" not in str(req["input"])
             assert req["tools"]
+            assert "Reasoning high (inherited)" in prompt("/reasoning")
+            assert "preference saved" in prompt("/reasoning low")
             assert thread in reload_model(None)
+            assert "Reasoning low" in prompt("/reasoning")
+            answers.append("low effort")
+            assert "low effort" in prompt("verify reasoning")
+            assert requests[-1]["reasoning"]["effort"] == "low"
+            assert "preference cleared" in prompt("/reasoning default")
+            assert "Reasoning high (inherited)" in prompt("/reasoning")
             answers.append("inherited")
             assert "History summarized" in prompt("/compact")
             assert requests[-1]["model"] == "alternate" and len(seen) == 1
@@ -949,6 +957,7 @@ def live_input():
         state = json.loads((folder / "state.json").read_text())
         assert state["config"] == {"revision": "2"}
         assert state["execution"]["model"] == "local/alternate"
+        assert state["execution"]["configRevision"] == "1"
         assert "extra guidance" in str(state)
         assert "extra guidance" not in str(requests[-1]["input"])
         held.release.set()
@@ -986,7 +995,38 @@ def live_input():
         assert b"Turn cancelled" in until()
         held.release.set()
         send(b"/unprocessed\n")
-        assert b"Entry " in until()
+        listed = until()
+        key = re.search(rb"Entry ([0-9]+)  keep this", listed)
+        assert key, listed
+        send(b"/unprocessed " + key[1] + b"\n")
+        assert b"keep this" in until()
+        send(b"/unprocessed next\n")
+        assert b"No more guidance" in until()
+
+        answers.append("closed later turn")
+        send(b"follow up\n")
+        assert b"closed later turn" in until()
+        assert "keep this" not in str(requests[-1]["input"])
+        # Compact complete steps until the cancelled turn is outside the active window.
+        for _ in range(6):
+            answers.append("short recap")
+            send(b"/compact\n")
+            assert b"History summarized" in until()
+            assert "keep this" not in str(requests[-1]["input"])
+            log = (folder / "history" / "000001.jsonl").read_bytes()
+            rows = list(map(json.loads, log.splitlines()))
+            cut = rows[-1]["from"]
+            assert cut["segment"] == 1
+            if b"keep this" in log[:int(cut["offset"])]:
+                break
+        else:
+            raise AssertionError("Compaction never covered the unused guidance")
+        assert next(row["status"] for row in reversed(rows) if row["type"] == "turn_end") == "completed"
+        assert b"keep this" not in log[int(cut["offset"]):]
+        send(b"/reload\n")
+        assert b"Thread " in until()
+        send(b"/unprocessed " + key[1] + b"\n")
+        assert b"keep this" in until()
 
         answers.append(429)
         send(b"retry\n")

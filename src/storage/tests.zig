@@ -846,7 +846,7 @@ test "model preferences publish only on confirmation and survive a lost first re
     var th = try init();
     defer th.deinit();
     var name = "selected".*;
-    const first = (try th.step(.{ .select_model = .{
+    const first = (try th.step(.{ .configure = .{
         .binding = .{ .ref = .{ .provider = "example", .id = &name }, .source = "resolved", .context_window = 64000 },
         .timestamp = 44,
     } }))[0].effect.commit;
@@ -868,7 +868,7 @@ test "model preferences publish only on confirmation and survive a lost first re
     try t.expectEqual(0, (try restore(&disk, &fresh)).len);
     try t.expectEqualStrings("selected", fresh.config.model.?.id);
     try t.expectEqual(0, fresh.history().len);
-    const next = (try fresh.step(.{ .select_model = .{
+    const next = (try fresh.step(.{ .configure = .{
         .timestamp = 45,
         .inherit = true,
         .binding = .{ .ref = fresh.model },
@@ -1322,4 +1322,124 @@ test "restart discards only newly staged Store data when the prior state still w
             _ = try restored.dir.statFile(io, &key, .{});
         } else try t.expectError(error.FileNotFound, restored.dir.statFile(io, &key, .{}));
     }
+}
+
+test "configuration patches freeze the in-flight request and survive lost receipts and restart" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.open(io, tmp.dir, id);
+    defer disk.deinit();
+    var owner = std.heap.ArenaAllocator.init(t.allocator);
+    defer owner.deinit();
+    const a = owner.allocator();
+    const opts = @import("../thread.zig").Options{
+        .id = id,
+        .durable = true,
+        .model = .{ .provider = "example", .id = "model" },
+        .model_options = .{ .reasoning = .low, .max_output_tokens = 777 },
+        .context_window = 32000,
+        .reserve_tokens = 2000,
+    };
+    var th = try Thread.init(t.allocator, opts);
+    defer th.deinit();
+    const req = (try ack(&disk, &th, (try prompt(&th, null, "hello"))[0].effect.commit))[4].effect.model;
+    const pos = th.position;
+    try t.expectError(error.InvalidConfig, th.step(.{ .configure = .{ .timestamp = 45, .reasoning = .high, .reserve_tokens = 0 } }));
+    try t.expectError(error.InvalidConfig, th.step(.{ .configure = .{ .timestamp = 45, .clear = &.{.reasoning}, .reasoning = .high } }));
+    try t.expectError(error.InvalidLimits, th.step(.{ .configure = .{ .timestamp = 45, .binding = .{ .ref = th.model, .context_window = 32000, .options = .{ .max_output_tokens = 32000 } } } }));
+    try t.expectEqual(pos, th.position);
+    const c = (try th.step(.{ .configure = .{ .timestamp = 46, .reasoning = .high, .reserve_tokens = 4000, .keep_recent_tokens = 0 } }))[0].effect.commit;
+    try t.expectEqual(0, c.history.len);
+    try t.expectEqual(.low, th.model_options.reasoning.?);
+    const proposed = try s.codec.decodeState(a, c.state);
+    try t.expectEqual(1, proposed.config.revision);
+    try t.expectEqual(0, proposed.execution.?.config_revision);
+    try t.expectEqual(.low, proposed.execution.?.options.reasoning.?);
+    try t.expectEqualStrings(c.state, try s.codec.stateBytes(a, proposed));
+    disk.interrupt = .after_rename;
+    try t.expectError(error.OutcomeUnknown, ack(&disk, &th, c));
+    const applied = try load(&disk, &th, try uncertain(&th, c));
+    try t.expectEqual(0, applied[0].event.committed.entries.len);
+    try t.expectEqual(.high, th.model_options.reasoning.?);
+    try t.expectEqual(pos.offset, th.position.offset);
+    try t.expectEqual(pos.revision + 1, th.position.revision);
+    var fresh = try Thread.init(t.allocator, opts);
+    defer fresh.deinit();
+    const recovery = (try load(&disk, &fresh, (try fresh.restoreWithNext(58, .{
+        .ref = opts.model,
+        .context_window = 32000,
+        .options = .{ .reasoning = .low, .max_output_tokens = 555 },
+    }))[0].effect.load))[0].effect.commit;
+    const retry = (try ack(&disk, &fresh, recovery))[2].effect.model;
+    try t.expectEqual(try req.ticket.retry(), retry.ticket);
+    try t.expectEqual(.low, retry.options.reasoning.?);
+    try t.expectEqual(777, retry.options.max_output_tokens.?);
+    try t.expectEqual(0, retry.config_revision);
+    try t.expectEqual(4000, fresh.limits.reserve_tokens);
+    try t.expectEqual(0, fresh.limits.keep_recent_tokens);
+    _ = try ack(&disk, &fresh, try answer(&fresh, retry.ticket, "done"));
+    const current = (try ack(&disk, &fresh, (try prompt(&fresh, null, "another"))[0].effect.commit))[4].effect.model;
+    try t.expectEqual(.high, current.options.reasoning.?);
+    try t.expectEqual(555, current.options.max_output_tokens.?);
+    try t.expectEqual(1, current.config_revision);
+    _ = try ack(&disk, &fresh, try answer(&fresh, current.ticket, "done"));
+    const clear = (try fresh.step(.{ .configure = .{ .timestamp = 98, .clear = &.{ .reasoning, .reserveTokens, .keepRecentTokens } } }))[0].effect.commit;
+    _ = try ack(&disk, &fresh, clear);
+    try t.expectEqual(.low, fresh.model_options.reasoning.?);
+    try t.expectEqual(2000, fresh.limits.reserve_tokens);
+    try t.expect(fresh.config.empty());
+    try t.expectEqual(2, fresh.config.revision);
+}
+
+test "unprocessed pages cross segments and compaction without reading unpublished bytes" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.open(io, tmp.dir, id);
+    defer disk.deinit();
+    var owner = std.heap.ArenaAllocator.init(t.allocator);
+    defer owner.deinit();
+    const a = owner.allocator();
+    const older =
+        \\{"id":"1","timestamp":1,"type":"message","turn":"1","message":{"role":"user","content":[{"type":"text","text":"initial"}]}}
+        \\{"id":"3","timestamp":2,"type":"message","turn":"1","message":{"role":"user","content":[{"type":"text","text":"old"}]}}
+        \\{"id":"4","timestamp":3,"type":"turn_end","turn":"1","status":"failed","unprocessed":["3"]}
+        \\
+    ;
+    const newer =
+        \\{"id":"5","timestamp":4,"type":"message","turn":"5","message":{"role":"user","content":[{"type":"text","text":"task"}]}}
+        \\{"id":"8","timestamp":5,"type":"message","turn":"5","message":{"role":"user","content":[{"type":"text","text":"first"}]}}
+        \\{"id":"9","timestamp":6,"type":"message","turn":"5","message":{"role":"user","content":[{"type":"text","text":"second"}]}}
+        \\{"id":"10","timestamp":7,"type":"turn_end","turn":"5","status":"cancelled","unprocessed":["8","9"]}
+        \\
+    ;
+    const marker =
+        \\{"id":"11","timestamp":8,"type":"compaction","summary":"recap","from":{"segment":3,"offset":"0"}}
+        \\
+    ;
+    const unpublished =
+        \\{"id":"12","timestamp":9,"type":"turn_end","turn":"5","status":"completed"}
+        \\
+    ;
+    try disk.history.writeFile(io, .{ .sub_path = "000001.jsonl", .data = older });
+    try disk.history.writeFile(io, .{ .sub_path = "000002.jsonl", .data = newer });
+    try disk.history.writeFile(io, .{ .sub_path = "000003.jsonl", .data = marker ++ unpublished });
+    const state: s.State = .{ .id = id, .position = .{ .segment = 3, .revision = 7, .offset = marker.len }, .next_id = 12, .updated_at = 8, .usage = .{}, .execution = null, .compaction = .{ .segment = 3, .offset = 0 } };
+    try disk.dir.writeFile(io, .{ .sub_path = "state.json", .data = try s.codec.stateBytes(a, state) });
+    try t.expectEqual(.cancelled, (try disk.latestTurn(t.allocator, a)).?.status);
+    var cursor: ?Disk.GuidanceCursor = null;
+    for ([_][]const u8{ "first", "second", "old" }) |expected| {
+        const page = try disk.unprocessed(t.allocator, a, .{ .cursor = cursor, .limit = 1 });
+        try t.expectEqual(1, page.entries.len);
+        try t.expectEqualStrings(expected, page.entries[0].data.message.user.content[0].text.text);
+        cursor = page.next;
+    }
+    try t.expectEqual(null, cursor);
+    const found = try disk.unprocessed(t.allocator, a, .{ .id = @fromBackingInt(3) });
+    try t.expectEqual(1, found.entries[0].location.segment);
+    try t.expectEqual(0, (try disk.unprocessed(t.allocator, a, .{ .id = @fromBackingInt(1) })).entries.len);
+    var stale = (try disk.unprocessed(t.allocator, a, .{ .limit = 2 })).next.?;
+    stale.revision -= 1;
+    try t.expectError(error.InvalidCursor, disk.unprocessed(t.allocator, a, .{ .cursor = stale }));
 }

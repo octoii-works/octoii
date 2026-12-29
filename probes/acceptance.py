@@ -129,6 +129,58 @@ def check(program):
         print("PASS" if ok else "GAP", label, json.dumps(detail, ensure_ascii=True))
 
     env = dict(id="fixture", cwd="/project", writable=True)
+    h = Host(program, modelOptions={"reasoning": "medium", "maxOutputTokens": 900})
+    try:
+        model = h.start()
+        original = h.state
+        invalid = h.step("configure", reasoning="high", clear=["reasoning"])
+        assert invalid == [{"error": 3}] and h.state == original
+        h.lose_receipt = True
+        rows = h.step("configure", reasoning="high", reserveTokens=4000, keepRecentTokens=0)
+        assert find(rows, "committed")["entries"] == []
+        state = json.loads(h.state)
+        assert state["config"] == {"revision": "1", "reasoning": "high", "reserveTokens": 4000, "keepRecentTokens": 0}
+        assert state["execution"]["configRevision"] == "0"
+        h.options["modelOptions"] = {"reasoning": "low", "maxOutputTokens": 500}
+        retry = find(h.restart(), "model")
+        assert retry["configRevision"] == "0" and retry["options"] == model["options"]
+        h.finish(retry, content=[text("ok")])
+        next_model = h.start("next")
+        assert next_model["options"] == {"reasoning": "high", "maxOutputTokens": 500}
+        h.step("configure", clear=["reasoning", "reserveTokens", "keepRecentTokens"])
+        h.finish(next_model, content=[text("ok")])
+        restored = h.start("restored")
+        record("configure-restore", restored["options"]["reasoning"] == "low" and
+               restored["configRevision"] == "2", restored["options"])
+    finally:
+        h.close()
+
+    for case in ("ok", "mismatch", "refusal", "invalid", "incomplete"):
+        h = Host(program, env=env, hooks={"beforeToolCall": True})
+        try:
+            model = h.start()
+
+            def fragment(tag, **fields):
+                return h.step("model_event", ticket=model["ticket"], data=dict(type=tag, **fields))
+
+            part = "refusal" if case == "refusal" else "text"
+            fragment("began", index=1, part="arguments", name="read")
+            fragment("began", index=0, part=part)
+            assert not fragment("delta", index=1, part="arguments", text='{"path":')
+            fragment("ended", index=0, part=part, snapshot="visible")
+            raw = '{"path":' if case == "invalid" else '{"path":"a"}'
+            assert not fragment("ended", index=1, part="arguments", snapshot=raw)
+            args = call("read", path="b" if case == "mismatch" else "a")
+            rows = h.finish(model, status="incomplete" if case == "incomplete" else "completed",
+                            content=[text("visible"), args])
+            if case == "ok":
+                ok = find(rows, "hook")["call"]["arguments"] == {"path": "a"}
+            else:
+                ok = find(rows, "turn_end")["status"] == "failed" and not any(r["type"] in ("hook", "tool") for r in rows)
+            record("arguments-" + case, ok, [r["type"] for r in rows])
+        finally:
+            h.close()
+
     h = Host(program, env=env, hooks={"beforeToolCall": True})
     try:
         model = h.start()
@@ -301,7 +353,7 @@ def check(program):
                 rows = h.finish(summary, **failure)
                 record(case, any(r["type"] == "timer" for r in rows), [r["type"] for r in rows])
             elif case == "stale-summary":
-                find(h.step("select_model", binding=dict(ref="demo/small", contextWindow=8192)), "committed")
+                find(h.step("configure", binding=dict(ref="demo/small", contextWindow=8192)), "committed")
                 h.finish(summary, content=[text("OLD_MODEL_SUMMARY")])
                 record(case, "OLD_MODEL_SUMMARY" not in h.history, json.loads(h.state)["compaction"])
             else:
@@ -325,8 +377,8 @@ def check(program):
             h.finish(h.start(), content=[text("initial")])
             summary = find(h.step("compact", keepRecentTokens=0), "model")
             if switch_back:
-                h.step("select_model", binding=dict(ref="demo/other", contextWindow=32768))
-            h.step("select_model", binding=dict(ref="demo/main", contextWindow=32768))
+                h.step("configure", binding=dict(ref="demo/other", contextWindow=32768))
+            h.step("configure", binding=dict(ref="demo/main", contextWindow=32768))
             h.lose_receipt = True
             rows = h.finish(summary, content=[text("CANDIDATE")], usage={"input": 123})
             status = find(rows, "compaction_end")["value"]
@@ -353,7 +405,7 @@ def check(program):
             for key in ("first", "second"):
                 find(h.step("prompt", requestId=key, content=[text(key)]), "input_accepted")
             if action == "invalidate":
-                find(h.step("select_model", binding=dict(ref="demo/small", contextWindow=8192)), "committed")
+                find(h.step("configure", binding=dict(ref="demo/small", contextWindow=8192)), "committed")
             h.clock = timer["dueMs"] - 1
             if action == "cancel":
                 rows = h.step("cancel_compaction", id=summary["ticket"]["id"])

@@ -51,6 +51,28 @@ A hook carries `phase` (`before` or `after`), `call` and, for a script child, `p
 
 For an after hook, send `transformed` with the original ticket, a timestamp and a required `patch`. Use `{}` to keep all fields, an object to replace selected fields, or `null` if transformation failed. A failed or cancelled transformation preserves execution status and usage while withholding the original output. A nested call rejects its promise. Filter data that must stay out of storage before sending the original result.
 
+## Configuration and streaming
+
+Use `configure` to change several Thread preferences in one transaction. The examples below show the inner input objects. An omitted field keeps its preference. To remove an override list it in `clear`. To clear the model, send its resolved inherited binding with `inherit: true`. Credentials must stay on the host.
+
+```jsonl
+{"type":"configure","timestamp":3,"binding":{"ref":"demo/one","contextWindow":32768},"reasoning":"high","reserveTokens":4096,"keepRecentTokens":0}
+{"type":"configure","timestamp":4,"clear":["reasoning","keepRecentTokens"]}
+```
+
+The embedding command `select_model` was removed. Update callers to `configure`. Model effects, saved conversation executions and saved summary jobs now carry a decimal-string `configRevision`. Finish pending attempts before switching builds. Active snapshots without this field cannot be restored. Wire and storage version numbers are unchanged in this development series.
+
+For a streamed response, begin each item once. Send deltas by item `index` and content `block` (zero by default). A single `ended` closes that item and optionally checks the final snapshot of the indicated block. Use `text` and `refusal` for visible message blocks, and `reasoning` or `summary` only for material the provider permits you to display. Begin a tool item with `part: "arguments"` and its tool name. Arguments use block zero. Do not mix raw transport frames into these events.
+
+```jsonl
+{"type":"began","index":0,"part":"arguments","name":"read"}
+{"type":"delta","index":0,"block":0,"part":"arguments","text":"{\"path\":"}
+{"type":"ended","index":0,"part":"arguments","snapshot":"{\"path\":\"README.md\"}"}
+{"type":"finished","status":"completed"}
+```
+
+Wrap each of those objects in `model_event.data` with the request ticket and timestamp on `model_event`. Tool argument fragments never produce a display update. A successful `finished` is required for dispatch. If `finished.content` is supplied, flatten it in item and block order. Its text, names and decoded arguments must match the stream. A snapshot-only provider may send just `finished`.
+
 ## Switching environments
 
 Send `{"type":"replace_env","env":{"id":"project-b","cwd":"/work","writable":true}}` inside the normal input envelope on an idle handle. Use the same descriptor format as creation. Validate the directory and run discovery against the candidate environment. Return `discovered` with the original ticket and binding. A successful response with no outputs completes the switch. A failed discovery returns an error and retains the old capabilities. New prompts are busy during discovery. To withdraw the request send `{"type":"cancel_env_change","ticket":{"id":"9","attempt":1}}` using the actual discovery ticket. A stale reply cannot complete another switch. An explicit `"env":null` removes the environment without discovery.
@@ -89,7 +111,7 @@ The creation frame limit is 4 MiB. Step and output frames are bounded at 192 MiB
 
 Run `python3 probes/acceptance.py zig-out/bin/c-host` to check the independent C consumer against offline fixtures. This includes cancelled and failed transformations, contradictory model responses, ambiguous commit acknowledgements, interrupted requests, timer recovery and receipt lookup failures.
 
-The driver compares complete ordered outputs for 11 scenarios. The Zig reference executes the real built-ins on a memory filesystem. The C and Wasm consumers use independent virtual tool results supplied by the JavaScript host. The fixtures cover a plain conversation, direct and scripted editing, a restart at the edit hook, missing or ambiguous targets, unrelated concurrent changes and a lost post-edit commit receipt. Every editing case requires exactly two reads and one edit. The driver also checks invalid frames, binary output, Wasm memory growth and a Wasm fork.
+The driver compares complete ordered outputs for 12 scenarios, including a configuration change during a multi-block streamed reply. The Zig reference executes the real built-ins on a memory filesystem. The C and Wasm consumers use independent virtual tool results supplied by the JavaScript host. The fixtures cover a plain conversation, direct and scripted editing, a restart at the edit hook, missing or ambiguous targets, unrelated concurrent changes and a lost post-edit commit receipt. Every editing case requires exactly two reads and one edit. The driver also checks invalid frames, binary output, Wasm memory growth and a Wasm fork.
 
 On macOS arm64 with Zig 0.17.1 ReleaseSafe and Node.js 26.15.1, three separate runs produced a 9,472,065-byte module and a linear memory high-water mark of 6,750,208 bytes. The medians for eight restores per run were 1.74, 1.79 and 1.59 ms. These measurements apply to this fixture. The separate live DeepSeek check used the native CLI for nested Shell output, fork and recovery with the parent offline. The shared host driver uses fixed model responses.
 

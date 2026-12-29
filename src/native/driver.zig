@@ -371,13 +371,13 @@ pub const Driver = struct {
         _ = try th.step(.{ .discovered = reply });
     }
 
-    pub fn selectModel(self: *Driver, th: *kernel.Thread, selection: @FieldType(Input, "select_model")) !void {
-        return self.submit(th, .{ .select_model = selection });
+    pub fn configure(self: *Driver, th: *kernel.Thread, selection: @FieldType(Input, "configure")) !void {
+        return self.submit(th, .{ .configure = selection });
     }
 
     fn submit(self: *Driver, th: *kernel.Thread, input: Input) !void {
         const out = try self.control(th, input);
-        var accepted = input == .compact or input == .select_model;
+        var accepted = input == .compact or input == .configure;
         for (out) |item| {
             if (item != .event) return error.UnexpectedEffect;
             if (self.observer) |obs| try obs.event(obs.context, item.event);

@@ -520,7 +520,7 @@ test "model selection during backoff preserves the frozen retry and attributes b
         .status = .failed,
     } });
     const timer = retry[retry.len - 1].effect.timer;
-    _ = try th.step(.{ .select_model = .{
+    _ = try th.step(.{ .configure = .{
         .timestamp = 44,
         .binding = .{ .ref = .{ .provider = "new", .id = "other" }, .source = "next", .options = .{ .max_output_tokens = 500 } },
     } });
@@ -575,7 +575,7 @@ test "a dedicated summary uses an owned binding and freezes the budget across mo
         try t.expect(req.options.reasoning == null and req.tools.len == 0 and req.measured_after == null);
         try t.expectEqual(if (index == 0) @as(usize, 2) else 3, req.items.len);
         const ticket = req.ticket;
-        if (index == 0) _ = try th.step(.{ .select_model = .{
+        if (index == 0) _ = try th.step(.{ .configure = .{
             .timestamp = 51,
             .binding = .{ .ref = try model.ModelRef.parse("chat/replacement"), .context_window = 48000 },
         } });
@@ -638,5 +638,64 @@ test "a summary overflow retries a smaller whole step without nested compaction"
         try t.expectEqual(if (cancel) @as(@import("../storage.zig").TurnStatus, .cancelled) else .failed, final[final.len - 1].event.compaction_end);
         try t.expectEqual(4, th.context.items.len);
         try t.expectEqual(null, th.compaction);
+    }
+}
+
+test "streamed blocks preserve output order, public summaries and visible refusal across steering" {
+    var th = try init(t.allocator);
+    defer th.deinit();
+    const ticket = (try prompt(&th, null, "go"))[4].effect.model.ticket;
+    _ = try send(&th, ticket, .{ .began = .{ .index = 1, .part = .text } });
+    _ = try send(&th, ticket, .{ .began = .{ .index = 0, .part = .summary } });
+    _ = try send(&th, ticket, .{ .delta = .{ .index = 1, .block = 2, .part = .refusal, .text = "No" } });
+    const first = try send(&th, ticket, .{ .delta = .{ .index = 1, .block = 1, .part = .text, .text = "B" } });
+    try t.expectEqual(1, first[0].event.message_update.delta.block);
+    _ = try send(&th, ticket, .{ .ended = .{ .index = 0, .part = .summary, .snapshot = "Summary" } });
+    _ = try send(&th, ticket, .{ .delta = .{ .index = 1, .part = .text, .text = "A" } });
+    const suffix = try send(&th, ticket, .{ .ended = .{ .index = 1, .part = .refusal, .block = 2, .snapshot = "No." } });
+    try t.expectEqualStrings(".", suffix[0].event.message_update.delta.text);
+    _ = try prompt(&th, null, "more");
+    const out = try send(&th, ticket, .{ .finished = .{} });
+    const m = out[out.len - 1].effect.model.items[1].assistant;
+    try t.expectEqual(.refusal, m.stop_reason);
+    try t.expectEqualStrings("Summary", m.content[0].reasoning.text);
+    try t.expectEqualStrings("A", m.content[1].text.text);
+    try t.expectEqualStrings("B", m.content[2].text.text);
+    try t.expectEqualStrings("No.", m.content[3].text.text);
+}
+
+test "streamed tool arguments stay private until a matching terminal response" {
+    const mem = @import("../env/memory.zig").MemoryFS;
+    var fs: mem = .{ .gpa = t.allocator };
+    defer fs.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for (0..6) |scenario| {
+        var th = try Thread.init(t.allocator, .{ .id = ids.ThreadId.init(0, 15), .model = .{ .provider = "demo", .id = "test" }, .env = .{ .fs = fs.interface("fixture"), .cwd = "/" }, .hooks = .{ .before_tool_call = true } });
+        defer th.deinit();
+        const q = (try prompt(&th, null, "go"))[0].effect.discover;
+        const ticket = (try th.step(.{ .discovered = .{ .ticket = q.ticket, .binding = q.binding, .timestamp = 1, .result = .{ .found = .{} } } }))[4].effect.model.ticket;
+        var name = "read".*;
+        _ = try send(&th, ticket, .{ .began = .{ .index = 0, .part = .arguments, .name = &name } });
+        @memset(&name, 'x');
+        var expected = th.sequence;
+        const guide = try expected.take(ids.EntryId);
+        try t.expectEqual(guide, (try prompt(&th, null, "guide"))[1].event.input_accepted.entry);
+        try t.expectEqual(0, (try send(&th, ticket, .{ .delta = .{ .index = 0, .part = .arguments, .text = "{\"path\":\"a\"" } })).len);
+        if (scenario != 2) {
+            const raw = if (scenario == 3) "{\"path\":\"a\"" else "{\"path\":\"a\", \"limit\":42}";
+            try t.expectEqual(0, (try send(&th, ticket, .{ .ended = .{ .index = 0, .part = .arguments, .snapshot = raw } })).len);
+        }
+        const args = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), if (scenario == 1) "{\"path\":\"other\"}" else "{\"limit\":42,\"path\":\"a\"}", .{});
+        const out = try send(&th, ticket, .{ .finished = .{ .refused = scenario == 4, .content = if (scenario == 5) null else &.{.{ .tool_call = .{ .id = @fromBackingInt(555), .name = "read", .arguments = args } }} } });
+        if (scenario == 0 or scenario == 5) {
+            const hook = out[out.len - 1].effect.hook;
+            try t.expectEqualStrings("read", hook.call.name);
+            try t.expectEqual(@backingInt(guide) - 1, @backingInt(hook.call.ticket.id));
+        } else {
+            for (out) |item| try t.expect(item == .event);
+            try t.expectEqual(.failed, out[out.len - 1].event.turn_end.status);
+        }
+        try t.expectEqual(0, (try send(&th, ticket, .{ .finished = .{} })).len);
     }
 }

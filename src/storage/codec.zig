@@ -74,6 +74,12 @@ pub fn stateBytes(arena: Allocator, state: s.State) ![]const u8 {
         try out.objectField("model");
         try out.write(ref);
     }
+    inline for (.{ "reasoning", "reserve_tokens", "keep_recent_tokens" }) |key| {
+        if (@field(state.config, key)) |value| {
+            try out.objectField(comptime wire.key(key));
+            try out.write(value);
+        }
+    }
     try out.endObject();
     try out.objectField("usage");
     try out.beginObject();
@@ -102,6 +108,7 @@ pub fn stateBytes(arena: Allocator, state: s.State) ![]const u8 {
         try out.objectField("summary");
         if (state.summary) |job| {
             try out.beginObject();
+            try decimal(&out, "configRevision", job.config_revision);
             try out.objectField("start");
             try out.write(job.start);
             try out.objectField("end");
@@ -147,6 +154,7 @@ pub fn stateBytes(arena: Allocator, state: s.State) ![]const u8 {
         try out.beginObject();
         try out.objectField("turn");
         try out.write(e.turn);
+        try decimal(&out, "configRevision", e.config_revision);
         try out.objectField("model");
         try out.write(e.model);
         try out.objectField("ticket");
@@ -308,10 +316,20 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
     const config = try field(v, "config");
     const revision = try number(config, "revision");
     const preferred = if (config.object.contains("model")) try model.ModelRef.parse(try str(config, "model")) else null;
-    try object(config, if (preferred == null) 1 else 2);
+    var prefs: s.ThreadConfig = .{ .revision = revision, .model = preferred };
+    var count: usize = if (preferred == null) 1 else 2;
+    inline for (.{ "reasoning", "reserve_tokens", "keep_recent_tokens" }) |key| {
+        if (config.object.get(comptime wire.key(key))) |stored| {
+            if (stored == .null) return error.Corrupt;
+            @field(prefs, key) = try wire.read(@FieldType(s.ThreadConfig, key), arena, stored);
+            count += 1;
+        }
+    }
+    try object(config, count);
+    if ((revision == 0 and !prefs.empty()) or prefs.reserve_tokens == 0) return error.Corrupt;
     if (preferred) |ref| if (revision == 0 or ref.provider.len > 1024 or ref.id.len > 4096) return error.Corrupt;
     var state: s.State = .{
-        .config = .{ .revision = revision, .model = preferred },
+        .config = prefs,
         .id = try ids.ThreadId.parse(try str(v, "id")),
         .position = .{
             .revision = try number(pos, "revision"),
@@ -354,10 +372,11 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
             if (!preparing) return error.Corrupt;
             return state;
         }
-        try object(job, 17);
+        try object(job, 18);
         const ticket = try field(job, "ticket");
         try object(ticket, 2);
         state.summary = .{
+            .config_revision = try number(job, "configRevision"),
             .reason = try wire.read(s.Reason, arena, try field(job, "reason")),
             .before = try integer(u64, job, "before"),
             .retry_at = try wire.read(?u64, arena, try field(job, "retryAt")),
@@ -379,7 +398,7 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
             .first_id = try wire.read(?ids.CallId, arena, try field(job, "firstId")),
         };
         const chunk = state.summary.?;
-        if (chunk.ticket.attempt == 0 or chunk.ticket.attempt - 1 > chunk.retry_policy.max_retries or
+        if (chunk.config_revision > revision or chunk.ticket.attempt == 0 or chunk.ticket.attempt - 1 > chunk.retry_policy.max_retries or
             (chunk.retry_at != null and chunk.ticket.attempt < 2)) return error.Corrupt;
         if (chunk.binding.context_window == 0 or chunk.binding.options.max_output_tokens == 0) return error.Corrupt;
         if (chunk.start >= chunk.end or chunk.end > chunk.count or (chunk.start == 0) != (chunk.previous == null) or (chunk.start != 0 and chunk.first_id == null)) return error.Corrupt;
@@ -389,7 +408,9 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
     }
     if (active != .object) return error.Corrupt;
     const reads = active.object.get("reads");
-    try object(active, if (reads == null) 13 else 14);
+    try object(active, if (reads == null) 14 else 15);
+    const config_revision = try number(active, "configRevision");
+    if (config_revision > revision) return error.Corrupt;
     if (reads) |batch| {
         const slots = try field(batch, "slots");
         if (slots != .array or slots.array.items.len == 0 or slots.array.items.len > 32 or (try field(active, "tool")) != .null) return error.Corrupt;
@@ -401,6 +422,7 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
     if (cancelling != .bool) return error.Corrupt;
     const steering = try readSteering(arena, active);
     state.execution = .{
+        .config_revision = config_revision,
         .turn = try ids.EntryId.parse(try str(active, "turn")),
         .ticket = .{ .id = try ids.CallId.parse(try str(ticket, "id")), .attempt = try integer(u32, ticket, "attempt") },
         .cutoff = try ids.EntryId.parse(try str(active, "cutoff")),

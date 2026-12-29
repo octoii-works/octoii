@@ -212,6 +212,8 @@ CancelTarget.turn 按以下规则收尾。
 
 configure 将补丁应用到 [State.config](0004-storage.md#配置快照) 中的当前显式偏好。修改或清除覆盖项后整体验证，成功变更递增 config.revision 并原子发布完整偏好。清除某项后恢复该项的继承关系。失败时保留原状态和版本。配置变更本身不创建 Turn 或历史记录。
 
+当前 ConfigPatch 用 binding 接收宿主已解析的模型绑定，inherit 与默认绑定一起清除模型覆盖。reasoning、reserveTokens 和 keepRecentTokens 可在同一次补丁内更新，clear 按字段名清除覆盖。省略保留原值。空补丁、重复清除、同一字段既设置又清除、reserveTokens 为零时拒绝整次操作。keepRecentTokens 可为零。maxOutputTokens 由 SDK 的模型绑定提供，不写入 Thread 偏好。
+
 模型、推理强度和指令在下次请求生效，预算在下次构建窗口时生效。执行中的请求保留原配置。停用工具立即阻止尚未执行的调用，并使相关前置钩子回执失效。已发往宿主的动作由宿主在真正执行前重新检查权限，内核不能追溯撤销已经发生的副作用。脚本保留原绑定用于确定性重放，原绑定不授予执行权。恢复要求宿主重新提供绑定和当前限制。
 
 ## 验收
