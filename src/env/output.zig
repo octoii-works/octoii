@@ -65,7 +65,11 @@ pub const Capture = struct {
     }
 
     pub fn deinit(self: *Capture, gpa: Allocator, io: Io) void {
-        if (self.file) |file| file.close(io);
+        if (self.file) |file| {
+            // No output was returned, for example if process startup failed.
+            self.discard(io, file) catch {};
+            file.close(io);
+        }
         if (self.path) |p| gpa.free(p);
         self.* = undefined;
     }
@@ -99,15 +103,26 @@ pub const Capture = struct {
         self.end = (self.end + last.len) % max_bytes;
     }
 
-    fn seal(self: *Capture, io: Io, file: Io.File) !void {
-        try file.sync(io);
+    fn checkedSize(self: *Capture, io: Io, file: Io.File) !u64 {
         const held = try file.stat(io);
-        if (held.kind != .file or held.nlink != 1 or held.size != self.bytes) return error.Corrupt;
+        if (held.kind != .file or held.nlink != 1) return error.Corrupt;
         const named = Io.Dir.cwd().statFile(io, self.path orelse return error.Corrupt, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => return error.Corrupt,
             else => return err,
         };
         if (named.kind != .file or named.inode != held.inode or named.size != held.size) return error.Corrupt;
+        return held.size;
+    }
+
+    fn seal(self: *Capture, io: Io, file: Io.File) !void {
+        try file.sync(io);
+        if (try self.checkedSize(io, file) != self.bytes) return error.Corrupt;
+    }
+
+    fn discard(self: *Capture, io: Io, file: Io.File) !void {
+        // Only unlink the file opened for this capture, never a replacement.
+        _ = try self.checkedSize(io, file);
+        try Io.Dir.cwd().deleteFile(io, self.path.?);
     }
 
     pub fn finish(self: *Capture, gpa: Allocator, io: Io, code: ?u8) !Output {
@@ -118,27 +133,7 @@ pub const Capture = struct {
         if (self.bytes >= max_bytes) std.mem.rotate(u8, data, self.end);
         const trailing = n > 0 and data[n - 1] == '\n';
         const total = self.newlines + @as(u64, @intFromBool(n != 0 and !trailing));
-        var start: usize = n -| self.byte_limit;
-        const partial = if (start > 0) data[start - 1] != '\n' else self.bytes > n and !self.boundary;
-        if (partial) {
-            // Prefer whole lines, but keep a suffix of a single enormous line.
-            if (std.mem.findScalar(u8, data[start .. n - @intFromBool(trailing)], '\n')) |pos| {
-                start += pos + 1;
-            } else {
-                while (start < n and data[start] & 0xc0 == 0x80) start += 1;
-            }
-        }
-        var lines: usize = @intFromBool(n > 0);
-        var i = n - @intFromBool(trailing);
-        while (i > start) {
-            i -= 1;
-            if (data[i] != '\n') continue;
-            if (lines == self.line_limit) {
-                start = i + 1;
-                break;
-            }
-            lines += 1;
-        }
+        const start = tailStart(data, self.byte_limit, self.line_limit, self.bytes <= n or self.boundary);
         const preview = data[start..];
         const binary = !std.unicode.utf8ValidateSlice(preview) or std.mem.findScalar(u8, preview, 0) != null;
         const truncated = self.bytes > preview.len or binary;
@@ -147,10 +142,10 @@ pub const Capture = struct {
                 try io.checkCancel();
                 self.failure = err;
             };
-            if (!truncated and !self.keep_inline and self.failure == null) {
-                Io.Dir.cwd().deleteFile(io, self.path.?) catch |err| {
+            if (self.failure != null or (!truncated and !self.keep_inline)) {
+                self.discard(io, file) catch |err| {
                     try io.checkCancel();
-                    self.failure = err;
+                    if (self.failure == null) self.failure = err;
                 };
             }
             file.close(io);
@@ -164,3 +159,51 @@ pub const Capture = struct {
         return .{ .id = self.id, .digest = digest, .text = text, .path = path, .exit_code = code, .truncated = truncated, .total_bytes = self.bytes, .total_lines = total, .save_error = self.failure };
     }
 };
+
+/// Keep complete lines when possible and a UTF-8 suffix of a single long line.
+pub fn tailStart(data: []const u8, byte_limit: usize, line_limit: usize, boundary: bool) usize {
+    const n = data.len;
+    if (byte_limit == 0 or line_limit == 0) return n;
+    const trailing = n > 0 and data[n - 1] == '\n';
+    var start: usize = n -| byte_limit;
+    const partial = if (start > 0) data[start - 1] != '\n' else !boundary;
+    if (partial) {
+        // Prefer whole lines, but keep a suffix of a single enormous line.
+        if (std.mem.findScalar(u8, data[start .. n - @intFromBool(trailing)], '\n')) |pos| {
+            start += pos + 1;
+        } else {
+            while (start < n and data[start] & 0xc0 == 0x80) start += 1;
+        }
+    }
+    var lines: usize = @intFromBool(n > 0);
+    var i = n - @intFromBool(trailing);
+    while (i > start) {
+        i -= 1;
+        if (data[i] != '\n') continue;
+        if (lines == line_limit) {
+            start = i + 1;
+            break;
+        }
+        lines += 1;
+    }
+    return start;
+}
+
+test "discarding an incomplete capture preserves a replacement at the same path" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var capture = try Capture.init(t.allocator, t.io, tmp.dir, 4);
+    defer capture.deinit(t.allocator, t.io);
+    try capture.push(t.io, "too long");
+    const path = std.fs.path.basename(capture.path.?);
+    try tmp.dir.rename(path, tmp.dir, "original", t.io);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "keep" });
+    var result = try capture.finish(t.allocator, t.io, 7);
+    defer result.deinit(t.allocator);
+    try t.expectEqual(error.OutputFileLimit, result.save_error.?);
+    try t.expectEqual(null, result.path);
+    var buf: [8]u8 = undefined;
+    try t.expectEqualStrings("keep", try tmp.dir.readFile(t.io, path, &buf));
+}

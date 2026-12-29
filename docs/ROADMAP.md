@@ -2,9 +2,9 @@
 
 [七份已批准的 RFC](rfcs/0000-architecture.md) 定义产品行为。此处记录代码组织、实施进度和验收顺序。[验收审计](ACCEPTANCE.md) 按条款列出可运行证据和待补齐的行为。
 
-[本轮审计](ACCEPTANCE.md)补齐 RFC-0003 的 11 项验收场景。[259 条验收场景](ACCEPTANCE-MATRIX.md)中，239 条已验证、20 条部分覆盖。
+[本轮审计](ACCEPTANCE.md)补齐 Shell 和 CLI 的 10 项验收场景。[259 条验收场景](ACCEPTANCE-MATRIX.md)中，249 条已验证，剩余 10 条部分覆盖均属于 RFC-0006。
 
-[脚本对照](../probes/code_mode.py)覆盖目录签名、图文顺序、计算额度、资源耗尽和契约变化。下一轮优先验证 RFC-0003 剩余的四项 Shell 场景，包括超时、环境变量、远端输出及管道排空。真实十分钟 Shell 测试单独执行 `python3 probes/long_shell.py`。
+[Shell 输出测试](../src/tools/shell_tests.zig)覆盖进度阻塞及目标文件回读。[CLI 测试](../probes/cli.py)覆盖模型偏好、文件改动、输出断开和窄屏交互。下一轮优先验证 MCP 表单与 URL 交互、共享启动期限、断线恢复和服务间隔离。真实十分钟 Shell 测试单独执行 `python3 probes/long_shell.py`。
 
 ## 新版代码组织
 
@@ -124,8 +124,8 @@ Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交�
 | [ ] FileReader 与 DirReader | [0003](rfcs/0003-tools.md#reader-契约)、[0006](rfcs/0006-host.md#executionenv-驱动) | 验证分块短读、文件替换、符号链接、目录项借用和跨页排序。模拟异步取消、错误与提前退出，核对资源释放和 Thread 往返次数 |
 | [x] 指令与技能发现 | [0005](rfcs/0005-context.md#发现协议)、[0006](rfcs/0006-host.md#executionenv-驱动) | 通过 discover 和 discovered 验证初始加载、最终路径检查、重启、压缩后重新发现、过期回执和原子重载 |
 | [ ] 组装系统提示词 | [0003](rfcs/0003-tools.md#tooldefinition)、[0005](rfcs/0005-context.md#系统提示词) | 验证工具建议顺序、去重、禁用与热更新、脚本工具隔离、区块差量及重试一致性 |
-| [ ] 统一 Shell 调用 | [0003](rfcs/0003-tools.md#shell-执行与输出)、[0006](rfcs/0006-host.md#原生-shell) | 直接与脚本入口共用 command、cwd 和可选 timeout。验证 SDK 的 argv、环境继承、解释器选择、默认无超时、毫秒时限、取消、回收与中断不重跑 |
-| [ ] Shell 输出捕获 | [0003](rfcs/0003-tools.md#输出捕获) | 验证本地与远端就地落盘、尾部预览、进度阻塞、日志失败、管道排空和同一环境内的路径回读 |
+| [x] 统一 Shell 调用 | [0003](rfcs/0003-tools.md#shell-执行与输出)、[0006](rfcs/0006-host.md#原生-shell) | 直接与脚本入口共用 command、cwd 和可选 timeout。验证 SDK 的 argv、环境继承、解释器选择、默认无超时、毫秒时限、取消、回收与中断不重跑 |
+| [x] Shell 输出捕获 | [0003](rfcs/0003-tools.md#输出捕获) | 验证本地与远端就地落盘、尾部预览、进度阻塞、日志失败、管道排空和同一环境内的路径回读 |
 | [x] 统一读取和搜索分页 | [0003](rfcs/0003-tools.md#无状态分页) | 验证双重上限、超长单行、UTF-8 片段、稳定排序、nextOffset 推进与末页省略 |
 | [x] 简化文件读写与批量 edit | [0003](rfcs/0003-tools.md#单文件批量编辑) | 移除文件版本及写入条件。验证 write 创建与覆盖、edit 无需预读、同文件串行、唯一匹配、拒绝重叠、保留 BOM 和局部换行、严格空白匹配与失败诊断 |
 | [x] Code Mode 确定性重放 | [0003](rfcs/0003-tools.md#重放协议)、[0004](rfcs/0004-storage.md) | 在脚本启动、子调用派发、结果交付、处理确认和父结果提交处注入中断，验证逆序交付、调用数核对、Store 原子性及副作用去重。验证 executions/ 增量追加和终态后回收，测量并发读取的提交次数和磁盘增量 |

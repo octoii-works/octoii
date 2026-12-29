@@ -3624,3 +3624,30 @@ test "provider schema simplification cannot bypass typed or semantic tool checks
     try t.expectEqual(0, fixture.writes);
     try t.expectEqual(0, fixture.memory.files.count());
 }
+
+test "a remote environment without a shell cannot dispatch locally through either entry" {
+    const t = std.testing;
+    var fs = octoii.MemoryFS{ .gpa = t.allocator };
+    defer fs.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const remote = octoii.ExecutionEnv{ .cwd = "/", .fs = fs.interface("remote"), .platform = "linux" };
+    var th = try octoii.Thread.init(t.allocator, .{ .env = remote, .id = .init(8, 9), .model = try octoii.ModelRef.parse("demo/one"), .code_mode = true });
+    defer th.deinit();
+    const ready = try driveDiscovery(&th, try th.step(start_input));
+    const req = ready[ready.len - 1].effect.model;
+    for (req.tools) |def| try t.expect(!std.mem.eql(u8, def.name, "shell"));
+    const direct = try sendCalls(&th, req.ticket, &.{try callBlock(a, "shell",
+        \\{"command":"printf unavailable"}
+    )});
+    for (direct) |row| if (row == .effect) try t.expect(row.effect != .tool);
+    const next = direct[direct.len - 1].effect.model;
+    try t.expectEqual(.failed, next.items[2].tool_result.status);
+    const script = try sendCalls(&th, next.ticket, &.{try scriptBlock(a,
+        \\return [typeof tools.shell, search("shell").matches.some(t => t.name === "shell")]
+    )});
+    for (script) |row| if (row == .effect) try t.expect(row.effect != .tool);
+    const items = script[script.len - 1].effect.model.items;
+    try t.expectEqualStrings("[\"undefined\",false]", items[items.len - 1].tool_result.content[0].text.text);
+}

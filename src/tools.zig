@@ -136,6 +136,39 @@ pub fn executeWithProgress(e: env.ExecutionEnv, io: Io, a: Allocator, call: Invo
     return result;
 }
 
+const shell_api = @import("env/shell.zig");
+const capture = @import("env/output.zig");
+const shell_footer = 128;
+
+// The executor seals the full log. Check the consumer's view of its size,
+// readable tail and EOF without transferring the whole file back over a remote FS.
+fn checkShellLog(e: env.ExecutionEnv, io: Io, a: Allocator, result: shell_api.ExecResult) !void {
+    const path = result.full_output_path orelse {
+        if (result.truncated or result.saved != null) return error.OutputUnavailable;
+        return;
+    };
+    if (!std.mem.eql(u8, try e.resolve(a, path), path)) return error.InvalidPath;
+    const info = try e.fs.stat(e.fs.context, io, path);
+    if (info.kind != .file or info.size != result.total_bytes or info.size > capture.default_file_limit)
+        return error.InvalidOutput;
+    const file = try e.fs.openFile(io, a, path);
+    defer file.close(io);
+    var buf: [4097]u8 = undefined;
+    const binary = result.output.len == 0 or std.mem.eql(u8, result.output, "[Binary output omitted]");
+    const n: usize = if (binary) @intCast(@min(info.size, 1)) else @min(result.output.len, buf.len - 1);
+    if (n > info.size or try file.read(io, info.size - n, buf[0 .. n + 1]) != n) return error.InvalidOutput;
+    if (!binary and !std.mem.endsWith(u8, result.output, buf[0..n])) return error.InvalidOutput;
+}
+
+fn shellRange(buf: []u8, result: shell_api.ExecResult) ![]const u8 {
+    if (!result.truncated) return "";
+    const data = result.output;
+    if (data.len == 0 or std.mem.eql(u8, data, "[Binary output omitted]")) return ", truncated";
+    const count = std.mem.countScalar(u8, data, '\n') + @as(usize, @intFromBool(data[data.len - 1] != '\n'));
+    if (count > result.total_lines) return ", truncated";
+    return std.fmt.bufPrint(buf, ", truncated, lines {d}-{d}", .{ result.total_lines - count + 1, result.total_lines });
+}
+
 fn run(e: env.ExecutionEnv, io: Io, a: Allocator, call: Invocation, r: *ToolResult, sink: ?ProgressSink) !void {
     const args = try decode(a, call.name, call.arguments);
     const kind = std.meta.activeTag(args);
@@ -192,14 +225,39 @@ fn run(e: env.ExecutionEnv, io: Io, a: Allocator, call: Invocation, r: *ToolResu
             r.structured_output = try std.json.parseFromSliceLeaky(Json, a, data, .{});
         },
         .shell => |cmd| {
-            const result = try e.shell.?.exec(io, a, .{ .shell = cmd.command }, .{ .cwd = try e.resolve(a, cmd.cwd orelse "."), .timeout_ms = cmd.timeout }, sink);
+            // Reserve one status line so the generic Thread preview does not
+            // silently drop the first lines of an otherwise complete result.
+            var result = try e.shell.?.exec(io, a, .{ .shell = cmd.command }, .{
+                .cwd = try e.resolve(a, cmd.cwd orelse "."),
+                .timeout_ms = cmd.timeout,
+                .max_output_bytes = capture.max_bytes - shell_footer,
+                .max_output_lines = capture.max_lines - 1,
+            }, sink);
             r.status = switch (result.termination) {
                 .exited => if (result.exit_code == 0) .completed else .failed,
                 .cancelled => .cancelled,
                 else => .failed,
             };
+            if (result.output_error == null) checkShellLog(e, io, a, result) catch |err| switch (err) {
+                error.Canceled, error.OutOfMemory => return err,
+                else => result.output_error = @errorName(err),
+            };
             const path = if (result.output_error == null) result.full_output_path else null;
-            const status = try std.fmt.allocPrint(a, "{s}\n[{s}, exit={?d}]{s}{s}", .{ result.output, @tagName(result.termination), result.exit_code, if (path != null) " " else if (result.output_error != null) " Full output unavailable." else "", path orelse "" });
+            const budget = capture.max_bytes - shell_footer - (if (path) |p| p.len else 0);
+            const start = capture.tailStart(result.output, budget, capture.max_lines - 1, true);
+            var visible = result;
+            visible.output = result.output[start..];
+            visible.truncated = start != 0 or result.truncated;
+            var range_buf: [80]u8 = undefined;
+            const status = try std.fmt.allocPrint(a, "{s}{s}[{s}, exit={?d}{s}]{s}{s}", .{
+                visible.output,
+                if (std.mem.endsWith(u8, visible.output, "\n")) "" else "\n",
+                @tagName(result.termination),
+                result.exit_code,
+                try shellRange(&range_buf, visible),
+                if (path != null) " " else if (result.output_error != null) " Full output unavailable." else "",
+                path orelse "",
+            });
             r.output = try content(a, status);
             var value = try structured(a, .{ .output = result.output, .truncated = result.truncated, .fullOutputPath = path });
             try value.object.put(a, "exitCode", if (result.exit_code) |n| .{ .integer = n } else .null);
@@ -482,4 +540,8 @@ test "required nullable and defaulted tool parameters share wire names and exact
             .{ .json = "{\"itemCount\":\"42\"}", .err = error.InvalidMessage },
         }) |case| try t.expectError(case.err, wire.read(Params, a, try std.json.parseFromSliceLeaky(Json, a, case.json, opts)));
     }
+}
+
+test {
+    _ = @import("tools/shell_tests.zig");
 }

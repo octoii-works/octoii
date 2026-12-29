@@ -1,4 +1,6 @@
 """Offline CLI smoke test using a synthetic workspace and Responses server."""
+from contextlib import contextmanager
+import fcntl
 import http.server
 import json
 import os
@@ -6,6 +8,7 @@ import pty
 import re
 import select
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -586,22 +589,151 @@ def skill_reload(prompt, thread):
     assert thread in prompt("/reload")
 
 
-def interactive():
-    master, slave = pty.openpty()
-    process = subprocess.Popen([binary, "--shell"], env=env, cwd=workspace, stdin=slave, stdout=slave, stderr=slave)
-    os.close(slave)
+def assert_terminal_restored(slave, saved):
+    restored = termios.tcgetattr(slave)
+    # Darwin sets PENDIN itself when switching back to canonical input.
+    if sys.platform == "darwin":
+        for attrs in (saved, restored):
+            attrs[3] &= ~termios.PENDIN
+    assert restored == saved, (saved, restored)
 
-    def prompt(command=None):
-        if command:
+
+@contextmanager
+def terminal(*args, columns=80):
+    master, slave = pty.openpty()
+    saved = termios.tcgetattr(slave)
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
+    process = subprocess.Popen([binary, *args], env=env, cwd=workspace, stdin=slave, stdout=slave, stderr=slave)
+
+    def prompt(command=None, *, wait_for=b""):
+        if isinstance(command, bytes):
+            os.write(master, command)
+        elif command:
             os.write(master, (command + "\n").encode())
         response = b""
-        while not response.endswith(b"> "):
+        while wait_for not in response or not response.endswith(b"> "):
             assert select.select([master], [], [], 15)[0], response
-            response += os.read(master, 32768)
+            chunk = os.read(master, 32768)
+            assert chunk, response
+            response += chunk
         return response.decode()
 
     try:
         assert "Octoii" in prompt()
+        yield prompt
+        os.write(master, b"/exit\n")
+        assert process.wait(timeout=5) == 0
+        assert_terminal_restored(slave, saved)
+    finally:
+        os.close(slave)
+        os.close(master)
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+def narrow_terminal():
+    (workspace / "wide").write_text("detail-marker\x1b[2J" + "界" * 500)
+    task = "前缀一二三四"
+    answers.extend([call("read", path="wide"), "scroll-start\n" + "长行\n" * 100 + "\x1b[2Jscroll-end"])
+    with terminal(columns=11) as prompt:
+        response = prompt(task, wait_for=b"scroll-end")
+        # Two prompt cells and the spare last cell leave eight display cells.
+        assert "\r\x1b[2C\x1b[K一二三四\r\n" in response, repr(response[:160])
+        assert requests[-1]["input"][0]["content"] == task
+        assert response.count("长行") == 100 and "scroll-end" in response
+        assert "detail-marker" not in response
+        more = prompt(b"\x0f")
+        assert "Tool details on" in more and "detail-marker" in more
+        assert "scroll-start" not in more and "scroll-end" not in more
+        for escape in ("\x1b[2J", "\x1b[3J", "\x1b[?1049h"):
+            assert escape not in response + more
+
+
+def model_preferences():
+    config = settings / "config.json"
+    previous = config.read_bytes()
+    answers.append("started")
+    thread = run("-p", "--json", "start")["threadId"]
+    directory = settings / "threads" / thread
+    history = directory / "history" / "000001.jsonl"
+
+    def preference():
+        return json.loads((directory / "state.json").read_bytes())["config"].get("model")
+
+    try:
+        before = history.read_bytes()
+        with terminal("-r", thread) as prompt:
+            assert "Model selected" in prompt("/model local/alternate")
+        assert preference() == "local/alternate" and history.read_bytes() == before
+        current = json.loads(previous)
+        current["providers"]["local"]["models"]["current"] = {"contextWindow": 40960}
+        current["model"] = "local/current"
+        config.write_text(json.dumps(current))
+        with terminal("-r", thread, "-m", "local/fixture") as prompt:
+            assert "32768" in prompt("/context")
+            config.write_text(json.dumps({**current, "unknownKey": True}))
+            response = prompt("/reload")
+            assert "UnknownField" in response, response
+            answers.append("temporary response")
+            assert "temporary response" in prompt("test override")
+            assert requests[-1]["model"] == "fixture"
+        assert preference() == "local/alternate"
+        config.write_text(json.dumps(current))
+        with terminal("-r", thread) as prompt:
+            assert "49152" in prompt("/context")
+            before = history.read_bytes()
+            assert "Model selected" in prompt("/model default")
+            assert "40960" in prompt("/context")
+            assert preference() is None and history.read_bytes() == before
+        answers.append("inherited")
+        assert run("-p", "-r", thread, "test default") == "inherited\n"
+        assert requests[-1]["model"] == "current"
+    finally:
+        config.write_bytes(previous)
+
+
+def file_roundtrip(prompt=None):
+    target = workspace / ("terminal-file" if prompt else "print-file")
+
+    def apply(tool, **args):
+        answers.extend([call(tool, path=target.name, **args), "change complete"])
+        response = prompt("change file") if prompt else run("-p", "change file")
+        assert "change complete" in response
+
+    assert not target.exists()
+    apply("write", content="original long text")
+    assert target.read_text() == "original long text"
+    apply("write", content="target")
+    assert target.read_text() == "target"
+    target.write_text("external\ntarget\nend")
+    apply("edit", edits=[{"old": "target", "new": "changed"}])
+    assert target.read_text() == "external\nchanged\nend"
+
+
+def closed_stdout():
+    """Break the output pipe after the side effect, before the final answer."""
+    marker = workspace / "effect-count"
+    answers.append(call("shell", command="printf x >> effect-count"))
+    held = Paused("done")
+    with subprocess.Popen([binary, "-p", "--shell", "--json", "run once"], cwd=workspace, env=env,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            assert held.started.wait(15)
+            assert marker.read_bytes() == b"x"
+            proc.stdout.close()
+            held.release.set()
+            assert proc.wait(timeout=15) != 0
+            assert marker.read_bytes() == b"x"
+        finally:
+            held.release.set()
+            if proc.poll() is None:
+                proc.kill()
+
+
+def interactive():
+    with terminal("--shell") as prompt:
+        file_roundtrip(prompt)
         assert "32768" in prompt("/model")
         answers.append("terminal reply")
         assert "terminal reply" in prompt("hello")
@@ -663,6 +795,13 @@ def interactive():
         managed = [row for row in map(json.loads, history.splitlines())
                    if row.get("message", {}).get("role") == "tool_result"]
         assert len(managed) == 2
+        direct = managed[0]["message"]
+        preview, = direct["content"]
+        lines = preview["text"].splitlines()
+        assert lines[:-1] == ["7"] * 1999
+        assert "truncated, lines 102-2100" in lines[-1]
+        assert lines[-1].endswith(direct["details"]["fullOutputPath"])
+        assert Path(direct["details"]["fullOutputPath"]).read_bytes() == b"7\n" * 2100
         for row in managed:
             details = row["message"]["details"]
             assert details["expiresAt"] == row["timestamp"] + 86_400_000
@@ -697,13 +836,6 @@ def interactive():
             os.close(extra_master)
         assert "and 1 abandoned" in prompt("/gc")
         assert not pending.exists()
-        os.write(master, b"/exit\n")
-        assert process.wait(timeout=5) == 0
-    finally:
-        os.close(master)
-        if process.poll() is None:
-            process.kill()
-            process.wait()
 
 
 def summary_model():
@@ -1343,12 +1475,7 @@ def live_input():
             assert "private-choice" not in str(requests[-1])
         send(b"\x04")
         assert process.wait(timeout=5) == 0
-        restored = termios.tcgetattr(slave)
-        # Darwin sets PENDIN itself when switching back to canonical input.
-        if sys.platform == "darwin":
-            for attrs in (saved, restored):
-                attrs[3] &= ~termios.PENDIN
-        assert restored == saved, (saved, restored)
+        assert_terminal_restored(slave, saved)
         for path in folder.rglob("*"):
             if path.is_file():
                 data = path.read_bytes()
@@ -1460,6 +1587,10 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
     assert run("-p", "-c", "recall") == "from history\n"
     assert "verified" in str(requests[-1]["input"])
     streamed_output()
+    model_preferences()
+    file_roundtrip()
+    closed_stdout()
+    narrow_terminal()
     answers.extend([call("execute", code="const x=await tools.read({path:'note'});store('value',x.text);return x.text"), "stored"])
     assert run("-p", "--json", "-r", result["threadId"], "remember")["text"] == "stored"
     assert "the" in str(requests[-1]["input"][-1])
