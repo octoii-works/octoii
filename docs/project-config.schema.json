@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Octoii project settings",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {"type": "string", "minLength": 1, "description": "Editor hint only. Octoii never fetches this URL."},
+    "model": {"$ref": "config.schema.json#/$defs/model"},
+    "reasoning": {"$ref": "config.schema.json#/$defs/reasoning"},
+    "tools": {"$ref": "config.schema.json#/$defs/tools"},
+    "compaction": {"$ref": "config.schema.json#/$defs/compaction"},
+    "providers": {
+      "type": "object",
+      "propertyNames": {"type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^[^/]+$"},
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["models"],
+        "properties": {
+          "models": {
+            "type": "object",
+            "propertyNames": {"type": "string", "minLength": 1, "maxLength": 4096},
+            "additionalProperties": {"$ref": "config.schema.json#/$defs/modelFields"},
+            "description": "Project overrides may inherit a user model window. New models require contextWindow."
+          }
+        }
+      }
+    }
+  }
+}

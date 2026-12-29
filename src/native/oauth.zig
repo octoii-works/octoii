@@ -9,6 +9,8 @@ const V = std.json.Value;
 const eq = std.mem.eql;
 const sha = std.crypto.hash.sha2.Sha256;
 const encoder = std.base64.url_safe_no_pad.Encoder;
+const Challenge = @import("challenge.zig").Challenge;
+const modern = @import("../mcp/modern.zig");
 const max_response = 64 * 1024;
 
 pub const Config = struct {
@@ -46,12 +48,16 @@ pub const Target = struct {
 };
 
 fn origin(url: Text) !Text {
+    return checkedOrigin(url, false);
+}
+
+fn checkedOrigin(url: Text, allow_query: bool) !Text {
     if (url.len > 4096 or !std.mem.startsWith(u8, url, "https://")) return error.InsecureEndpoint;
     for (url) |c| if (c <= 32 or c >= 127 or c == '\\') return error.InvalidEndpoint;
     const uri = std.Uri.parse(url) catch return error.InvalidEndpoint;
-    if (uri.host == null or uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return error.InvalidEndpoint;
+    if (uri.host == null or uri.host.?.percent_encoded.len == 0 or uri.user != null or uri.password != null or (!allow_query and uri.query != null) or uri.fragment != null) return error.InvalidEndpoint;
     if (std.mem.findScalar(u8, uri.host.?.percent_encoded, '%') != null) return error.InvalidEndpoint;
-    return url[0 .. std.mem.findScalarPos(u8, url, 8, '/') orelse url.len];
+    return url[0 .. 8 + (std.mem.findAny(u8, url[8..], "/?") orelse url.len - 8)];
 }
 
 fn field(v: V, key: Text) !Text {
@@ -84,21 +90,58 @@ pub const Transport = struct {
     }
 
     pub fn fetch(self: Transport, a: A, url: Text, body: ?Text) !V {
+        _ = try checkedOrigin(url, body == null);
+        return self.bounded(V, exchange, .{ self, a, url, body });
+    }
+
+    pub fn probe(self: Transport, a: A, url: Text) !Challenge {
         _ = try origin(url);
+        return self.bounded(Challenge, requestChallenge, .{ self, a, url });
+    }
+
+    fn bounded(self: Transport, comptime T: type, comptime operation: anytype, args: anytype) !T {
         const io = self.client.io;
-        const Outcome = union(enum) { response: anyerror!V, deadline: void };
+        const Outcome = union(enum) { response: anyerror!T, deadline: void };
         var buf: [2]Outcome = undefined;
         var select = Io.Select(Outcome).init(io, &buf);
         defer select.cancelDiscard();
         try select.concurrent(.deadline, timeout, .{io});
-        try select.concurrent(.response, exchange, .{ self, a, url, body });
+        try select.concurrent(.response, operation, args);
         return switch (try select.await()) {
             .deadline => error.OAuthTimeout,
             .response => |reply| reply catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled, error.MetadataNotFound, error.OAuthLoginRequired => return err,
+                error.OutOfMemory, error.Canceled, error.InvalidOAuthChallenge, error.MetadataNotFound, error.OAuthLoginRequired => return err,
                 else => return error.OAuthExchangeFailed,
             },
         };
+    }
+
+    // Probe only during explicit MCP login. Never forward credentials,
+    // custom headers, a prior session ID or any pending operation.
+    fn requestChallenge(self: Transport, a: A, url: Text) anyerror!Challenge {
+        const params: modern.Params = .{ ._meta = .{ .@"io.modelcontextprotocol/clientCapabilities" = .{ .object = .empty } } };
+        const body = try std.json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .id = 1, .method = modern.discover, .params = params }, .{ .emit_null_optional_fields = false });
+        var req = try self.client.request(.POST, try std.Uri.parse(url), .{
+            .keep_alive = false,
+            .redirect_behavior = .unhandled,
+            .headers = .{ .content_type = .{ .override = "application/json" }, .accept_encoding = .{ .override = "identity" } },
+            .extra_headers = &.{
+                .{ .name = "Accept", .value = "application/json, text/event-stream" },
+                .{ .name = "MCP-Protocol-Version", .value = modern.version },
+                .{ .name = "Mcp-Method", .value = modern.discover },
+            },
+        });
+        defer req.deinit();
+        try req.sendBodyComplete(body);
+        var response = try req.receiveHead(&.{});
+        var hint: Challenge = .{};
+        if (response.head.status == .unauthorized) {
+            var headers = response.head.iterateHeaders();
+            while (headers.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "WWW-Authenticate")) {
+                try hint.add(a, h.value);
+            };
+        }
+        return hint;
     }
 
     fn exchange(self: Transport, a: A, url: Text, body: ?Text) anyerror!V {
@@ -128,7 +171,40 @@ pub const Endpoints = struct {
     authorize: Text,
     token: Text,
     require_issuer: bool,
+    scope: ?Text = null,
 };
+
+fn scopeToken(token: Text) !void {
+    if (token.len == 0) return error.InvalidOAuthResponse;
+    for (token) |c| if (c < 33 or c > 126 or c == '"' or c == '\\') return error.InvalidOAuthResponse;
+}
+
+fn requestedScope(a: A, configured: Text, hint: ?Text, resource: V) !?Text {
+    if (hint) |required| {
+        if (required.len > 2048) return error.InvalidOAuthChallenge;
+        var scopes = std.mem.splitScalar(u8, required, ' ');
+        while (scopes.next()) |item| {
+            try scopeToken(item);
+            if (configured.len == 0) continue;
+            var permitted = std.mem.splitScalar(u8, configured, ' ');
+            while (permitted.next()) |allowed| {
+                if (eq(u8, item, allowed)) break;
+            } else return error.OAuthScopeMismatch;
+        }
+        return if (configured.len == 0) required else configured;
+    }
+    if (configured.len != 0) return configured;
+    const supported = resource.object.get("scopes_supported") orelse return null;
+    if (supported != .array) return error.InvalidOAuthResponse;
+    var list: std.ArrayList(u8) = .empty;
+    for (supported.array.items) |entry| {
+        if (entry != .string or entry.string.len + list.items.len + @intFromBool(list.items.len > 0) > 2048) return error.InvalidOAuthResponse;
+        try scopeToken(entry.string);
+        if (list.items.len > 0) try list.append(a, ' ');
+        try list.appendSlice(a, entry.string);
+    }
+    return if (list.items.len == 0) null else list.items;
+}
 
 fn metadata(a: A, transport: anytype, issuer: Text, kind: Text, append: bool) !V {
     const root = try origin(issuer);
@@ -140,13 +216,20 @@ fn metadata(a: A, transport: anytype, issuer: Text, kind: Text, append: bool) !V
 pub fn discover(a: A, transport: anytype, target: Target) !Endpoints {
     const issuer = target.config.issuer;
     try target.config.validate(target.base);
+    var scope: ?Text = null;
     if (target.mcp) {
         const root = try origin(target.base);
-        const resource = metadata(a, transport, target.base, "oauth-protected-resource", false) catch |err| switch (err) {
+        const hint = try transport.probe(a, target.base);
+        const resource = if (hint.metadata) |url| blk: {
+            const source = try checkedOrigin(url, true);
+            if (!eq(u8, source, root) and !eq(u8, source, try origin(issuer))) return error.EndpointMismatch;
+            break :blk try transport.fetch(a, url, null);
+        } else metadata(a, transport, target.base, "oauth-protected-resource", false) catch |err| switch (err) {
             error.MetadataNotFound => if (!eq(u8, root, target.base)) try metadata(a, transport, root, "oauth-protected-resource", false) else return err,
             else => return err,
         };
         if (!eq(u8, try field(resource, "resource"), target.base) or !contains(resource, "authorization_servers", issuer)) return error.EndpointMismatch;
+        scope = try requestedScope(a, target.config.scope, hint.scope, resource);
     }
     const doc = metadata(a, transport, issuer, "oauth-authorization-server", false) catch |err| switch (err) {
         error.MetadataNotFound => metadata(a, transport, issuer, "openid-configuration", false) catch |fallback| switch (fallback) {
@@ -163,7 +246,7 @@ pub fn discover(a: A, transport: anytype, target: Target) !Endpoints {
     try target.validateEndpoint(token);
     const require = doc.object.get("authorization_response_iss_parameter_supported") orelse V{ .bool = false };
     if (require != .bool) return error.InvalidOAuthResponse;
-    return .{ .authorize = auth, .token = token, .require_issuer = require.bool };
+    return .{ .authorize = auth, .token = token, .require_issuer = require.bool, .scope = scope };
 }
 
 const Pair = struct { Text, ?Text };
@@ -215,10 +298,11 @@ pub const Grant = struct {
 
     pub fn url(self: *const Grant, a: A) !Text {
         const cfg = self.target.config;
+        const scope = self.endpoints.scope orelse cfg.scope;
         const params = try form(a, &.{
-            .{ "response_type", "code" },                              .{ "client_id", cfg.clientId },                    .{ "redirect_uri", self.redirect },
-            .{ "state", &self.state },                                 .{ "code_challenge", &challenge(&self.verifier) }, .{ "code_challenge_method", "S256" },
-            .{ "scope", if (cfg.scope.len == 0) null else cfg.scope }, .{ "resource", self.target.resource() },
+            .{ "response_type", "code" },                      .{ "client_id", cfg.clientId },                    .{ "redirect_uri", self.redirect },
+            .{ "state", &self.state },                         .{ "code_challenge", &challenge(&self.verifier) }, .{ "code_challenge_method", "S256" },
+            .{ "scope", if (scope.len == 0) null else scope }, .{ "resource", self.target.resource() },
         });
         return std.mem.concat(a, u8, &.{ self.endpoints.authorize, "?", params });
     }
@@ -333,6 +417,10 @@ test "public client discovery, PKCE vector and resource-bound code exchange" {
     const a = arena.allocator();
     const target: Target = .{ .id = "docs", .base = "https://docs.test/mcp", .config = .{ .issuer = "https://id.test/team", .clientId = "native", .scope = "read docs" }, .mcp = true };
     const Fake = struct {
+        pub fn probe(_: @This(), _: A, _: Text) !Challenge {
+            return .{};
+        }
+
         pub fn fetch(_: @This(), alloc: A, url: Text, body: ?Text) anyerror!V {
             if (eq(u8, url, "https://docs.test/.well-known/oauth-protected-resource/mcp")) return document(alloc,
                 \\{"resource":"https://docs.test/mcp","authorization_servers":["https://id.test/team"]}
@@ -377,8 +465,55 @@ test "fuzz OAuth callback and token decoding" {
             const a = arena.allocator();
             var buf: [1024]u8 = undefined;
             const data = buf[0..smith.slice(&buf)];
+            var header: Challenge = .{};
+            header.add(a, data) catch {};
             _ = decode(a, data) catch {};
             _ = Token.parse(document(a, data) catch return, 0, null) catch {};
         }
     }.check, .{});
+}
+
+test "MCP challenges take priority and cannot redirect discovery or expand configured scopes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Mock = struct {
+        hint: Challenge = .{},
+        calls: usize = 0,
+        pub fn probe(self: *@This(), _: A, url: Text) !Challenge {
+            try t.expectEqualStrings("https://m.test/mcp", url);
+            return self.hint;
+        }
+        pub fn fetch(self: *@This(), alloc: A, url: Text, body: ?Text) anyerror!V {
+            try t.expect(body == null);
+            self.calls += 1;
+            if (eq(u8, url, "https://m.test/.well-known/oauth-protected-resource/mcp")) return error.MetadataNotFound;
+            if (eq(u8, url, "https://m.test/.well-known/oauth-protected-resource") or eq(u8, url, "https://m.test/info?tenant=a")) return document(alloc,
+                \\{"resource":"https://m.test/mcp","authorization_servers":["https://id.test"],"scopes_supported":["basic","files"]}
+            );
+            try t.expectEqualStrings("https://id.test/.well-known/oauth-authorization-server", url);
+            return document(alloc,
+                \\{"issuer":"https://id.test","authorization_endpoint":"https://id.test/auth","token_endpoint":"https://id.test/token","code_challenge_methods_supported":["S256"],"response_types_supported":["code"]}
+            );
+        }
+    };
+    var target: Target = .{ .id = "docs", .mcp = true, .base = "https://m.test/mcp", .config = .{ .issuer = "https://id.test", .clientId = "native" } };
+    var mock = Mock{};
+    try t.expectEqualStrings("basic files", (try discover(a, &mock, target)).scope.?);
+    try t.expectEqual(3, mock.calls);
+    mock = .{ .hint = .{ .metadata = "https://m.test/info?tenant=a", .scope = "read" } };
+    try t.expectEqualStrings("read", (try discover(a, &mock, target)).scope.?);
+    try t.expectEqual(2, mock.calls);
+    target.config.scope = "other";
+    try t.expectError(error.OAuthScopeMismatch, discover(a, &mock, target));
+    target.config.scope = "read offline_access";
+    try t.expectEqualStrings("read offline_access", (try discover(a, &mock, target)).scope.?);
+    mock = .{ .hint = .{ .metadata = "https://m.test.evil.invalid/info" } };
+    try t.expectError(error.EndpointMismatch, discover(a, &mock, target));
+    mock.hint.metadata = "https://m.test/info#fragment";
+    try t.expectError(error.InvalidEndpoint, discover(a, &mock, target));
+    mock.hint.metadata = "http://m.test/info";
+    try t.expectError(error.InsecureEndpoint, discover(a, &mock, target));
+    try t.expectEqual(0, mock.calls);
 }

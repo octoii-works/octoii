@@ -33,6 +33,10 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{.{ .name = "octoii", .module = core }},
             }) });
             b.installArtifact(cli);
+            for ([_][]const u8{ "config", "project-config", "mcp", "project-mcp" }) |name| {
+                const file = b.fmt("{s}.schema.json", .{name});
+                b.getInstallStep().dependOn(&b.addInstallFile(b.path(b.fmt("docs/{s}", .{file})), b.fmt("share/octoii/{s}", .{file})).step);
+            }
             const cli_test = b.addTest(.{ .name = "octoii-test-cli", .root_module = cli.root_module });
             tests.dependOn(&b.addRunArtifact(cli_test).step);
             const run = b.addRunArtifact(cli);

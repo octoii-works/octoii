@@ -78,7 +78,9 @@ Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交�
 
 /login 与 /logout 支持按 Provider 管理 HTTPS 端点绑定的 API Key，隐藏输入，共享跨进程写锁，原子替换权限为 0600 的用户凭据文件。上表勾选仅表示首要场景通过。
 
-[OAuth 登录](../src/host/login.zig) 支持预注册的公共客户端、授权码、PKCE S256 和本机回调。Provider 与 HTTP MCP 分开存储凭据。默认仅在请求前按需刷新，用户级 oauthBackgroundRefresh 开启后，[刷新任务](../src/native/auth.zig) 也在终端空闲时按有效期提前轮换，跨进程持锁复读。已用临时 HTTPS 服务验证双进程空闲刷新、轮换后请求、MCP 重连与退出登录。暂不支持动态注册和仅通过挑战头提供的元数据地址。
+[OAuth 登录](../src/host/login.zig) 支持预注册的公共客户端、授权码、PKCE S256 和本机回调。Provider 与 HTTP MCP 分开存储凭据。默认仅在请求前按需刷新，用户级 oauthBackgroundRefresh 开启后，[刷新任务](../src/native/auth.zig) 也在终端空闲时按有效期提前轮换，跨进程持锁复读。已用临时 HTTPS 服务验证双进程空闲刷新、轮换后请求、MCP 重连与退出登录。显式 MCP 登录会先发送匿名 server/discover，解析 401 Bearer 挑战中的 resource_metadata 和 scope。已用隔离 HTTPS 服务验证挑战头发现、请求头隔离及令牌轮换。暂不支持动态注册和 403 增量授权。
+
+[配置校验](../probes/schemas.py) 对照用户与项目的 config.json 和 mcp.json 四份 Schema。--check-config 离线检查配置、合并约束和模型选择，不读取凭据或建立连接。原生安装将 Schema 放在 share/octoii/，CI 校验实际安装文件与 README 示例。
 
 ## 目标架构与实施差距
 

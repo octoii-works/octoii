@@ -100,10 +100,13 @@ pub const Config = struct {
     }
 };
 
+const settings = @import("settings.zig");
+
 fn object(a: A, bytes: Text) !Value {
     try wire.checkJsonBounds(a, bytes, Limit, 65536);
-    const v = try std.json.parseFromSliceLeaky(Value, a, bytes, .{ .allocate = .alloc_always });
+    var v = try std.json.parseFromSliceLeaky(Value, a, bytes, .{ .allocate = .alloc_always });
     if (v != .object) return error.ExpectedObject;
+    try settings.stripSchema(&v);
     return v;
 }
 
@@ -118,49 +121,81 @@ fn merge(a: A, base: *Value, layer: Value) !void {
 }
 
 pub fn parse(a: A, user: Text, project: Text) !Config {
+    var path: Text = "";
+    return parseChecked(a, user, project, &path);
+}
+
+pub fn parseChecked(a: A, user: Text, project: Text, path: *Text) !Config {
+    path.* = "";
     var v = try object(a, user);
-    const original = try std.json.parseFromValueLeaky(File, a, v, .{});
+    const original = try settings.typed(File, a, v, "", path);
     const local = try object(a, project);
-    if (local.object.contains("shellLogRetentionDays") or local.object.contains("oauthBackgroundRefresh")) return error.UserOnlySetting;
+    inline for (.{ "shellLogRetentionDays", "oauthBackgroundRefresh" }) |key| {
+        if (local.object.contains(key)) {
+            path.* = key;
+            return error.UserOnlySetting;
+        }
+    }
     if (local.object.get("providers")) |providers| {
+        path.* = "providers";
         if (providers != .object) return error.ExpectedObject;
         for (providers.object.values()) |entry| {
-            if (entry != .object or entry.object.count() != 1 or !entry.object.contains("models")) return error.UntrustedProvider;
+            if (entry != .object or entry.object.count() != 1 or !entry.object.contains("models") or entry.object.get("models").? != .object) return error.UntrustedProvider;
         }
     }
     try merge(a, &v, local);
-    const file = try std.json.parseFromValueLeaky(File, a, v, .{});
-    if (file.compaction.reserveTokens == 0 or file.shellLogRetentionDays == 0 or (file.shellLogRetentionDays orelse 1) > 36500) return error.InvalidLimits;
+    const file = try settings.typed(File, a, v, "", path);
+    path.* = "model";
+    if (file.model) |ref| {
+        const selected = try model.ModelRef.parse(ref);
+        if (selected.provider.len > 1024 or selected.id.len > 4096) return error.InvalidModelRef;
+    }
+    path.* = "compaction.reserveTokens";
+    if (file.compaction.reserveTokens == 0) return error.InvalidLimits;
+    path.* = "shellLogRetentionDays";
+    if (file.shellLogRetentionDays == 0 or (file.shellLogRetentionDays orelse 1) > 36500) return error.InvalidLimits;
+    path.* = "tools.disabled";
     const disabled = try std.mem.concat(a, Text, &.{ original.tools.disabled, file.tools.disabled });
     for (disabled) |name| if (!eql(u8, name, "execute") and std.meta.stringToEnum(@import("../tools.zig").Builtin, name) == null and std.mem.findScalar(u8, name, '.') == null) return error.UnknownTool;
     var choices: std.ArrayList(Choice) = .empty;
+    path.* = "model";
     const primary = if (original.model) |name| try model.ModelRef.parse(name) else null;
+    path.* = "providers";
     if (file.providers) |providers| {
         if (providers != .object) return error.ExpectedObject;
         for (providers.object.keys(), providers.object.values()) |id, p| {
+            path.* = "providers.*";
             if (id.len == 0 or id.len > 1024 or std.mem.findScalar(u8, id, '/') != null) return error.InvalidProvider;
-            const spec = try std.json.parseFromValueLeaky(Provider, a, p, .{});
+            const spec = try settings.typed(Provider, a, p, "providers.*", path);
             var preset: ?model.Preset = null;
             for (model.presets) |known| if (eql(u8, id, known.id)) {
                 preset = known;
             };
+            path.* = "providers.*.baseUrl";
             const base = spec.baseUrl orelse if (preset) |k| k.base_url else return error.MissingEndpoint;
+            path.* = "providers.*.oauth";
             if (spec.oauth) |cfg| {
                 if ((spec.auth != null and spec.auth != .oauth) or eql(u8, id, "anthropic")) return error.InvalidOAuthConfig;
                 try cfg.validate(base);
             } else if (spec.auth == .oauth) return error.InvalidOAuthConfig;
+            path.* = "providers.*.protocol";
             const protocol = spec.protocol orelse if (preset) |k| k.protocol else return error.MissingProtocol;
+            path.* = "providers.*.baseUrl";
+            for (base) |ch| if (ch <= 32 or ch == 127 or ch == '\\') return error.InvalidEndpoint;
             const uri = try std.Uri.parse(base);
             if (uri.host == null or uri.user != null or uri.password != null or uri.query != null or uri.fragment != null or (!eql(u8, uri.scheme, "https") and !eql(u8, uri.scheme, "http"))) return error.InvalidEndpoint;
             var defs: std.ArrayList(model.ModelDefinition) = .empty;
+            path.* = "providers.*.models";
             if (spec.models) |models| {
                 if (models != .object) return error.ExpectedObject;
                 for (models.object.keys(), models.object.values()) |key, item| {
-                    const def = try std.json.parseFromValueLeaky(Definition, a, item, .{});
+                    const def = try settings.typed(Definition, a, item, "providers.*.models.*", path);
+                    path.* = if (def.contextWindow == 0) "providers.*.models.*.contextWindow" else if (def.maxOutputTokens == 0) "providers.*.models.*.maxOutputTokens" else "providers.*.models.*";
                     try defs.append(a, try def.resolve(key));
                 }
             }
             // A provider-level capacity describes only the explicit user model.
+            path.* = "providers.*.contextWindow";
             if (spec.contextWindow) |w| {
                 if (w == 0 or primary == null or !eql(u8, primary.?.provider, id)) return error.InvalidLimits;
                 for (defs.items) |def| {
@@ -171,6 +206,7 @@ pub fn parse(a: A, user: Text, project: Text) !Config {
             for (defs.items) |def| try choices.append(a, .{ .ref = .{ .provider = id, .id = def.id }, .def = def, .provider = provider, .streaming = spec.stream, .oauth = spec.oauth, .anonymous = spec.auth == .none or (spec.auth == null and preset == null and eql(u8, uri.scheme, "http")), .env_key = if (spec.oauth == null and preset != null and eql(u8, base, preset.?.base_url)) preset.?.api_key_env else null });
         }
     }
+    path.* = "";
     return .{ .oauth_background_refresh = original.oauthBackgroundRefresh, .choices = choices.items, .selected = file.model, .reasoning = file.reasoning, .disabled = disabled, .reserve = file.compaction.reserveTokens, .keep = file.compaction.keepRecentTokens };
 }
 

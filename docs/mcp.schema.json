@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Octoii user MCP servers",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {"type": "string", "minLength": 1, "description": "Editor hint only. Octoii never fetches this URL."},
+    "mcpServers": {
+      "type": "object",
+      "maxProperties": 16,
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[^.\\u0000-\\u0020\\u007f]+$",
+        "not": {"enum": ["mcp", "execute", "read", "write", "edit", "shell", "grep", "glob"]}
+      },
+      "additionalProperties": {"$ref": "#/$defs/server"}
+    }
+  },
+  "$defs": {
+    "servers": {
+      "type": "object",
+      "maxProperties": 16,
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[^.\\u0000-\\u0020\\u007f]+$",
+        "not": {"enum": ["mcp", "execute", "read", "write", "edit", "shell", "grep", "glob"]}
+      }
+    },
+    "server": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "roots": {"type": "boolean", "default": false},
+        "logLevel": {"enum": ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"]},
+        "enabled": {"type": "boolean", "default": true},
+        "description": {"type": ["string", "null"]},
+        "command": {"type": "string", "pattern": "^[^\\u0000]*$", "minLength": 1},
+        "cwd": {"anyOf": [{"type": "string", "pattern": "^[^\\u0000]*$"}, {"type": "null"}]},
+        "args": {"type": "array", "items": {"type": "string", "pattern": "^[^\\u0000]*$"}, "maxItems": 256},
+        "env": {
+          "anyOf": [
+            {
+              "type": "object",
+              "maxProperties": 64,
+              "propertyNames": {"type": "string", "pattern": "^[^=:\\r\\n\\u0000]+$"},
+              "additionalProperties": {"type": "string", "pattern": "^[^\\u0000]*$"}
+            },
+            {"type": "null"}
+          ]
+        },
+        "url": {"type": "string", "pattern": "^https?://[^@/?#\\s]+(?:[/?][^#\\s]*)?$"},
+        "headers": {
+          "anyOf": [
+            {
+              "type": "object",
+              "maxProperties": 64,
+              "propertyNames": {
+                "pattern": "^[A-Za-z0-9-]+$",
+                "not": {
+                  "pattern": "^(?:[Hh][Oo][Ss][Tt]|[Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Ll][Ee][Nn][Gg][Tt][Hh]|[Tt][Rr][Aa][Nn][Ss][Ff][Ee][Rr]-[Ee][Nn][Cc][Oo][Dd][Ii][Nn][Gg]|[Cc][Oo][Nn][Nn][Ee][Cc][Tt][Ii][Oo][Nn]|[Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Tt][Yy][Pp][Ee]|[Aa][Cc][Cc][Ee][Pp][Tt]|[Mm][Cc][Pp]-[Ss][Ee][Ss][Ss][Ii][Oo][Nn]-[Ii][Dd]|[Mm][Cc][Pp]-[Pp][Rr][Oo][Tt][Oo][Cc][Oo][Ll]-[Vv][Ee][Rr][Ss][Ii][Oo][Nn]|[Mm][Cc][Pp]-[Mm][Ee][Tt][Hh][Oo][Dd]|[Mm][Cc][Pp]-[Nn][Aa][Mm][Ee]|[Ll][Aa][Ss][Tt]-[Ee][Vv][Ee][Nn][Tt]-[Ii][Dd]|[Mm][Cc][Pp]-[Pp][Aa][Rr][Aa][Mm]-.*)$"
+                }
+              },
+              "additionalProperties": {"type": "string", "pattern": "^[^\\r\\n\\u0000]*$"}
+            },
+            {"type": "null"}
+          ]
+        },
+        "oauth": {"anyOf": [{"$ref": "config.schema.json#/$defs/oauth"}, {"type": "null"}]}
+      },
+      "oneOf": [
+        {
+          "required": ["command"],
+          "properties": {"url": false, "headers": {"type": "null"}, "oauth": {"type": "null"}}
+        },
+        {
+          "required": ["url"],
+          "properties": {"command": false, "cwd": {"type": "null"}, "env": {"type": "null"}, "args": {"maxItems": 0}}
+        }
+      ],
+      "allOf": [
+        {
+          "if": {"required": ["headers"], "properties": {"headers": {"type": "object", "minProperties": 1}}},
+          "then": {"properties": {"url": {"type": "string", "pattern": "^https://"}}}
+        },
+        {
+          "if": {"required": ["oauth"], "properties": {"oauth": {"type": "object"}}},
+          "then": {
+            "properties": {
+              "url": {"type": "string", "pattern": "^https://[^@/?#\\s\\\\]+(?:/[^?#\\s\\\\]*)?$", "maxLength": 4096},
+              "headers": {"propertyNames": {"not": {"pattern": "^[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$"}}}
+            }
+          }
+        }
+      ]
+    }
+  }
+}

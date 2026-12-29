@@ -11,6 +11,7 @@ const Text = []const u8;
 const eq = std.mem.eql;
 const elicitation = @import("mcp/elicitation.zig");
 const resources = @import("mcp/resources.zig");
+const settings = @import("host/settings.zig");
 const host = @import("mcp/host.zig");
 const modern = @import("mcp/modern.zig");
 const routing = @import("mcp/headers.zig");
@@ -78,6 +79,7 @@ const Spec = struct {
         } else {
             if (self.args.len != 0 or self.cwd != null or self.env != null) return error.InvalidMcpConfig;
             if (self.oauth) |cfg| try cfg.validate(self.url.?);
+            for (self.url.?) |ch| if (ch <= 32 or ch == 127 or ch == '\\') return error.InvalidMcpConfig;
             const uri = try std.Uri.parse(self.url.?);
             if (uri.host == null or uri.user != null or uri.password != null or uri.fragment != null or (!eq(u8, uri.scheme, "https") and !eq(u8, uri.scheme, "http"))) return error.InvalidMcpConfig;
         }
@@ -129,8 +131,10 @@ pub const Client = struct {
     const Declaration = struct { spec: Spec, project: bool };
     const Declarations = std.StringArrayHashMapUnmanaged(Declaration);
 
-    fn layer(a: A, declarations: *Declarations, bytes: Text, project_root: ?Text) !void {
-        const root = try parse(a, bytes);
+    fn layer(a: A, declarations: *Declarations, bytes: Text, project_root: ?Text, path: *Text) !void {
+        path.* = "mcpServers";
+        var root = try parse(a, bytes);
+        try settings.stripSchema(&root);
         if (root.object.count() == 0) return;
         if (root.object.count() != 1) return error.InvalidMcpConfig;
         const list = root.object.get("mcpServers") orelse return error.InvalidMcpConfig;
@@ -138,11 +142,10 @@ pub const Client = struct {
         for (list.object.keys(), list.object.values()) |name, v| {
             if (name.len == 0 or name.len > 128 or std.mem.findScalar(u8, name, '.') != null or eq(u8, name, "mcp") or eq(u8, name, "execute") or std.meta.stringToEnum(tools.Builtin, name) != null) return error.InvalidMcpConfig;
             for (name) |ch| if (ch < 33 or ch == 127) return error.InvalidMcpConfig;
-            if (v != .object) return error.InvalidMcpConfig;
-            if (v.object.get("logLevel")) |level| {
-                if (level != .string or std.meta.stringToEnum(host.Level, level.string) == null) return error.InvalidMcpConfig;
-            }
-            var spec = try json.parseFromValueLeaky(Spec, a, v, .{});
+            var spec = settings.typed(Spec, a, v, "mcpServers.*", path) catch |err| switch (err) {
+                error.InvalidEnumTag => return error.InvalidMcpConfig,
+                else => return err,
+            };
             try spec.validate();
             if (project_root) |dir| {
                 if (spec.oauth != null) return error.ProjectMcpOAuth;
@@ -157,6 +160,20 @@ pub const Client = struct {
         }
     }
 
+    fn layers(a: A, declarations: *Declarations, user: Text, project: ?Project, path: *Text) !void {
+        try layer(a, declarations, user, null, path);
+        if (project) |source| {
+            if (!std.fs.path.isAbsolute(source.root)) return error.InvalidMcpConfig;
+            try layer(a, declarations, source.bytes, source.root, path);
+        }
+        path.* = "";
+    }
+
+    pub fn checkConfig(a: A, user: Text, project: ?Project, path: *Text) !void {
+        var declarations: Declarations = .empty;
+        try layers(a, &declarations, user, project, path);
+    }
+
     pub fn init(a: A, gpa: A, io: Io, bytes: Text) !Client {
         return initLayers(a, gpa, io, bytes, null);
     }
@@ -165,11 +182,8 @@ pub const Client = struct {
     /// layers is inert. Network and process I/O begin in connect().
     pub fn initLayers(a: A, gpa: A, io: Io, user: Text, project: ?Project) !Client {
         var declarations: Declarations = .empty;
-        try layer(a, &declarations, user, null);
-        if (project) |source| {
-            if (!std.fs.path.isAbsolute(source.root)) return error.InvalidMcpConfig;
-            try layer(a, &declarations, source.bytes, source.root);
-        }
+        var path: Text = "";
+        try layers(a, &declarations, user, project, &path);
         if (declarations.count() == 0) return .{ .servers = &.{}, .gpa = gpa };
         const servers = try a.alloc(*Server, declarations.count());
         var initialized: usize = 0;

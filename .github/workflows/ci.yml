@@ -28,6 +28,12 @@ jobs:
       - run: zig build -Doptimize=ReleaseSafe
       - name: Check native CLI, recovery and MCP against offline fixtures
         run: python3 probes/cli.py
+      - name: Compare installed schemas with offline CLI validation
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/schema-env"
+          "$RUNNER_TEMP/schema-env/bin/python" -m pip install jsonschema==4.23.0
+          "$RUNNER_TEMP/schema-env/bin/python" probes/schemas.py zig-out/bin/octoii zig-out/share/octoii
       - name: Compile the HTTP driver without making paid requests
         run: zig build live-bin
       - run: zig build test -Doptimize=ReleaseSafe --summary all

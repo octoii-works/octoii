@@ -442,10 +442,55 @@ fn rootPath(io: Io, cwd: Text, home: Text, a: A) !Text {
     return cwd;
 }
 
+fn checkConfig(init: std.process.Init) !void {
+    const io = init.io;
+    const a = init.arena.allocator();
+    const home = init.environ_map.get("HOME") orelse return error.MissingHome;
+    if (!std.fs.path.isAbsolute(home)) return error.InvalidHome;
+    const cwd = try Dir.cwd().realPathFileAlloc(io, ".", a);
+    const root = try rootPath(io, cwd, home, a);
+    const home_dir = try Dir.openDirAbsolute(io, home, .{});
+    defer home_dir.close(io);
+    const project = try Dir.openDirAbsolute(io, root, .{});
+    defer project.close(io);
+    const separate = !eq(u8, home, root);
+    var location: Text = "~/.octoii/config.json";
+    var field: Text = "";
+    errdefer {
+        Io.File.stderr().writeStreamingAll(io, location) catch {};
+        if (field.len != 0) {
+            Io.File.stderr().writeStreamingAll(io, " -> ") catch {};
+            Io.File.stderr().writeStreamingAll(io, field) catch {};
+        }
+        Io.File.stderr().writeStreamingAll(io, ": ") catch {};
+    }
+    const user_dir = home_dir.openDir(io, ".octoii", .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (user_dir) |dir| dir.close(io);
+    if (user_dir) |dir| if ((try dir.stat(io)).permissions.toMode() & 0o077 != 0) return error.InsecureHome;
+    const user = if (user_dir) |dir| try cfg.readOptional(a, io, dir, "config.json") else "{}";
+    _ = try cfg.parseChecked(a, user, "{}", &field);
+    location = ".octoii/config.json (project)";
+    const local = if (separate) try cfg.readOptional(a, io, project, ".octoii/config.json") else "{}";
+    const config = try cfg.parseChecked(a, user, local, &field);
+    location = "config.json (effective model)";
+    if (config.selected != null) _ = try config.select(null);
+    location = "~/.octoii/mcp.json";
+    const servers = if (user_dir) |dir| try cfg.readOptional(a, io, dir, "mcp.json") else "{}";
+    try oct.McpClient.checkConfig(a, servers, null, &field);
+    location = ".octoii/mcp.json (project)";
+    const overlay = if (separate) try cfg.readOptional(a, io, project, ".octoii/mcp.json") else "{}";
+    try oct.McpClient.checkConfig(a, servers, .{ .root = root, .bytes = overlay }, &field);
+    try cli.write(io, "Configuration valid. No credentials checked or services started.\n");
+}
+
 fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void {
     const io = init.io;
     const a = init.arena.allocator();
     if (args.len == 1 and (eq(u8, args[0], "--help") or eq(u8, args[0], "--version"))) return cli.write(io, if (eq(u8, args[0], "--help")) cli.help else "octoii 0.1.0-dev\n");
+    if (args.len == 1 and eq(u8, args[0], "--check-config")) return checkConfig(init);
     const opts = try cli.parse(args);
     report.verbose = opts.verbose;
     report.interactive = !opts.print;

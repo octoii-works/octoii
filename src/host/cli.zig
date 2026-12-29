@@ -9,7 +9,9 @@ pub const help =
     \\Octoii — coding agent
     \\
     \\Usage: octoii [-p [--json]] [-m provider/model] [-c | -r [id]] [--shell] [--project-mcp] [prompt]
-    \\       octoii --help | --version
+    \\       octoii --check-config | --help | --version
+    \\
+    \\  --check-config  Validate user and project JSON files offline, including MCP.
     \\
     \\  -p           Run one task and print the final answer. Accepts piped input.
     \\  --json       Emit JSONL with -p.
@@ -188,6 +190,8 @@ pub const Reporter = struct {
             error.ModelRequired, error.UnknownModel => "Configure model and providers.<provider>.models.<id>.contextWindow in ~/.octoii/config.json.",
             error.OAuthLoginRequired, error.AuthenticationFailed => "Sign in again with /login or /mcp login NAME.",
             error.LoginCancelled => "Login cancelled.",
+            error.OAuthScopeMismatch => "The MCP server requested scopes outside the configured scope.",
+            error.InvalidOAuthChallenge => "The server returned an invalid OAuth challenge.",
             error.OAuthDenied => "Authorization denied.",
             error.OAuthTimeout => "Authorization timed out.",
             error.EndpointMismatch => "The configured endpoint or OAuth binding does not match.",
@@ -202,6 +206,8 @@ pub const Reporter = struct {
             error.ThreadNotFound => "No matching thread in this working directory.",
             error.ProjectMcpChanged => "Project MCP configuration changed. Review .octoii/mcp.json and restart with --project-mcp to load it.",
             error.ProjectMcpOAuth => "Configure OAuth servers in ~/.octoii/mcp.json only.",
+            error.InvalidSchemaHint => "The $schema editor hint must be a non-empty string.",
+            error.UnknownField => "Unknown configuration field. Check the schema for this file.",
             error.InvalidMcpConfig => "Check mcp.json server names, transports and the 16-server limit.",
             error.UntrustedProvider => "Project configuration cannot override provider endpoints or authentication.",
             error.TurnFailed => "The model did not complete this turn.",

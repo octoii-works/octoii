@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Octoii project MCP servers",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {"type": "string", "minLength": 1, "description": "Editor hint only. Octoii never fetches this URL."},
+    "mcpServers": {
+      "$ref": "mcp.schema.json#/$defs/servers",
+      "additionalProperties": {"$ref": "mcp.schema.json#/$defs/server", "properties": {"oauth": {"type": "null"}}}
+    }
+  }
+}

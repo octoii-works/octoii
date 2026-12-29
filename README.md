@@ -23,6 +23,17 @@ The [public consumer test](probes/kernel.zig) imports `octoii` through the build
 
 Build on macOS or Linux with `zig build -Doptimize=ReleaseSafe`. The executable is `zig-out/bin/octoii`. For development, `zig build run -- --help` forwards arguments to the same entry point.
 
+Run `octoii --check-config` to validate both user and project settings offline. This also checks project MCP declarations without enabling them. The check uses the CLI parsers, verifies the selected model if present and checks the combined server limit. It does not read credentials, contact a provider, start commands or create a Thread. Invalid settings return exit status 2 with a file label and a schema path when available.
+
+A native install includes four [Draft 2020-12 schemas](docs/config.schema.json) under `share/octoii/`. Keep the files together for relative references. Set the optional `$schema` field to the appropriate file URI in your editor. Octoii treats this field as an editor hint and never fetches it.
+
+| Settings file | Schema |
+| --- | --- |
+| `~/.octoii/config.json` | [config.schema.json](docs/config.schema.json) |
+| `.octoii/config.json` | [project-config.schema.json](docs/project-config.schema.json) |
+| `~/.octoii/mcp.json` | [mcp.schema.json](docs/mcp.schema.json) |
+| `.octoii/mcp.json` | [project-mcp.schema.json](docs/project-mcp.schema.json) |
+
 Create a private `~/.octoii` directory with mode 0700. Put a model selection and the model's documented window in `~/.octoii/config.json`. Replace the example model ID and window below with your actual deployment.
 
 ```json
@@ -88,7 +99,9 @@ Background OAuth refresh is **off by default**. Expiring credentials are still r
 
 When enabled, a host worker runs for the lifetime of the CLI session. It schedules renewal before expiry by 20% of the original lifetime, capped at 60 seconds. It checks for changes from other processes at least every 30 seconds when idle. Login and configuration reload update the schedule. Each request also checks the binding and expiry. Concurrent processes share a file lock and reuse a completed rotation. Transient background failures retry after 15 seconds. A revoked grant requires a new login. Check `/model` or `/mcp` for refresh status. Print mode can refresh existing credentials. Login requires a terminal. Closing Octoii stops the worker.
 
-For an HTTPS MCP server, add only the `oauth` object to its user `mcpServers` entry. Use `/mcp login NAME` and `/mcp logout NAME`. The client checks [protected resource metadata](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) at the well-known path or origin and includes the exact server URL as the resource. The server must advertise the configured issuer. Custom Authorization headers cannot be combined with OAuth. Dynamic registration and challenge-only metadata locations are unsupported.
+For an HTTPS MCP server, add only the `oauth` object to its user `mcpServers` entry. Use `/mcp login NAME` and `/mcp logout NAME`. During login the client sends an anonymous `server/discover` without custom headers or session IDs. It uses [MCP protected resource discovery](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/authorization-server-discovery) to read `resource_metadata` from a 401 Bearer challenge. Without a hint it tries the resource-specific well-known path and then the origin. Octoii accepts metadata URLs only on the server or configured issuer origin over HTTPS. Redirects are disabled. The document must identify the exact MCP URL and list the configured issuer.
+
+If a configured scope would omit a required challenge scope, login stops before opening the authorization link. With no configured scope, Octoii requests the challenge scopes or, if absent, the resource's `scopes_supported`. Review the requested scopes in your browser. OAuth cannot be combined with custom Authorization headers. Dynamic registration and incremental authorization after a 403 are unsupported.
 
 Provider and MCP credentials are stored in separate plaintext files, `~/.octoii/auth.json` and `~/.octoii/mcp-auth.json`, both mode 0600. Endpoint, issuer, client ID and scope must match. Logout removes the local record. Remote grants are managed by the issuer.
 
@@ -154,6 +167,8 @@ The terminal handles [session-based elicitation](https://modelcontextprotocol.io
  A form accepts a flat JSON object with supported primitive fields and enumerated choices. Review it and type `send`, `edit` or `decline`. Esc cancels the question. Unsupported constraints are rejected. Sensitive-field detection is heuristic. Never enter secrets or payment details. When a system URL opener is available, the CLI shows the requesting server and HTTPS destination host. Type `open` to navigate. The URL query and raw answers stay outside Thread and script history.
 
 SDK hosts can supply `McpClient.handler` before connecting. A callback runs on the operation worker and receives the original ticket, server identity, RPC ID, question and cancellable I/O. Use `pollIdle()` on the serial caller to collect ready connections and start background refreshes. Before dispatch, use `poll()` to join any pending catalog refreshes, then install the updated definitions. An SDK host reloading an idle session in the same environment can call `prepareReload(&previous)` on the fresh client before `connect`. Release the failed candidate or the replaced client before dispatching through the survivor. Without a handler, including in `-p`, the client advertises no elicitation capability. An unexpected input request fails with `input_required`. SDK hosts using OAuth can supply an open private directory in `McpClient.auth_dir` and keep it open until the client is deinitialized.
+
+The [schema probe](probes/schemas.py) uses `jsonschema==4.23.0` in a separate test environment. After installing that test dependency, run `python3 probes/schemas.py zig-out/bin/octoii zig-out/share/octoii` to compare the installed schemas and CLI on the same examples. Runtime checks also cover UTF-8 byte limits, duplicate keys, selected model resolution and cross-file constraints.
 
 Run `python3 probes/cli.py` after building to exercise the terminal, durable resume, file tools and both MCP transports against local fixtures. The [stateless fixture](probes/stateless_mcp.py) covers multi-round input, missing replies and subscription routing. The tests use an isolated home directory and require no provider credentials.
 

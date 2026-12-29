@@ -1,24 +1,55 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Octoii configuration",
+  "title": "Octoii user settings",
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "model": { "$ref": "#/$defs/model" },
-    "reasoning": { "type": ["string", "null"] },
-    "shellLogRetentionDays": { "type": ["integer", "null"], "minimum": 1, "maximum": 36500, "description": "User-level only. Retain logs indefinitely when omitted." },
+    "$schema": {"type": "string", "minLength": 1, "description": "Editor hint only. Octoii never fetches this URL."},
+    "model": {"$ref": "#/$defs/model"},
+    "reasoning": {"$ref": "#/$defs/reasoning"},
+    "tools": {"$ref": "#/$defs/tools"},
+    "compaction": {"$ref": "#/$defs/compaction"},
+    "shellLogRetentionDays": {"type": ["integer", "null"], "minimum": 1, "maximum": 36500},
+    "oauthBackgroundRefresh": {"type": "boolean", "default": false},
     "providers": {
-      "type": "object",
-      "propertyNames": { "minLength": 1, "pattern": "^[^/]+$" },
-      "additionalProperties": { "$ref": "#/$defs/provider" }
+      "type": ["object", "null"],
+      "propertyNames": {"type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^[^/]+$"},
+      "properties": {
+        "openai": {"$ref": "#/$defs/provider"},
+        "openrouter": {"$ref": "#/$defs/provider"},
+        "anthropic": {"$ref": "#/$defs/provider", "properties": {"oauth": {"type": "null"}}},
+        "deepseek": {"$ref": "#/$defs/provider"}
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/provider",
+        "required": ["protocol", "baseUrl"],
+        "properties": {
+          "protocol": {"$ref": "#/$defs/protocol"},
+          "baseUrl": {"type": "string", "pattern": "^https?://[^@/?#\\s\\\\]+(?:/[^?#\\s\\\\]*)?$"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "model": {
+      "type": ["string", "null"],
+      "pattern": "^[^/]{1,1024}/[\\s\\S]{1,4096}$",
+      "description": "Provider followed by a slash and model ID. The runtime measures limits in UTF-8 bytes."
     },
+    "reasoning": {"enum": [null, "off", "minimal", "low", "medium", "high", "xhigh", "max"]},
+    "protocol": {"enum": ["responses", "completions", "messages"]},
     "tools": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "disabled": {
           "type": "array",
-          "items": { "enum": ["read", "write", "edit", "grep", "glob", "shell", "execute"] }
+          "items": {
+            "anyOf": [
+              {"enum": ["read", "write", "edit", "grep", "glob", "shell", "execute"]},
+              {"type": "string", "pattern": "\\."}
+            ]
+          }
         }
       }
     },
@@ -26,31 +57,82 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "threshold": { "type": "integer", "minimum": 1, "maximum": 100, "default": 80 },
-        "keepTurns": { "type": "integer", "minimum": 0, "maximum": 65535, "default": 4 },
-        "model": { "$ref": "#/$defs/model" }
+        "reserveTokens": {"type": "integer", "minimum": 1, "maximum": 4294967295, "default": 16384},
+        "keepRecentTokens": {"type": "integer", "minimum": 0, "maximum": 4294967295, "default": 20000}
       }
     },
-    "mcp": { "type": "object", "description": "Host-defined service declarations. Loading settings does not connect to services." }
-  },
-  "$defs": {
-    "model": {
-      "type": ["string", "null"],
-      "pattern": "^[^/\\x00-\\x20\\x7f]+/[^\\x00-\\x20\\x7f]+$",
-      "maxLength": 512,
-      "description": "Provider name followed by a slash and a model identifier. Runtime limit is 512 UTF-8 bytes."
+    "oauth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["issuer", "clientId"],
+      "properties": {
+        "issuer": {"type": "string", "pattern": "^https://[^@/?#\\s\\\\]+(?:/[^?#\\s\\\\]*)?$", "maxLength": 4096},
+        "clientId": {"type": "string", "pattern": "^[!-~]+$", "maxLength": 512},
+        "scope": {"type": "string", "pattern": "^[ !#-\\[\\]-~]*$", "maxLength": 2048}
+      }
+    },
+    "pricing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "input": {"type": ["number", "null"], "minimum": 0},
+        "output": {"type": ["number", "null"], "minimum": 0},
+        "cacheRead": {"type": ["number", "null"], "minimum": 0},
+        "cacheWrite": {"type": ["number", "null"], "minimum": 0}
+      },
+      "description": "USD per million tokens."
+    },
+    "modelFields": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contextWindow": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+        "maxOutputTokens": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 4294967295}, {"type": "null"}]},
+        "name": {"type": ["string", "null"]},
+        "protocol": {"anyOf": [{"$ref": "#/$defs/protocol"}, {"type": "null"}]},
+        "reasoning": {"type": "boolean", "default": false},
+        "tools": {"type": "boolean", "default": true},
+        "input": {"type": "array", "items": {"enum": ["text", "image"]}, "contains": {"const": "text"}, "default": ["text"]},
+        "pricing": {"anyOf": [{"$ref": "#/$defs/pricing"}, {"type": "null"}]}
+      }
+    },
+    "models": {
+      "type": "object",
+      "propertyNames": {"type": "string", "minLength": 1, "maxLength": 4096},
+      "additionalProperties": {"$ref": "#/$defs/modelFields", "required": ["contextWindow"]}
     },
     "provider": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["protocol", "baseUrl"],
       "properties": {
-        "protocol": { "type": "string", "minLength": 1, "examples": ["responses", "completions"] },
-        "baseUrl": { "type": "string", "format": "uri", "pattern": "^https?://[^@/?#]+(?:/[^?#]*)?$" },
-        "contextWindow": { "type": ["integer", "null"], "minimum": 1, "maximum": 4294967295, "description": "Required for each model selected in the CLI." },
-        "imageInput": { "type": "boolean", "default": true },
-        "stream": { "type": "boolean", "default": true }
-      }
+        "baseUrl": {
+          "anyOf": [{"type": "string", "pattern": "^https?://[^@/?#\\s\\\\]+(?:/[^?#\\s\\\\]*)?$"}, {"type": "null"}]
+        },
+        "protocol": {"anyOf": [{"$ref": "#/$defs/protocol"}, {"type": "null"}]},
+        "auth": {"enum": [null, "none", "apiKey", "oauth"]},
+        "oauth": {"anyOf": [{"$ref": "#/$defs/oauth"}, {"type": "null"}]},
+        "stream": {"type": "boolean", "default": true},
+        "models": {"anyOf": [{"$ref": "#/$defs/models"}, {"type": "null"}]},
+        "contextWindow": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 4294967295}, {"type": "null"}]},
+        "imageInput": {"type": "boolean", "default": false}
+      },
+      "allOf": [
+        {
+          "if": {"required": ["auth"], "properties": {"auth": {"const": "oauth"}}},
+          "then": {"required": ["oauth"], "properties": {"oauth": {"type": "object"}}}
+        },
+        {
+          "if": {"required": ["oauth"], "properties": {"oauth": {"type": "object"}}},
+          "then": {
+            "properties": {
+              "auth": {"enum": [null, "oauth"]},
+              "baseUrl": {
+                "anyOf": [{"type": "string", "pattern": "^https://[^@/?#\\s\\\\]+(?:/[^?#\\s\\\\]*)?$"}, {"type": "null"}]
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }
