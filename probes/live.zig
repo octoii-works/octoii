@@ -84,8 +84,8 @@ pub fn main(init: std.process.Init) !void {
             break :blk end;
         } else try th.step(input);
         var finished = false;
-        for (0..40) |n| {
-            var next: ?oct.Input = null;
+        var replies: std.ArrayList(oct.Input) = .empty;
+        for (0..160) |n| {
             for (outputs) |item| switch (item) {
                 .effect => |effect| switch (effect) {
                     .model => |req| {
@@ -97,14 +97,18 @@ pub fn main(init: std.process.Init) !void {
                             std.debug.print("attempt {d}: {s}, HTTP {?d}, {s}\n", .{ requests, @tagName(failure.kind), failure.status, failure.message });
                         }
                         std.debug.print("request {d}: {s}, total tokens {?d}\n", .{ requests, @tagName(result.status), if (result.usage) |u| u.total else null });
-                        next = .{ .model_event = .{ .ticket = req.ticket, .timestamp = 10 + n, .data = .{ .finished = result } } };
+                        try replies.append(a, .{ .model_event = .{ .ticket = req.ticket, .timestamp = 10 + n, .data = .{ .finished = result } } });
                     },
-                    .discover => |request| next = .{ .discovered = try oct.discover(env, io, a, request, 10 + n) },
+                    .discover => |request| {
+                        var reply = try oct.discover(env, io, a, request, 10 + n);
+                        reply.binding = try a.dupe(u8, reply.binding);
+                        try replies.append(a, .{ .discovered = reply });
+                    },
                     .tool => |call| {
                         if (code) {
                             if (turn != 0 or reads != 0 or !std.mem.eql(u8, call.name, external.name)) return error.UnexpectedTool;
                             reads += 1;
-                            next = .{ .tool_result = .{ .ticket = call.ticket, .timestamp = 10 + n, .status = .completed, .output = &.{.{ .text = .{ .text = "kestrel-921" } }} } };
+                            try replies.append(a, .{ .tool_result = .{ .ticket = call.ticket, .timestamp = 10 + n, .status = .completed, .output = &.{.{ .text = .{ .text = "kestrel-921" } }} } });
                             continue;
                         }
                         if (compact and turn == 1) return error.UnexpectedTool;
@@ -117,11 +121,11 @@ pub fn main(init: std.process.Init) !void {
                             if (std.mem.eql(u8, call.name, "edit")) observed_edit = true;
                         }
                         std.debug.print("tool {s}: {s}\n", .{ call.name, @tagName(result.status) });
-                        next = .{ .tool_result = result };
+                        try replies.append(a, .{ .tool_result = result });
                     },
                     .timer => |timer| {
                         try io.sleep(.fromMilliseconds(@intCast(timer.due_ms - (9 + n))), .awake);
-                        next = .{ .wake = .{ .ticket = timer.ticket, .timestamp = timer.due_ms } };
+                        try replies.append(a, .{ .wake = .{ .ticket = timer.ticket, .timestamp = timer.due_ms } });
                     },
                     else => return error.UnexpectedEffect,
                 },
@@ -138,7 +142,8 @@ pub fn main(init: std.process.Init) !void {
                 },
             };
             if (finished) break;
-            outputs = try th.step(next orelse return error.MissingAction);
+            if (replies.items.len == 0) return error.MissingAction;
+            outputs = try th.step(replies.orderedRemove(0));
         }
         if (!finished) return error.MissingTurnEnd;
         if (code) {

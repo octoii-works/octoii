@@ -77,8 +77,16 @@ const Active = struct {
     options: model.ModelOptions,
     policy: model.RetryPolicy,
     tool: ?tools.Frame = null,
+    reads: ?tools.Reads = null,
+    provisional: ?Entry = null,
+
     assistant: ?ids.EntryId = null,
     response: stream.Stream = .{},
+
+    fn cancelling(self: Active) bool {
+        if (self.reads) |reads| return reads.cancelling;
+        return self.tool != null and self.tool.?.cancelling;
+    }
 };
 
 pub const Thread = struct {
@@ -129,7 +137,7 @@ pub const Thread = struct {
     context: std.ArrayList(msg.Message) = .empty,
     progress: std.ArrayList(u8) = .empty,
     outputs: [32]Output = undefined,
-    child_paths: [8][1][]const u8 = undefined,
+    child_paths: [tools.Reads.limit][1][]const u8 = undefined,
     pump: ?u64 = null,
     registry: ?Arena = null,
     vm: @import("codemode.zig").Session = .{},
@@ -233,7 +241,12 @@ pub const Thread = struct {
 
     pub fn status(self: *const Thread) ThreadStatus {
         if (self.preparation_ticket != null or self.lookup != null or self.initial != null or self.pending != null or self.loading != null) return .waiting;
-        if (self.active) |active| if (active.tool) |f| if (f.stage != .running) return .waiting;
+        if (self.active) |active| {
+            if (active.tool) |f| if (f.stage != .running) return .waiting;
+            if (active.reads) |reads| for (reads.slots) |slot| {
+                if (slot == .open and (slot.open.stage == .before or slot.open.stage == .after)) return .waiting;
+            };
+        }
         return if (self.active != null or self.summary != null) .running else .idle;
     }
 
@@ -323,8 +336,9 @@ pub const Thread = struct {
         } else if (active) |ex| {
             fresh.active = .{ .model = ex.model, .source = ex.source, .turn = ex.turn, .ticket = ex.ticket, .retry_at = ex.retry_at, .policy = ex.retry_policy, .options = ex.options };
             fresh.loading = timestamp;
-            if (ex.tool) |f| {
-                fresh.active.?.tool = f;
+            if (ex.tool != null or ex.reads != null) {
+                fresh.active.?.tool = ex.tool;
+                fresh.active.?.reads = ex.reads;
                 const bound = ex.binding != null and fresh.catalog.binding != null and std.mem.eql(u8, ex.binding.?, fresh.catalog.binding.?);
                 _ = try fresh.toolStep(timestamp, .{ .recover = bound });
             } else if (!ex.cancelling and ex.retry_at != null) {
@@ -436,10 +450,16 @@ pub const Thread = struct {
             return out;
         }
         const parent = if (self.active) |active| active.tool else null;
-        const frame = if (parent) |f| switch (input) {
-            inline .discovered, .tool_progress, .tool_result, .hook_resolved, .transformed => |r| @import("thread/script.zig").target(f, r.ticket),
-            else => f,
-        } else null;
+        const reads = if (self.active) |active| active.reads else null;
+        const frame = switch (input) {
+            inline .discovered, .tool_progress, .tool_result, .hook_resolved, .transformed => |r| if (reads) |batch|
+                batch.target(r.ticket)
+            else if (parent) |f|
+                @import("thread/script.zig").target(f, r.ticket)
+            else
+                null,
+            else => parent,
+        };
         switch (input) {
             .select_model => unreachable,
             .compact => |c| return self.compact(c.timestamp, c.keep_recent_tokens),
@@ -485,14 +505,14 @@ pub const Thread = struct {
             .cancel => |target| {
                 const active = self.active orelse return &.{};
                 if (target.turn != active.turn) return &.{};
-                if (frame) |f| {
-                    if (f.cancelling) return &.{};
+                if (frame != null or reads != null) {
+                    if (active.cancelling()) return &.{};
                     return self.toolStep(target.timestamp, .cancel);
                 }
                 return self.finish(target.timestamp, .cancelled, null, null);
             },
             .model_event => |e| {
-                if (frame != null) return &.{};
+                if (frame != null or reads != null) return &.{};
                 const active = self.active orelse return &.{};
                 if (active.retry_at != null or !std.meta.eql(e.ticket, active.ticket)) return &.{};
                 return self.receive(e) catch |err| switch (err) {
@@ -532,7 +552,7 @@ pub const Thread = struct {
         if (self.summary != null) return &.{};
         if (self.active != null) {
             if (self.control.requested != null) return &.{};
-            if (self.active.?.tool) |frame| if (frame.cancelling) return &.{};
+            if (self.active.?.cancelling()) return &.{};
             var arena = Arena.init(self.gpa);
             errdefer arena.deinit();
             var control = self.control;
@@ -708,7 +728,7 @@ pub const Thread = struct {
     }
 
     fn prompt(self: *Thread, p: Prompt, found: ?discovery.Materials, checked: bool) ![]const Output {
-        if (self.active) |active| if (active.tool) |f| if (f.cancelling) return self.reject(.{ .kind = .cancelling, .message = "Turn is being cancelled." });
+        if (self.active) |active| if (active.cancelling()) return self.reject(.{ .kind = .cancelling, .message = "Turn is being cancelled." });
         const invalid: event.InputError = .{ .kind = .invalid_input, .message = "Invalid prompt." };
         const large: event.InputError = .{ .kind = .input_too_large, .message = "Prompt exceeds the input limit." };
         if (p.content.len == 0) return self.reject(invalid);
@@ -815,6 +835,24 @@ pub const Thread = struct {
     fn submit(self: *Thread, owner: *Arena, sequence: ids.IdSequence, proposed: changes.Change) ![]const Output {
         var change = proposed;
         var seq = sequence;
+        // Safe reads may run before publication. The next durable boundary
+        // (including steering or a config change) also publishes their origin.
+        if (self.durable and change.provisional) {
+            try self.owners.append(self.gpa, owner.*);
+            self.sequence = seq;
+            if (change.entries.len != 0) self.active.?.provisional = change.entries[0];
+            var n: usize = 0;
+            for (change.notices) |notice| {
+                self.outputs[n] = .{ .event = notice };
+                n += 1;
+            }
+            return self.applyReads(change, n);
+        }
+        if (self.active) |active| if (active.provisional) |row| {
+            const a = owner.allocator();
+            change.entries = try std.mem.concat(a, Entry, &.{ &.{row}, change.entries });
+            change.items = try std.mem.concat(a, msg.Message, &.{ &.{row.data.message}, change.items });
+        };
         if (change.next != null and !change.resuming and self.catalog.code_prompt != null) {
             try @import("thread/prepare.zig").refreshDirectory(self, owner.allocator(), &seq, &change);
         }
@@ -927,6 +965,12 @@ pub const Thread = struct {
                 execution.steering = pending;
                 state.execution = execution;
             }
+        } else if (change.reads) |batch| {
+            var ex = self.activeSnapshot();
+            if (change.entries.len != 0) ex.cutoff = change.entries[change.entries.len - 1].id;
+            ex.reads = batch;
+            ex.cancelling = batch.cancelling;
+            state.execution = ex;
         } else if (change.tool) |f| {
             var ex = self.activeSnapshot();
             if (change.entries.len != 0) ex.cutoff = change.entries[change.entries.len - 1].id;
@@ -980,7 +1024,7 @@ pub const Thread = struct {
 
     fn activeSnapshot(self: *const Thread) storage.Execution {
         const active = self.active.?;
-        return .{ .ticket = active.ticket, .turn = active.turn, .model = active.model, .binding = self.catalog.binding, .tool = active.tool, .cutoff = self.requestCutoff(), .source = active.source, .options = active.options, .retry_policy = active.policy, .retry_at = active.retry_at, .steering = self.steering.items };
+        return .{ .ticket = active.ticket, .turn = active.turn, .model = active.model, .binding = self.catalog.binding, .tool = active.tool, .reads = active.reads, .cancelling = active.cancelling(), .cutoff = if (active.provisional) |row| row.id else self.requestCutoff(), .source = active.source, .options = active.options, .retry_policy = active.policy, .retry_at = active.retry_at, .steering = self.steering.items };
     }
 
     fn retryCommit(self: *Thread) ![]const Output {
@@ -1047,7 +1091,32 @@ pub const Thread = struct {
         }
     }
 
+    fn applyReads(self: *Thread, change: changes.Change, start: usize) []const Output {
+        self.active.?.response.deinit(self.gpa);
+        self.active.?.reads = change.reads;
+        return self.launchFrames(change.launch, start);
+    }
+
+    fn launchFrames(self: *Thread, frames: []const tools.Frame, start: usize) []const Output {
+        var i = start;
+        for (frames, 0..) |child, n| {
+            if (child.cancelling) {
+                self.outputs[i] = .{ .effect = .{ .cancel = child.ticket } };
+            } else if (child.discovery) |ticket| {
+                self.child_paths[n][0] = child.arguments.object.get("path").?.string;
+                self.outputs[i] = .{ .effect = .{ .discover = .{ .ticket = ticket, .binding = self.catalog.binding.?, .query = .{ .paths = &self.child_paths[n] } } } };
+            } else if (child.stage == .running) {
+                self.outputs[i] = .{ .event = .{ .tool_start = child.ticket } };
+                i += 1;
+                self.outputs[i] = .{ .effect = .{ .tool = child.invocation() } };
+            } else self.outputs[i] = .{ .effect = .{ .hook = .{ .call = child.invocation(), .result = child.result, .structured_output = child.structured_output } } };
+            i += 1;
+        }
+        return self.outputs[0..i];
+    }
+
     fn apply(self: *Thread, payload: Arena, state: storage.State, change: changes.Change) []const Output {
+        if (self.active) |*active| active.provisional = null;
         self.config = state.config;
         if (change.binding) |binding| self.bind(binding);
         if (self.vm.machine) |m| {
@@ -1092,6 +1161,11 @@ pub const Thread = struct {
         }
         self.outputs[i] = .{ .event = .{ .committed = .{ .position = state.position, .entries = change.entries, .attachments = change.attachments } } };
         i += 1;
+        for (change.revoke) |ticket| {
+            self.outputs[i] = .{ .effect = .{ .cancel = ticket } };
+            i += 1;
+        }
+        if (change.reads != null) return self.applyReads(change, i);
         if (change.fork or change.queue_compact or (change.config != null and change.window == null)) return self.outputs[0..i];
         if (change.summary) |job| {
             if (self.active) |*active| {
@@ -1164,20 +1238,7 @@ pub const Thread = struct {
             self.active.?.tool = f;
             if (f.script) |script| {
                 if (script.ready) self.pump = change.timestamp;
-                for (change.launch, 0..) |child, n| {
-                    if (child.cancelling) {
-                        self.outputs[i] = .{ .effect = .{ .cancel = child.ticket } };
-                    } else if (child.discovery) |ticket| {
-                        self.child_paths[n][0] = child.arguments.object.get("path").?.string;
-                        self.outputs[i] = .{ .effect = .{ .discover = .{ .ticket = ticket, .binding = self.catalog.binding.?, .query = .{ .paths = &self.child_paths[n] } } } };
-                    } else if (child.stage == .running) {
-                        self.outputs[i] = .{ .event = .{ .tool_start = child.ticket } };
-                        i += 1;
-                        self.outputs[i] = .{ .effect = .{ .tool = child.invocation() } };
-                    } else self.outputs[i] = .{ .effect = .{ .hook = .{ .call = child.invocation(), .result = child.result, .structured_output = child.structured_output } } };
-                    i += 1;
-                }
-                return self.outputs[0..i];
+                return self.launchFrames(change.launch, i);
             }
             if (f.cancelling) {
                 self.outputs[i] = .{ .effect = .{ .cancel = f.ticket } };

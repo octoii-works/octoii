@@ -701,14 +701,15 @@ test "tools are paired before compaction, then discovery and steering precede th
         \\{"path":"file"}
     );
     var out = try sendCalls(&th, first.ticket, &.{ read, read });
-    const one = out[out.len - 1].effect.tool;
+    const one = out[out.len - 3].effect.tool;
+    const two = out[out.len - 1].effect.tool;
     const manual = octoii.Input{ .compact = .{ .timestamp = 11, .keep_recent_tokens = 0 } };
     _ = try th.step(manual);
     try t.expectEqual(0, (try th.step(manual)).len);
     _ = try th.step(.{ .prompt = .{ .timestamp = 12, .content = &.{.{ .text = .{ .text = "first guidance" } }} } });
-    out = try driveDiscovery(&th, try th.step(.{ .tool_result = try octoii.executeTool(env, t.io, a, one, 13) }));
-    const two = out[out.len - 1].effect.tool;
-    out = try driveDiscovery(&th, try th.step(.{ .tool_result = try octoii.executeTool(env, t.io, a, two, 14) }));
+    out = try driveDiscovery(&th, try th.step(.{ .tool_result = try octoii.executeTool(env, t.io, a, two, 13) }));
+    for (out) |item| try t.expect(item == .event);
+    out = try driveDiscovery(&th, try th.step(.{ .tool_result = try octoii.executeTool(env, t.io, a, one, 14) }));
     const summary = out[out.len - 1].effect.model;
     try t.expectEqual(.summary, summary.purpose);
     try t.expectEqual(4, summary.items.len);
@@ -1319,4 +1320,290 @@ test "long multiline script output keeps the last line and the host receives the
         }
     };
     try t.expect(found);
+}
+
+test "parallel reads checkpoint completed siblings with steering and retry only unfinished work" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: FixtureStore = .{ .owner = a };
+    const store = octoii.Store.init(&fixture);
+    var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
+    defer fs.deinit();
+    const env: octoii.ExecutionEnv = .{ .fs = fs.interface("mem"), .cwd = "/project" };
+    try env.fs.write.?(env.fs.context, t.io, "/project/file", "hello");
+    const opts: octoii.ThreadOptions = .{ .id = octoii.ThreadId.init(100, 1), .model = try octoii.ModelRef.parse("demo/one"), .env = env, .durable = true };
+    var first: octoii.Ticket = undefined;
+    var second: octoii.Ticket = undefined;
+    {
+        var th = try octoii.Thread.init(t.allocator, opts);
+        defer th.deinit();
+        const req = (try publish(&th, store, a, try driveDiscovery(&th, try th.step(start_input))))[4].effect.model;
+        const out = try sendCalls(&th, req.ticket, &.{
+            try callBlock(a, "read",
+                \\{"path":"file"}
+            ),
+            try callBlock(a, "glob",
+                \\{"pattern":"*"}
+            ),
+        });
+        first = out[out.len - 3].effect.tool.ticket;
+        const b = out[out.len - 1].effect.tool;
+        second = b.ticket;
+        const reply = octoii.Input{ .tool_result = try octoii.executeTool(env, t.io, a, b, 4) };
+        try t.expectEqual(second, (try th.step(reply))[0].event.tool_end.ticket);
+        try t.expectEqual(0, (try th.step(reply)).len);
+        try t.expectEqual(1, fixture.position.?.revision);
+        const checkpoint = (try th.step(.{ .prompt = .{ .timestamp = 5, .content = &.{.{ .text = .{ .text = "next" } }} } }))[0].effect.commit;
+        _ = try store.commit(a, checkpoint);
+        const state = try octoii.decodeState(a, checkpoint.state);
+        const slots = state.execution.?.reads.?.slots;
+        try t.expectEqual(first, slots[0].open.ticket);
+        try t.expectEqual(second.id, slots[1].done.call_id);
+        // Simulate a lost confirmation and process death.
+    }
+    var restored = try octoii.Thread.init(t.allocator, opts);
+    defer restored.deinit();
+    const replay = try publish(&restored, store, a, try recover(&restored, store, a));
+    var count: usize = 0;
+    for (replay) |item| if (item == .effect) {
+        count += 1;
+        try t.expectEqual(try first.retry(), item.effect.tool.ticket);
+    };
+    try t.expectEqual(1, count);
+    const call = replay[replay.len - 1].effect.tool;
+    try t.expectEqual(0, (try restored.step(childReply(first, 1))).len);
+    const read = try octoii.executeTool(env, t.io, a, call, 10);
+    const next = try publish(&restored, store, a, try driveDiscovery(&restored, try restored.step(.{ .tool_result = read })));
+    const items = next[next.len - 1].effect.model.items;
+    try t.expectEqual(5, items.len);
+    try t.expectEqual(first.id, items[2].tool_result.call_id);
+    try t.expectEqual(second.id, items[3].tool_result.call_id);
+    try t.expectEqualStrings("next", items[4].user.content[0].text.text);
+}
+
+test "top-level parallel window refills, rejects late work and publishes in declaration order" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
+    defer fs.deinit();
+    const env: octoii.ExecutionEnv = .{ .fs = fs.interface("mem"), .cwd = "/project" };
+    var fixture: FixtureStore = .{ .owner = a };
+    const store = octoii.Store.init(&fixture);
+    var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(100, 2), .model = try octoii.ModelRef.parse("demo/one"), .env = env, .durable = true });
+    defer th.deinit();
+    const req = (try publish(&th, store, a, try driveDiscovery(&th, try th.step(start_input))))[4].effect.model;
+    const block = try callBlock(a, "grep",
+        \\{"pattern":"example"}
+    );
+    const calls: [32]octoii.AssistantContent = @splat(block);
+    var out = try sendCalls(&th, req.ticket, &calls);
+    var tickets: [32]octoii.Ticket = undefined;
+    var issued: usize = 0;
+    for (0..32) |n| {
+        for (out) |item| if (item == .effect) {
+            tickets[issued] = item.effect.tool.ticket;
+            issued += 1;
+        };
+        try t.expectEqual(@min(8 + n, 32), issued);
+        const ticket = tickets[if (n < 25) 7 + n else 31 - n];
+        try t.expectEqual(1, (try th.step(.{ .tool_progress = .{ .ticket = ticket, .output = "working" } })).len);
+        out = try th.step(childReply(ticket, 5));
+    }
+    const next = try publish(&th, store, a, out);
+    const model = next[next.len - 1].effect.model;
+    for (model.items[2..], tickets) |item, ticket| try t.expectEqual(ticket.id, item.tool_result.call_id);
+    try t.expectEqual(0, (try th.step(childReply(tickets[0], 3))).len);
+    _ = try publish(&th, store, a, try sendCalls(&th, model.ticket, &.{.{ .text = .{ .text = "done" } }}));
+    try t.expectEqual(3, fixture.position.?.revision);
+}
+
+test "native reads overlap, deliver a later completion first and join on cancellation" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    const Io = std.Io;
+    const Host = struct {
+        fs: octoii.MemoryFS = .{ .gpa = t.allocator },
+        started: Io.Event = .unset,
+        both: Io.Event = .unset,
+        release: Io.Event = .unset,
+        cancel: bool,
+        second: octoii.CallId = undefined,
+        ends: usize = 0,
+
+        fn open(ctx: *anyopaque, io: Io, a: std.mem.Allocator, path: []const u8) !octoii.FileReader {
+            const fs: *octoii.MemoryFS = @ptrCast(@alignCast(ctx));
+            const self: *@This() = @fieldParentPtr("fs", fs);
+            const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
+            if (std.mem.eql(u8, path, "/project/a")) {
+                self.started.set(io);
+                try self.release.waitTimeout(io, timeout);
+            } else if (std.mem.eql(u8, path, "/project/b")) {
+                try self.started.waitTimeout(io, timeout);
+                self.both.set(io);
+                if (self.cancel) try self.release.waitTimeout(io, timeout);
+            }
+            return fs.interface("mem").openFile(io, a, path);
+        }
+
+        fn observe(ctx: *anyopaque, ev: octoii.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev != .tool_end) return;
+            if (self.cancel) {
+                try t.expectEqual(.cancelled, ev.tool_end.status);
+            } else if (self.ends == 0) {
+                try t.expectEqual(self.second, ev.tool_end.ticket.id);
+                self.release.set(t.io);
+            }
+            self.ends += 1;
+        }
+
+        fn answer(_: *anyopaque, _: std.mem.Allocator, req: octoii.ModelRequest, _: ?octoii.TextObserver) !octoii.ModelResponse {
+            try t.expectEqualStrings("A", req.items[2].tool_result.content[0].text.text);
+            try t.expectEqualStrings("B", req.items[3].tool_result.content[0].text.text);
+            return .{ .content = &.{.{ .text = .{ .text = "done" } }} };
+        }
+
+        fn wait(ctx: *anyopaque, _: *const Io.Event) !?octoii.native_driver.Control {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.both.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(4) } });
+            return .cancel;
+        }
+        fn notice(_: *anyopaque, _: []const u8) !void {}
+    };
+    for ([_]bool{ false, true }) |cancel| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var host: Host = .{ .cancel = cancel };
+        defer host.fs.deinit();
+        var fs = host.fs.interface("mem");
+        fs.open_file = Host.open;
+        try fs.write.?(fs.context, t.io, "/project/a", "A");
+        try fs.write.?(fs.context, t.io, "/project/b", "B");
+        var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(100, 3), .model = try octoii.ModelRef.parse("demo/one"), .env = .{ .fs = fs, .cwd = "/project" }, .durable = true });
+        defer th.deinit();
+        var fixture: FixtureStore = .{ .owner = a };
+        const store = octoii.Store.init(&fixture);
+        const req = (try publish(&th, store, a, try driveDiscovery(&th, try th.step(start_input))))[4].effect.model;
+        const out = try sendCalls(&th, req.ticket, &.{
+            try callBlock(a, "read",
+                \\{"path":"a"}
+            ),
+            try callBlock(a, "read",
+                \\{"path":"b"}
+            ),
+        });
+        host.second = out[out.len - 1].effect.tool.ticket.id;
+        var driver: octoii.NativeDriver = .{
+            .gpa = t.allocator,
+            .io = t.io,
+            .store = store,
+            .observer = .{ .context = &host, .event = Host.observe },
+            .model = .{ .id = "demo", .context = &host, .generate_fn = Host.answer },
+            .controls = if (cancel) .{ .context = &host, .wait = Host.wait, .notice = Host.notice } else null,
+        };
+        if (cancel) {
+            try t.expectError(error.TurnCancelled, driver.drive(&th, out, null));
+        } else {
+            try driver.drive(&th, out, null);
+            try t.expectEqual(3, fixture.position.?.revision);
+        }
+        try t.expect(host.both.isSet());
+        try t.expectEqual(2, host.ends);
+        try t.expectEqual(.idle, th.status());
+    }
+}
+
+test "parallel hooks restore both phases and cancellation revokes unstarted calls" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
+    defer fs.deinit();
+    const env: octoii.ExecutionEnv = .{ .fs = fs.interface("mem"), .cwd = "/project" };
+    var fixture: FixtureStore = .{ .owner = a };
+    const store = octoii.Store.init(&fixture);
+    const opts: octoii.ThreadOptions = .{ .id = octoii.ThreadId.init(100, 4), .env = env, .model = try octoii.ModelRef.parse("demo/one"), .durable = true, .hooks = .{ .before_tool_call = true, .after_tool_call = true } };
+    var first: octoii.Ticket = undefined;
+    var second: octoii.Ticket = undefined;
+    {
+        var th = try octoii.Thread.init(t.allocator, opts);
+        defer th.deinit();
+        const req = (try publish(&th, store, a, try driveDiscovery(&th, try th.step(start_input))))[4].effect.model;
+        const glob = try callBlock(a, "glob",
+            \\{"pattern":"*"}
+        );
+        const start = try sendCalls(&th, req.ticket, &.{ glob, glob });
+        try t.expect(start.len == 1 and start[0].effect == .commit);
+        const hooks = try publish(&th, store, a, start);
+        first = hooks[hooks.len - 2].effect.hook.call.ticket;
+        second = hooks[hooks.len - 1].effect.hook.call.ticket;
+        const out = try publish(&th, store, a, try th.step(.{ .hook_resolved = .{ .ticket = second, .timestamp = 3, .action = .{ .proceed = null } } }));
+        try t.expectEqual(second, out[out.len - 1].effect.tool.ticket);
+        const post = try publish(&th, store, a, try th.step(childReply(second, 123)));
+        try t.expectEqualStrings("123", try std.json.Stringify.valueAlloc(a, post[post.len - 1].effect.hook.structured_output.?, .{}));
+    }
+    var th = try octoii.Thread.init(t.allocator, opts);
+    defer th.deinit();
+    const pending = try publish(&th, store, a, try recover(&th, store, a));
+    try t.expectEqual(first, pending[pending.len - 2].effect.hook.call.ticket);
+    try t.expectEqual(second, pending[pending.len - 1].effect.hook.call.ticket);
+    try t.expectEqualStrings("123", try std.json.Stringify.valueAlloc(a, pending[pending.len - 1].effect.hook.structured_output.?, .{}));
+    try t.expectEqual(0, (try th.step(childReply(second, 987))).len);
+    const patch: octoii.Input = .{ .transformed = .{ .ticket = second, .timestamp = 12, .patch = .{ .output = &.{.{ .text = .{ .text = "patched" } }} } } };
+    const updated = try publish(&th, store, a, try th.step(patch));
+    for (updated) |item| try t.expect(item == .event);
+    try t.expectEqual(.waiting, th.status());
+    const cancelled = try publish(&th, store, a, try th.step(.{ .cancel = .{ .turn = th.currentTurn().?, .timestamp = 13 } }));
+    var revoked: usize = 0;
+    for (cancelled) |item| if (item == .effect) {
+        try t.expectEqual(first, item.effect.cancel);
+        revoked += 1;
+    };
+    try t.expectEqual(1, revoked);
+    try t.expectEqual(.cancelled, th.context.items[2].tool_result.status);
+    try t.expectEqualStrings("patched", th.context.items[3].tool_result.content[0].text.text);
+    try t.expectEqual(0, (try th.step(patch)).len);
+}
+
+test "restart after cancellation closes active and queued safe reads without redispatch" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
+    defer fs.deinit();
+    var fixture: FixtureStore = .{ .owner = a };
+    const store = octoii.Store.init(&fixture);
+    const opts: octoii.ThreadOptions = .{ .id = octoii.ThreadId.init(100, 5), .env = .{ .fs = fs.interface("mem"), .cwd = "/project" }, .model = try octoii.ModelRef.parse("demo/one"), .durable = true };
+    {
+        var th = try octoii.Thread.init(t.allocator, opts);
+        defer th.deinit();
+        const req = (try publish(&th, store, a, try driveDiscovery(&th, try th.step(start_input))))[4].effect.model;
+        const calls: [12]octoii.AssistantContent = @splat(try callBlock(a, "read",
+            \\{"path":"file"}
+        ));
+        const out = try sendCalls(&th, req.ticket, &calls);
+        const stale = out[out.len - 1].effect.tool.ticket;
+        const cancel: octoii.Input = .{ .cancel = .{ .turn = th.currentTurn().?, .timestamp = 3 } };
+        const intent = try th.step(cancel);
+        try t.expect(intent.len == 1 and intent[0].effect == .commit);
+        const stops = try publish(&th, store, a, intent);
+        try t.expectEqual(9, stops.len);
+        for (stops[1..]) |item| try t.expect(item.effect == .cancel);
+        try t.expectEqual(0, (try th.step(cancel)).len);
+        try t.expectEqual(0, (try th.step(.{ .tool_progress = .{ .ticket = stale, .output = "late" } })).len);
+    }
+    var th = try octoii.Thread.init(t.allocator, opts);
+    defer th.deinit();
+    const final = try publish(&th, store, a, try recover(&th, store, a));
+    for (final) |item| try t.expect(item == .event);
+    try t.expectEqual(.cancelled, final[final.len - 1].event.turn_end.status);
+    try t.expectEqual(14, th.context.items.len);
+    for (th.context.items[2..]) |item| try t.expectEqual(.cancelled, item.tool_result.status);
 }

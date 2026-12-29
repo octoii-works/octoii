@@ -208,6 +208,24 @@ pub const ToolResultPatch = struct {
 };
 pub const Transformed = struct { ticket: ids.Ticket, timestamp: u64, patch: ToolResultPatch };
 pub const Hook = struct { call: Invocation, result: ?msg.ToolResultMessage = null, structured_output: ?Json = null };
+/// Only the admitted prefix occupies slots. Finished slots hold the final
+/// projection instead of a second copy of the invocation and host result.
+pub const Reads = struct {
+    pub const limit = 8;
+    pub const Slot = union(enum) { open: Frame, done: msg.ToolResultMessage };
+    slots: []const Slot,
+    instructions: ?[]const u8 = null,
+    cancelling: bool = false,
+
+    pub fn target(self: Reads, ticket: ids.Ticket) ?Frame {
+        for (self.slots) |slot| if (slot == .open) {
+            const f = slot.open;
+            if (std.meta.eql(f.ticket, ticket) or (f.discovery != null and std.meta.eql(f.discovery.?, ticket))) return f;
+        };
+        return null;
+    }
+};
+
 pub const Stage = enum { before, checking, running, reading, after, script };
 pub const Frame = struct {
     ticket: ids.Ticket,

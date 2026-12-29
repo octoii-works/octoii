@@ -1,4 +1,4 @@
-//! A serial batch cursor. Each transition is prepared before dispatch, including
+//! Each transition is prepared before dispatch, including
 //! hook boundaries and the real result required for a post-call transformation.
 const std = @import("std");
 const tools = @import("../tools.zig");
@@ -10,6 +10,7 @@ const Event = @import("../event.zig").Event;
 const Change = @import("commit.zig").Change;
 const Allocator = std.mem.Allocator;
 const Frame = tools.Frame;
+const reads = @import("reads.zig");
 const scripts = @import("script.zig");
 const Result = msg.ToolResultMessage;
 
@@ -70,7 +71,8 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
     var rows: std.ArrayList(storage.Entry) = .empty;
     var items: std.ArrayList(msg.Message) = .empty;
     var notices: std.ArrayList(Event) = .empty;
-    const blocks = if (action == .start) action.start.data.message.assistant.content else try assistant(th.context.items);
+    const blocks = if (action == .start) action.start.data.message.assistant.content else if (active.provisional) |entry| entry.data.message.assistant.content else try assistant(th.context.items);
+    var revoke: []const ids.Ticket = &.{};
     const frame = active.tool;
     var system = th.system;
     if (frame) |f| system.instructions = f.instructions;
@@ -87,7 +89,28 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         try items.append(a, entry.data.message);
         if (active.assistant == null) try notices.append(a, .{ .message_start = .{ .id = entry.id, .ticket = active.ticket, .role = .assistant } });
         try notices.append(a, .{ .message_end = .{ .id = entry.id, .ticket = active.ticket, .message = entry.data.message } });
-    } else {
+    }
+    if (active.reads != null or (action == .start and reads.eligible(th.catalog, blocks))) {
+        const update = try reads.advance(th, a, seq, blocks, action, &system, &notices);
+        revoke = update.revoke;
+        cancel = update.batch.cancelling;
+        for (update.batch.slots) |slot| if (slot == .open) return .{
+            .timestamp = timestamp,
+            .entries = rows.items,
+            .items = items.items,
+            .notices = notices.items,
+            .reads = update.batch,
+            .launch = update.launch,
+            .revoke = revoke,
+            .provisional = !cancel and action != .recover and !th.hooks.before_tool_call and !th.hooks.after_tool_call,
+        };
+        for (update.batch.slots) |slot| {
+            const m: msg.Message = .{ .tool_result = slot.done };
+            try rows.append(a, .{ .turn = active.turn, .timestamp = timestamp, .id = try seq.take(ids.EntryId), .data = .{ .message = m } });
+            try items.append(a, m);
+        }
+        cursor = blocks.len;
+    } else if (action != .start) {
         var f = frame.?;
         while (cursor < blocks.len) : (cursor += 1) {
             if (blocks[cursor] == .tool_call and blocks[cursor].tool_call.id == f.ticket.id) break;
@@ -151,7 +174,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         for (th.steering.items, pending) |entry, *slot| slot.* = entry.id;
         const end: storage.TurnEnd = .{ .turn = active.turn, .status = if (cancel) .cancelled else .failed, .unprocessed = pending };
         try rows.append(a, .{ .id = try seq.take(ids.EntryId), .turn = active.turn, .timestamp = timestamp, .data = .{ .turn_end = end } });
-        return .{ .timestamp = timestamp, .code_store = store, .attachments = attachments, .entries = rows.items, .items = items.items, .end = end, .notices = notices.items };
+        return .{ .timestamp = timestamp, .code_store = store, .attachments = attachments, .entries = rows.items, .items = items.items, .end = end, .revoke = revoke, .notices = notices.items };
     }
     for (th.steering.items) |entry| try items.append(a, entry.data.message);
     const sections = try system.delta(a, th.system, false);

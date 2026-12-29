@@ -110,9 +110,9 @@ const Task = union(enum) {
     timer: @FieldType(@import("../effect.zig").Effect, "timer"),
     tool: struct { call: tools.Invocation, env: ?Env, builtin: bool },
 
-    fn run(task: Task, driver: *Driver, a: A, done: *Io.Event) anyerror!Input {
+    fn run(task: Task, driver: *Driver, a: A, done: ?*Io.Event) anyerror!Input {
         const io = driver.io;
-        defer done.set(io);
+        defer if (done) |signal| signal.set(io);
         switch (task) {
             .model => |req| {
                 const reply = try driver.generate(a, req);
@@ -150,6 +150,88 @@ fn revoke(jobs: *std.ArrayList(Job), ticket: ids.Ticket) void {
         },
     };
 }
+
+// Workers never advance the Thread. Job arenas and Future addresses stay
+// stable until the foreground has consumed the matching completion.
+const Reads = struct {
+    const Worker = struct {
+        job: Job = undefined,
+        future: ?Io.Future(anyerror!Input) = null,
+
+        fn run(w: *Worker, pool: *Reads, driver: *Driver, env: Env) anyerror!Input {
+            defer {
+                pool.completed.putOneUncancelable(driver.io, w) catch unreachable;
+                pool.ready.set(driver.io);
+            }
+            const task = Task{ .tool = .{ .call = w.job.action.tool, .env = env, .builtin = true } };
+            return task.run(driver, w.job.arena.allocator(), null);
+        }
+    };
+    workers: [tools.Reads.limit]Worker = @splat(.{}),
+    completed: Io.Queue(*Worker),
+    ready: Io.Event = .unset,
+    count: usize = 0,
+
+    fn deinit(pool: *Reads, io: Io) void {
+        for (&pool.workers) |*w| if (w.future) |*future| {
+            _ = future.cancel(io) catch {};
+            w.job.arena.deinit();
+        };
+    }
+
+    fn cancel(pool: *Reads, io: Io, ticket: ids.Ticket) bool {
+        for (&pool.workers) |*w| if (w.future) |*future| {
+            if (!std.meta.eql(ticket, w.job.action.tool.ticket)) continue;
+            _ = future.cancel(io) catch {};
+            return true;
+        };
+        return false;
+    }
+
+    fn fill(pool: *Reads, driver: *Driver, th: *kernel.Thread, jobs: *std.ArrayList(Job)) !void {
+        if (pool.count == 0 and jobs.items.len < 2) return;
+        for (&pool.workers) |*w| {
+            if (jobs.items.len == 0) break;
+            if (w.future != null) continue;
+            const job = jobs.items[0];
+            if (job.cancelled or job.action != .tool) break;
+            const kind = th.catalog.find(job.action.tool.name) orelse break;
+            if (kind.replay() != .safe) break;
+            const env = try (th.env orelse return error.MissingEnvironment).clone(jobs.items[0].arena.allocator());
+            w.job = jobs.items[0];
+            w.future = driver.io.concurrent(Worker.run, .{ w, pool, driver, env }) catch {
+                // No worker available. Retain the job and use the serial path
+                // after joining any outstanding reads.
+                break;
+            };
+            _ = jobs.orderedRemove(0);
+            pool.count += 1;
+        }
+    }
+
+    fn receive(pool: *Reads, driver: *Driver, th: *kernel.Thread, a: A) ![]const Output {
+        const io = driver.io;
+        var result: [1]*Worker = undefined;
+        while (true) {
+            pool.ready.reset();
+            if (try pool.completed.get(io, &result, 0) != 0) break;
+            if (driver.controls) |ui| {
+                if (try driver.wait(th, ui, &pool.ready, null)) |out| return out;
+            } else try pool.ready.wait(io);
+        }
+        const w = result[0];
+        defer {
+            w.future = null;
+            w.job.arena.deinit();
+            pool.count -= 1;
+        }
+        const input = w.future.?.await(io) catch |err| switch (err) {
+            error.Canceled => Input{ .tool_result = .{ .ticket = w.job.action.tool.ticket, .timestamp = now(io), .status = .cancelled, .output = &.{} } },
+            else => return err,
+        };
+        return driver.deliver(th, a, input);
+    }
+};
 
 pub const Driver = struct {
     controls: ?Controls = null,
@@ -223,80 +305,91 @@ pub const Driver = struct {
         if (!accepted) return error.InputRejected;
     }
 
+    fn wait(self: *Driver, th: *kernel.Thread, ui: Controls, done: *const Io.Event, progress: ?ids.Ticket) !?[]const Output {
+        while (!done.isSet()) {
+            const action = try ui.wait(ui.context, done) orelse break;
+            const ts = now(self.io);
+            switch (action) {
+                .progress => |update| {
+                    if (progress == null or !std.meta.eql(progress.?, update.ticket)) continue;
+                    for (try th.step(.{ .tool_progress = update })) |item| {
+                        if (item != .event or item.event != .tool_update) return error.UnexpectedEffect;
+                        if (self.observer) |obs| try obs.event(obs.context, item.event);
+                        try ui.notice(ui.context, item.event.tool_update.output);
+                    }
+                },
+                .model => |name| {
+                    const models = self.models orelse return error.MissingProvider;
+                    models.select(models.context, name) catch |err| {
+                        if (th.pending != null or err == error.OutOfMemory) return err;
+                        try ui.notice(ui.context, @errorName(err));
+                        continue;
+                    };
+                    try ui.notice(ui.context, "Model selected for the next request.");
+                },
+                .prompt => |text| {
+                    const steering = th.currentTurn() != null;
+                    self.submit(th, .{ .prompt = .{ .timestamp = ts, .content = &.{.{ .text = .{ .text = text } }} } }) catch |err| switch (err) {
+                        error.InputRejected => {
+                            try ui.notice(ui.context, "Input rejected.");
+                            continue;
+                        },
+                        else => return err,
+                    };
+                    try ui.notice(ui.context, if (steering) "Guidance accepted." else "Task accepted.");
+                },
+                .compact => {
+                    if (th.summary != null) {
+                        try ui.notice(ui.context, "Already summarizing history.");
+                        continue;
+                    }
+                    try self.submit(th, .{ .compact = .{ .timestamp = ts, .keep_recent_tokens = th.limits.keep_recent_tokens } });
+                    try ui.notice(ui.context, "Compaction requested.");
+                },
+                .cancel => {
+                    const out = try self.control(th, if (th.currentTurn()) |turn|
+                        .{ .cancel = .{ .turn = turn, .timestamp = ts } }
+                    else if (th.summary) |job|
+                        .{ .cancel_compaction = .{ .id = job.first_id orelse job.ticket.id, .timestamp = ts } }
+                    else
+                        continue);
+                    if (out.len == 0) continue;
+                    return out;
+                },
+            }
+        }
+        return null;
+    }
+
     fn perform(self: *Driver, th: *kernel.Thread, a: A, task: Task, jobs: *std.ArrayList(Job)) ![]const Output {
         var done: Io.Event = .unset;
         const input = if (self.controls) |ui| blk: {
             var future = try self.io.concurrent(Task.run, .{ task, self, a, &done });
             defer _ = future.cancel(self.io) catch {};
-            while (!done.isSet()) {
-                const action = try ui.wait(ui.context, &done) orelse break;
-                const ts = now(self.io);
-                switch (action) {
-                    .progress => |update| {
-                        if (task != .tool or !std.meta.eql(task.tool.call.ticket, update.ticket)) continue;
-                        for (try th.step(.{ .tool_progress = update })) |item| {
-                            if (item != .event or item.event != .tool_update) return error.UnexpectedEffect;
-                            if (self.observer) |obs| try obs.event(obs.context, item.event);
-                            try ui.notice(ui.context, item.event.tool_update.output);
-                        }
+            if (try self.wait(th, ui, &done, if (task == .tool) task.tool.call.ticket else null)) |out| {
+                if (task != .tool) return out;
+                // A running tool still owes a result after cancellation.
+                // Stop queued siblings before delivering that result.
+                var revoked = false;
+                for (out) |item| switch (item) {
+                    .event => |ev| if (self.observer) |obs| try obs.event(obs.context, ev),
+                    .effect => |e| {
+                        if (e != .cancel) return error.UnexpectedEffect;
+                        if (std.meta.eql(e.cancel, task.tool.call.ticket)) revoked = true else revoke(jobs, e.cancel);
                     },
-                    .model => |name| {
-                        const models = self.models orelse return error.MissingProvider;
-                        models.select(models.context, name) catch |err| {
-                            if (th.pending != null or err == error.OutOfMemory) return err;
-                            try ui.notice(ui.context, @errorName(err));
-                            continue;
-                        };
-                        try ui.notice(ui.context, "Model selected for the next request.");
-                    },
-                    .prompt => |text| {
-                        const steering = th.currentTurn() != null;
-                        self.submit(th, .{ .prompt = .{ .timestamp = ts, .content = &.{.{ .text = .{ .text = text } }} } }) catch |err| switch (err) {
-                            error.InputRejected => {
-                                try ui.notice(ui.context, "Input rejected.");
-                                continue;
-                            },
-                            else => return err,
-                        };
-                        try ui.notice(ui.context, if (steering) "Guidance accepted." else "Task accepted.");
-                    },
-                    .compact => {
-                        if (th.summary != null) {
-                            try ui.notice(ui.context, "Already summarizing history.");
-                            continue;
-                        }
-                        try self.submit(th, .{ .compact = .{ .timestamp = ts, .keep_recent_tokens = th.limits.keep_recent_tokens } });
-                        try ui.notice(ui.context, "Compaction requested.");
-                    },
-                    .cancel => {
-                        const out = try self.control(th, if (th.currentTurn()) |turn|
-                            .{ .cancel = .{ .turn = turn, .timestamp = ts } }
-                        else if (th.summary) |job|
-                            .{ .cancel_compaction = .{ .id = job.first_id orelse job.ticket.id, .timestamp = ts } }
-                        else
-                            continue);
-                        if (out.len == 0) continue;
-                        if (task != .tool) return out;
-                        // A running tool still owes a result after cancellation.
-                        // Stop queued siblings before delivering that result.
-                        var revoked = false;
-                        for (out) |item| switch (item) {
-                            .event => |ev| if (self.observer) |obs| try obs.event(obs.context, ev),
-                            .effect => |e| {
-                                if (e != .cancel) return error.UnexpectedEffect;
-                                if (std.meta.eql(e.cancel, task.tool.call.ticket)) revoked = true else revoke(jobs, e.cancel);
-                            },
-                        };
-                        if (!revoked) return error.MissingAction;
-                        break :blk future.cancel(self.io) catch |err| switch (err) {
-                            error.Canceled => Input{ .tool_result = .{ .ticket = task.tool.call.ticket, .timestamp = now(self.io), .status = .interrupted, .output = &.{} } },
-                            else => return err,
-                        };
-                    },
-                }
+                };
+                if (!revoked) return error.MissingAction;
+                break :blk future.cancel(self.io) catch |err| switch (err) {
+                    error.Canceled => Input{ .tool_result = .{ .ticket = task.tool.call.ticket, .timestamp = now(self.io), .status = .interrupted, .output = &.{} } },
+                    else => return err,
+                };
             }
             break :blk try future.await(self.io);
-        } else try task.run(self, a, &done);
+        } else try task.run(self, a, null);
+        return self.deliver(th, a, input);
+    }
+
+    fn deliver(self: *Driver, th: *kernel.Thread, a: A, input: Input) ![]const Output {
         if (input == .model_event) {
             self.last_failure = if (input.model_event.data.finished.failure) |failure| .{ .kind = failure.kind, .message = @tagName(failure.kind), .status = failure.status } else null;
         }
@@ -312,6 +405,9 @@ pub const Driver = struct {
     }
 
     pub fn drive(self: *Driver, th: *kernel.Thread, initial: []const Output, additional: ?kernel.Prompt) !void {
+        var completed: [tools.Reads.limit]*Reads.Worker = undefined;
+        var pool: Reads = .{ .completed = .init(&completed) };
+        defer pool.deinit(self.io);
         var jobs: std.ArrayList(Job) = .empty;
         defer {
             for (jobs.items) |*j| j.arena.deinit();
@@ -359,7 +455,7 @@ pub const Driver = struct {
                         if (jobs.items.len >= 16) return error.QueueFull;
                         jobs.appendAssumeCapacity(try Job.init(self.gpa, e));
                     },
-                    .cancel => |ticket| revoke(&jobs, ticket),
+                    .cancel => |ticket| if (!pool.cancel(self.io, ticket)) revoke(&jobs, ticket),
                     .model, .timer => {
                         if (next != null or task != null) return error.UnexpectedEffect;
                         task = if (e == .timer) .{ .timer = e.timer } else .{ .model = if (self.controls != null or extra != null) try snapshot(a, e.model) else e.model };
@@ -371,7 +467,18 @@ pub const Driver = struct {
                 try self.submit(th, .{ .prompt = extra.? });
                 extra = null;
             }
-            if (next) |input| out = try th.step(input) else if (task) |work| out = try self.perform(th, a, work, &jobs) else if (jobs.items.len > 0) {
+            if (next) |input| {
+                out = try th.step(input);
+                continue;
+            }
+            if (task) |work| {
+                out = try self.perform(th, a, work, &jobs);
+                continue;
+            }
+            try pool.fill(self, th, &jobs);
+            if (pool.count > 0 and (jobs.items.len == 0 or jobs.items[0].action != .discover)) {
+                out = try pool.receive(self, th, a);
+            } else if (jobs.items.len > 0) {
                 var job = jobs.orderedRemove(0);
                 defer job.arena.deinit();
                 switch (job.action) {

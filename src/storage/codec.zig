@@ -163,6 +163,13 @@ pub fn stateBytes(arena: Allocator, state: s.State) ![]const u8 {
             try wire.writeFields(&out, tool);
             try out.endObject();
         } else try out.write(null);
+        if (e.reads) |reads| {
+            if (e.tool != null or reads.slots.len == 0 or reads.slots.len > 32) return error.InvalidExecution;
+            try out.objectField("reads");
+            try out.beginObject();
+            try wire.writeFields(&out, reads);
+            try out.endObject();
+        }
         try writeSteering(&out, e.steering);
         try writeControl(&out, state.control);
         try out.endObject();
@@ -357,7 +364,13 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
         if (chunk.previous) |text| if (text.len > 256 * 1024 or std.mem.trim(u8, text, " \r\n\t").len == 0 or @backingInt(chunk.first_id.?) >= @backingInt(chunk.ticket.id)) return error.Corrupt;
         return state;
     }
-    try object(active, 13);
+    if (active != .object) return error.Corrupt;
+    const reads = active.object.get("reads");
+    try object(active, if (reads == null) 13 else 14);
+    if (reads) |batch| {
+        const slots = try field(batch, "slots");
+        if (slots != .array or slots.array.items.len == 0 or slots.array.items.len > 32 or (try field(active, "tool")) != .null) return error.Corrupt;
+    }
     state.control = try wire.read(s.Control, arena, try field(active, "control"));
     const ticket = try field(active, "ticket");
     try object(ticket, 2);
@@ -376,6 +389,7 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
         .options = try wire.read(model.ModelOptions, arena, try field(active, "options")),
         .binding = try wire.read(?[]const u8, arena, try field(active, "binding")),
         .tool = try wire.read(?@import("../tools.zig").Frame, arena, try field(active, "tool")),
+        .reads = if (reads) |batch| try wire.read(@import("../tools.zig").Reads, arena, batch) else null,
         .steering = steering,
     };
     return state;

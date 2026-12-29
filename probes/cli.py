@@ -353,7 +353,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
             return
         if isinstance(item, str):
             item = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": item}]}
-        data = json.dumps({"status": "completed", "output": [item]}).encode()
+        data = json.dumps({"status": "completed", "output": item if isinstance(item, list) else [item]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -996,6 +996,25 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
     answers.extend([call("execute", code="const x=await tools.read({path:'note'});store('value',x.text);return x.text"), "stored"])
     assert run("-p", "--json", "-r", result["threadId"], "remember")["text"] == "stored"
     assert "the" in str(requests[-1]["input"][-1])
+    answers.extend([[call("read", path="note"), call("glob", pattern="note"), call("grep", pattern="the")],
+                    "read batch"])
+    batch = run("-p", "--json", "inspect three ways")
+    assert batch["text"] == "read batch"
+    saved_batch = json.loads((settings / "threads" / batch["threadId"] / "state.json").read_text())
+    assert saved_batch["position"]["revision"] == "3" and saved_batch["execution"] is None
+    inputs = requests[-1]["input"]
+    declared = [item for item in inputs if item.get("type") == "function_call"]
+    paired = [item for item in inputs if item.get("type") == "function_call_output"]
+    assert [item["name"] for item in declared] == ["read", "glob", "grep"]
+    assert [item["call_id"] for item in declared] == [item["call_id"] for item in paired]
+    assert paired[0]["output"] == "the" and all("note" in item["output"] for item in paired[1:])
+    answers.append("read again")
+    assert run("-p", "-r", batch["threadId"], "recall") == "read again\n"
+    assert requests[-1]["input"][:len(inputs)] == inputs
+    answers.extend([call("execute", code="const r=await Promise.all([tools.read({path:'note'}),"
+                         "tools.glob({pattern:'note'})]);return [r[0].text,r[1].paths]"), "script reads"])
+    assert run("-p", "script reads") == "script reads\n"
+    assert json.loads(requests[-1]["input"][-1]["output"]) == ["the", [str((workspace / "note").resolve())]]
     answers.extend([call("shell", command="printf fixture"), "shell verified"])
     assert run("-p", "--shell", "test shell") == "shell verified\n"
     assert "fixture" in str(requests[-1]["input"][-1])

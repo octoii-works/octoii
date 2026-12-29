@@ -165,6 +165,7 @@ pub const Execution = struct {
     cancelling: bool = false,
     binding: ?[]const u8 = null,
     tool: ?@import("tools.zig").Frame = null,
+    reads: ?@import("tools.zig").Reads = null,
 };
 
 pub const Blob = struct {

@@ -232,10 +232,47 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
         if (last == 0 or ex.turn != open or ex.cutoff != thread.entries.items[last - 1].id or
             ex.ticket.attempt == 0 or ex.ticket.attempt - 1 > ex.retry_policy.max_retries or @backingInt(ex.ticket.id) >= state.next_id or
             index.seen.contains(@fromBackingInt(@backingInt(ex.ticket.id)))) return error.Corrupt;
-        if (ex.retry_at != null and (ex.ticket.attempt < 2 or ex.tool != null)) return error.Corrupt;
+        if (ex.retry_at != null and (ex.ticket.attempt < 2 or ex.tool != null or ex.reads != null)) return error.Corrupt;
         if (!ex.cancelling and (if (ex.source) |source| thread.source == null or !std.mem.eql(u8, source, thread.source.?) else thread.source != null)) return error.BindingMismatch;
         const bound = if (ex.binding) |binding| thread.catalog.binding != null and std.mem.eql(u8, binding, thread.catalog.binding.?) else thread.catalog.binding == null;
-        if (ex.tool) |tool| {
+        if (ex.reads) |batch| {
+            if (paired != 0 or declared < 2 or batch.slots.len > declared or ex.cancelling != batch.cancelling or ex.tool != null) return error.Corrupt;
+            var live: usize = 0;
+            for (calls[0..declared], 0..) |call, i| {
+                const kind = std.meta.stringToEnum(@import("../tools.zig").Builtin, call.name) orelse return error.Corrupt;
+                if (kind.replay() != .safe) return error.Corrupt;
+                if (bound and thread.catalog.find(call.name) == null) return error.BindingMismatch;
+                if (i >= batch.slots.len) continue;
+                switch (batch.slots[i]) {
+                    .done => |r| if (r.call_id != call.id or !std.mem.eql(u8, r.name, call.name)) return error.Corrupt,
+                    .open => |f| {
+                        live += 1;
+                        if (f.ticket.id != call.id or !std.mem.eql(u8, f.name, call.name) or f.ticket.attempt == 0 or
+                            f.replay != .safe or f.script != null or f.instructions != null or f.cancelling != batch.cancelling or
+                            (f.cancelling and f.stage != .running) or (f.stage == .reading) != (f.discovery != null) or
+                            (f.stage == .reading or f.stage == .after) != (f.result != null)) return error.Corrupt;
+                        switch (f.stage) {
+                            .running => {},
+                            .before => if (bound and !thread.hooks.before_tool_call) return error.Corrupt,
+                            .after => if (bound and !thread.hooks.after_tool_call) return error.Corrupt,
+                            .reading => if (kind != .read or f.result.?.status != .completed) return error.Corrupt,
+                            .checking, .script => return error.Corrupt,
+                        }
+                        if (f.discovery) |d| if (d.id == ex.ticket.id or d.attempt == 0 or @backingInt(d.id) >= state.next_id or
+                            (try index.seen.getOrPut(gpa, @fromBackingInt(@backingInt(d.id)))).found_existing) return error.Corrupt;
+                        if (f.result) |r| if (r.call_id != call.id or !std.mem.eql(u8, r.name, call.name)) return error.Corrupt;
+                        if (f.arguments != .object or (f.stage != .before and !try @import("dispatch.zig").valid(owner.allocator(), f))) return error.Corrupt;
+                        if ((bound and !thread.hooks.before_tool_call) or f.stage == .before) {
+                            const expected = try std.json.Stringify.valueAlloc(owner.allocator(), call.arguments, .{});
+                            const actual = try std.json.Stringify.valueAlloc(owner.allocator(), f.arguments, .{});
+                            if (!std.mem.eql(u8, expected, actual)) return error.Corrupt;
+                        }
+                    },
+                }
+            }
+            const limit = @import("../tools.zig").Reads.limit;
+            if (live == 0 or live > limit or (batch.slots.len < declared and live != limit)) return error.Corrupt;
+        } else if (ex.tool) |tool| {
             if (paired >= declared or tool.ticket.attempt == 0 or tool.ticket.id != calls[paired].id or
                 !std.mem.eql(u8, tool.name, calls[paired].name) or (tool.stage == .after or tool.stage == .reading) != (tool.result != null) or tool.cancelling != ex.cancelling) return error.Corrupt;
             if ((tool.stage == .checking or tool.stage == .reading) != (tool.discovery != null)) return error.Corrupt;
