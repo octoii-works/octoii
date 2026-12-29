@@ -60,7 +60,7 @@ Phase 6 通过 ThreadOptions.code_mode 或 external_tools 启用 execute。Nativ
 
 同一次 execute 在子调用之间复用 QuickJS-ng 实例。重启或 VM 丢弃后从已确认前缀重建。replaceExternalTools 原子替换宿主的完整就绪目录，当前脚本与重放使用启动时的发现快照。新派发和中断恢复重新核对当前工具契约。命名空间未变时不追加重复系统声明。旧版运行中脚本缺少目录快照，无法恢复。
 
-[脚本输出](../src/codemode/output.zig) 已支持图片句柄、内联图片块和 Base64 数据 URL。超长文本保留首尾，完整文本和内联图片随提交交付。原生宿主将附件保存到 outputs/ 和 images/，核实新状态后才尝试删除上一份 Store Blob。用户可用 shellLogRetentionDays 指定新输出期限，空闲时用 /gc 回收已压缩且不再引用的过期输出。已接入嵌套 Shell 日志的独立到期时间与分叉复制。状态替换后崩溃，可在恢复时核对并回收旧脚本 Store 和执行日志。发布前遗留的无归属文件及跨宿主附件复制仍待处理。详见 [Code Mode 宿主说明](../README.md#code-mode)。
+[脚本输出](../src/codemode/output.zig) 已支持图片句柄、内联图片块和 Base64 数据 URL。超长文本保留首尾，完整文本和内联图片随提交交付。原生宿主将附件保存到 outputs/ 和 images/，核实新状态后才尝试删除上一份 Store Blob。用户可用 shellLogRetentionDays 指定新输出期限，空闲时用 /gc 回收已压缩且不再引用的过期输出。已接入嵌套 Shell 日志的独立到期时间与分叉复制。状态替换后崩溃，可在恢复时核对并回收旧脚本 Store 和执行日志。已实现首次发布前的独立临时目录、当前工作区遗留目录回收、未发布脚本快照与日志清理，以及内存与原生宿主间的分块附件复制。无法确认归属的文件保留。详见 [Code Mode 宿主说明](../README.md#code-mode)。
 
 Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交互和 -p 共用 [NativeDriver](../src/native/driver.zig)，支持 JSONL、管道输入、按工作目录继续最近 Thread、精确恢复、分叉、压缩、模型切换及配置重载。默认关闭 Shell。凭据支持绑定端点的用户级 API Key 和可信预设环境变量。DeepSeek V4.1 Flash 1214 已通过真实 CLI 验证文件读取、编辑、回读、跨进程继续，以及通过 Code Mode 调用本地 MCP 工具并交付结构化结果。
 

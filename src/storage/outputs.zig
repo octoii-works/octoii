@@ -8,11 +8,41 @@ const Json = std.json.Value;
 
 pub const Imports = std.array_hash_map.Auto(Import, void);
 
+/// A source may supply arbitrary chunk sizes, but never more than the declared
+/// length or the per-kind limit. The caller owns the provisional destination.
+pub const Stream = struct {
+    writer: *std.Io.Writer,
+    remaining: u64,
+    hash: std.crypto.hash.Blake3 = .init(.{}),
+    failed: bool = false,
+
+    pub fn writeAll(self: *Stream, bytes: Text) !void {
+        errdefer self.failed = true;
+        if (self.failed or bytes.len > self.remaining) return error.AttachmentTooLarge;
+        try self.writer.writeAll(bytes);
+        self.hash.update(bytes);
+        self.remaining -= bytes.len;
+    }
+};
+
 pub const Import = struct {
     kind: enum { image, output, shell },
     digest: [32]u8,
     shell_id: [16]u8 = @splat(0),
     size: ?u64 = null,
+
+    /// Publish the destination only after success. Discard it on any error.
+    pub fn copyTo(self: Import, source: anytype, writer: *std.Io.Writer) !void {
+        const limit: u64 = if (self.kind == .shell) 64 * 1024 * 1024 else 16 * 1024 * 1024;
+        if ((self.size orelse 0) > limit) return error.AttachmentTooLarge;
+        var stream = Stream{ .writer = writer, .remaining = self.size orelse limit };
+        try source.streamAttachment(self, &stream);
+        if (stream.failed or (self.size != null and stream.remaining != 0)) return error.Corrupt;
+        var actual: [32]u8 = undefined;
+        stream.hash.final(&actual);
+        if (!std.meta.eql(actual, self.digest)) return error.Corrupt;
+        try writer.flush();
+    }
 
     pub fn filename(self: Import, buf: *[64]u8) Text {
         if (self.kind == .shell) {

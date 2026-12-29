@@ -1607,3 +1607,110 @@ test "restart after cancellation closes active and queued safe reads without red
     try t.expectEqual(14, th.context.items.len);
     for (th.context.items[2..]) |item| try t.expectEqual(.cancelled, item.tool_result.status);
 }
+
+const ChunkSource = struct {
+    bytes: []const u8,
+    reads: usize = 0,
+
+    pub fn streamAttachment(self: *ChunkSource, _: octoii.AttachmentImport, stream: *octoii.AttachmentStream) !void {
+        self.reads += 1;
+        var rest = self.bytes;
+        while (rest.len > 0) {
+            const n = @min(7, rest.len);
+            try stream.writeAll(rest[0..n]);
+            rest = rest[n..];
+        }
+    }
+};
+
+test "portable attachment import checks size, digest and destination errors" {
+    const t = std.testing;
+    const data = "portable attachment across host boundaries";
+    var source = ChunkSource{ .bytes = data };
+    var item = octoii.AttachmentImport{ .kind = .output, .size = data.len, .digest = octoii.Attachment.init(.output, data).digest };
+    var buf: [128]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    try item.copyTo(&source, &out);
+    try t.expectEqualStrings(data, out.buffered());
+    out = .fixed(buf[0..3]);
+    try t.expectError(error.WriteFailed, item.copyTo(&source, &out));
+    out = .fixed(&buf);
+    item.size = data.len - 1;
+    try t.expectError(error.AttachmentTooLarge, item.copyTo(&source, &out));
+    item.size = data.len + 1;
+    try t.expectError(error.Corrupt, item.copyTo(&source, &out));
+    item.size = null;
+    item.digest[0] ^= 1;
+    try t.expectError(error.Corrupt, item.copyTo(&source, &out));
+    item.size = 16 * 1024 * 1024 + 1;
+    try t.expectError(error.AttachmentTooLarge, item.copyTo(&source, &out));
+    try t.expectEqual(5, source.reads);
+}
+
+test "a foreign host imports a shell log into native storage and streams it back" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = octoii.ThreadId.init(200, 1);
+    var disk = try octoii.DiskStore.create(t.io, tmp.dir, id);
+    defer disk.deinit();
+    const bytes = try t.allocator.alloc(u8, 99_999);
+    defer t.allocator.free(bytes);
+    @memset(bytes, 's');
+    var source = ChunkSource{ .bytes = bytes };
+    const item = octoii.AttachmentImport{ .kind = .shell, .shell_id = @splat(11), .digest = octoii.Attachment.init(.output, bytes).digest, .size = bytes.len };
+    const c = octoii.Commit{ .imports = &.{item}, .id = id, .ticket = .{ .id = @fromBackingInt(1) }, .expected = null, .position = .{ .revision = 1 }, .history = "", .state = "" };
+    bytes[42] = '!';
+    try t.expectError(error.Corrupt, disk.copyImports(&source, c));
+    var copy = std.Io.Writer.Allocating.init(t.allocator);
+    defer copy.deinit();
+    try t.expectError(error.FileNotFound, item.copyTo(&disk, &copy.writer));
+    bytes[42] = 's';
+    try disk.copyImports(&source, c);
+    try disk.copyImports(&source, c);
+    try t.expectEqual(2, source.reads);
+    try item.copyTo(&disk, &copy.writer);
+    try t.expectEqualSlices(u8, bytes, copy.written());
+}
+
+test "restart retires a new execution log when the script was never published" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const opts = octoii.ThreadOptions{ .id = octoii.ThreadId.init(203, 1), .model = try octoii.ModelRef.parse("demo/one"), .durable = true, .code_mode = true };
+    var filename: []const u8 = undefined;
+    {
+        var disk = try octoii.DiskStore.create(t.io, tmp.dir, opts.id);
+        defer disk.deinit();
+        var th = try octoii.Thread.init(t.allocator, opts);
+        defer th.deinit();
+        const req = (try flushScript(&th, octoii.Store.init(&disk), a, try th.step(start_input)))[4].effect.model;
+        const start = try sendCalls(&th, req.ticket, &.{try scriptBlock(a, "store('draft', 1)")});
+        const c = start[0].effect.commit;
+        const log = c.execution_log orelse return error.MissingLog;
+        filename = try std.fmt.allocPrint(a, "executions/{d}.jsonl", .{@backingInt(log.parent)});
+        try disk.dir.createDir(t.io, "executions", .fromMode(0o700));
+        const unrelated = try a.dupe(u8, log.bytes);
+        unrelated[0] = '!';
+        try disk.dir.writeFile(t.io, .{ .sub_path = filename, .data = unrelated });
+        try t.expectError(error.Conflict, disk.commit(a, c));
+        try t.expectEqualStrings(unrelated, try disk.dir.readFileAlloc(t.io, filename, a, .limited(unrelated.len + 1)));
+        try disk.dir.deleteFile(t.io, filename);
+        disk.interrupt = .after_history;
+        try t.expectError(error.OutcomeUnknown, disk.commit(a, c));
+        _ = try disk.dir.statFile(t.io, filename, .{});
+    }
+    var disk = try octoii.DiskStore.open(t.io, tmp.dir, opts.id);
+    defer disk.deinit();
+    var th = try octoii.Thread.init(t.allocator, opts);
+    defer th.deinit();
+    const retry = try recover(&th, octoii.Store.init(&disk), a);
+    try t.expect(retry[0].effect == .commit);
+    try t.expectError(error.FileNotFound, disk.dir.statFile(t.io, filename, .{}));
+    try t.expectEqualStrings("{}", th.code_store);
+}

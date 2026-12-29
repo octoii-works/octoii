@@ -476,6 +476,27 @@ def interactive():
         assert "independent" in prompt("verify store")
         assert "73" in requests[-1]["input"][-1]["output"]
         assert "Removed 0" in prompt("/gc")
+        # Interrupt a separate CLI before its first commit. Its writer lock
+        # prevents collection while it is live, even in the same workspace.
+        extra_master, extra_slave = pty.openpty()
+        extra = subprocess.Popen([binary], env=env, cwd=workspace, stdin=extra_slave,
+                                 stdout=extra_slave, stderr=extra_slave)
+        os.close(extra_slave)
+        try:
+            banner = b""
+            while not banner.endswith(b"> "):
+                assert select.select([extra_master], [], [], 10)[0]
+                banner += os.read(extra_master, 32768)
+            pending, = (settings / "threads").glob(".pending-*")
+            assert "and 0 abandoned" in prompt("/gc")
+            assert pending.is_dir()
+        finally:
+            if extra.poll() is None:
+                extra.kill()
+            extra.wait(timeout=5)
+            os.close(extra_master)
+        assert "and 1 abandoned" in prompt("/gc")
+        assert not pending.exists()
         os.write(master, b"/exit\n")
         assert process.wait(timeout=5) == 0
     finally:
@@ -1231,4 +1252,4 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
     project_mcp()
     assert not answers
     server.shutdown()
-    print("CLI PASS: terminal, independent fork, retention, summary model, steering, cancellation, edit, JSONL, resume, shell, Code Mode, MCP transports, lifecycle, idle notifications, resources, images, session and stateless elicitation, project MCP")
+    print("CLI PASS: terminal, interrupted creation cleanup, independent fork, retention, summary model, steering, cancellation, edit, JSONL, resume, shell, Code Mode, MCP transports, lifecycle, idle notifications, resources, images, session and stateless elicitation, project MCP")

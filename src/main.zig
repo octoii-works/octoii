@@ -258,7 +258,7 @@ const Session = struct {
         if (existing) |old| self.disk = old.disk else {
             self.disk = try gpa.create(oct.DiskStore);
             errdefer gpa.destroy(self.disk);
-            self.disk.* = try oct.DiskStore.open(io, app.threads, id);
+            self.disk.* = if (resuming) try oct.DiskStore.open(io, app.threads, id) else try oct.DiskStore.create(io, app.threads, id);
         }
         errdefer if (existing == null) {
             self.disk.deinit();
@@ -666,7 +666,11 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
                 _ = try report.fail(err);
                 continue;
             };
-            try cli.write(io, try std.fmt.allocPrint(temp, "Removed {d} expired output files.\n", .{removed}));
+            const abandoned = oct.DiskStore.collectAbandoned(io, app.threads, app.cwd) catch |err| {
+                _ = try report.fail(err);
+                continue;
+            };
+            try cli.write(io, try std.fmt.allocPrint(temp, "Removed {d} expired output files and {d} abandoned Thread directories.\n", .{ removed, abandoned }));
             continue;
         }
         if (eq(u8, line, "/compact")) {

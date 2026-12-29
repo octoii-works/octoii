@@ -3,6 +3,7 @@ const std = @import("std");
 const ids = @import("../ids.zig");
 const storage = @import("../storage.zig");
 const codec = storage.codec;
+const creation = @import("creation.zig");
 const files = @import("attachments.zig");
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -30,6 +31,7 @@ pub const DiskStore = struct {
     dir: Dir,
     history: Dir,
     lock: Io.File,
+    pending: ?creation.Pending = null,
     head: ?[32]u8 = null,
     confirming: bool = false,
     // Only this lock holder may clean up its own interrupted first creation.
@@ -38,29 +40,65 @@ pub const DiskStore = struct {
     /// Single-shot fault injection for tests of the two publication boundaries.
     interrupt: ?enum { after_history, after_rename } = null,
 
+    pub const collectAbandoned = creation.collect;
+
+    /// A fresh Thread stays outside the published namespace until its first receipt.
+    pub fn create(io: Io, parent: Dir, id: ids.ThreadId) !DiskStore {
+        _ = try ids.ThreadId.parse(&id.hex());
+        if (parent.statFile(io, &id.hex(), .{ .follow_symlinks = false })) |_| return error.PathAlreadyExists else |err| if (err != error.FileNotFound) return err;
+        try parent.createDir(io, &creation.name(id), .fromMode(0o700));
+        errdefer parent.deleteDir(io, &creation.name(id)) catch {};
+        const dir = try parent.openDir(io, &creation.name(id), .{ .iterate = true, .follow_symlinks = false });
+        return acquire(io, parent, id, dir, true);
+    }
+
     pub fn open(io: Io, parent: Dir, id: ids.ThreadId) !DiskStore {
         _ = try ids.ThreadId.parse(&id.hex());
-        const dir = try parent.createDirPathOpen(io, &id.hex(), .{ .open_options = .{ .iterate = true, .follow_symlinks = false } });
+        const dir = parent.openDir(io, &id.hex(), .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                if (parent.statFile(io, &creation.name(id), .{ .follow_symlinks = false })) |_| return error.WriterBusy else |e| if (e != error.FileNotFound) return e;
+                break :blk try parent.createDirPathOpen(io, &id.hex(), .{ .open_options = .{ .iterate = true, .follow_symlinks = false } });
+            },
+            else => return err,
+        };
+        return acquire(io, parent, id, dir, false);
+    }
+
+    fn acquire(io: Io, parent: Dir, id: ids.ThreadId, dir: Dir, fresh: bool) !DiskStore {
         errdefer dir.close(io);
-        const lock = dir.createFile(io, "writer.lock", .{ .read = true, .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        const lock = dir.createFile(io, "writer.lock", .{ .read = true, .truncate = false, .exclusive = fresh, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
             error.WouldBlock => return error.WriterBusy,
             else => return err,
         };
         errdefer lock.close(io);
+        if (fresh) try creation.mark(io, lock, id);
         const history = try dir.createDirPathOpen(io, "history", .{ .open_options = .{ .iterate = true, .follow_symlinks = false } });
         errdefer history.close(io);
         try syncDir(dir, io);
         const parent_handle = try parent.openDir(io, ".", .{ .iterate = true });
-        defer parent_handle.close(io);
+        errdefer parent_handle.close(io);
         try syncDir(parent_handle, io);
-        return .{ .id = id, .io = io, .dir = dir, .history = history, .lock = lock };
+        if (!fresh) parent_handle.close(io);
+        return .{ .id = id, .io = io, .dir = dir, .history = history, .lock = lock, .pending = if (fresh) .{ .parent = parent_handle } else null };
     }
 
     pub fn deinit(self: *DiskStore) void {
         self.history.close(self.io);
+        if (self.pending) |pending| {
+            if (!pending.renamed) creation.discard(self.io, pending.parent, self.dir, self.lock, self.id) catch {};
+            pending.parent.close(self.io);
+        }
         self.lock.close(self.io);
         self.dir.close(self.io);
         self.* = undefined;
+    }
+
+    fn publishCreation(self: *DiskStore) !void {
+        const pending = if (self.pending) |*p| p else return;
+        try pending.publish(self.io, self.dir, self.id);
+        self.lock.setLength(self.io, 0) catch {};
+        pending.parent.close(self.io);
+        self.pending = null;
     }
 
     fn checkWriter(self: *DiskStore) !void {
@@ -148,14 +186,31 @@ pub const DiskStore = struct {
         defer dir.close(self.io);
         var buf: [32]u8 = undefined;
         const path = cursor.filename(&buf);
-        if (start == 0) dir.deleteFile(self.io, path) catch |err| if (err != error.FileNotFound) return err;
-        const file = if (start == 0) try dir.createFile(self.io, path, .{ .exclusive = true }) else try dir.openFile(self.io, path, .{ .mode = .read_write, .follow_symlinks = false });
-        defer file.close(self.io);
-        const stat = try file.stat(self.io);
-        if (stat.kind != .file or stat.nlink != 1 or stat.size < start) return error.Corrupt;
-        if (stat.size != start) try file.setLength(self.io, start);
-        try file.writePositionalAll(self.io, entry.bytes, start);
-        try file.sync(self.io);
+        if (start == 0) {
+            var tmp = try dir.createFileAtomic(self.io, path, .{ .permissions = .fromMode(0o600) });
+            defer tmp.deinit(self.io);
+            try tmp.file.writePositionalAll(self.io, entry.bytes, 0);
+            try tmp.file.sync(self.io);
+            tmp.link(self.io) catch |err| switch (err) {
+                error.PathAlreadyExists => {
+                    // A retry can reuse the exact candidate. Never overwrite
+                    // a different log just because its call ID matches.
+                    var sum: [32]u8 = undefined;
+                    const prior_file = try files.inspect(dir, self.io, path, entry.bytes.len, null, false, &sum);
+                    defer prior_file.close(self.io);
+                    if (!std.meta.eql(sum, digest(entry.bytes))) return error.Conflict;
+                },
+                else => return err,
+            };
+        } else {
+            const file = try dir.openFile(self.io, path, .{ .mode = .read_write, .follow_symlinks = false, .lock = .exclusive, .lock_nonblocking = true });
+            defer file.close(self.io);
+            const stat = try file.stat(self.io);
+            if (stat.kind != .file or stat.nlink != 1 or stat.size < start) return error.Corrupt;
+            if (stat.size != start) try file.setLength(self.io, start);
+            try file.writePositionalAll(self.io, entry.bytes, start);
+            try file.sync(self.io);
+        }
         try syncDir(dir, self.io);
         try syncDir(self.dir, self.io);
     }
@@ -181,7 +236,7 @@ pub const DiskStore = struct {
         defer file.close(self.io);
         try file.writePositionalAll(self.io, data, 0);
         try file.sync(self.io);
-        try self.dir.rename("blob.tmp", self.dir, &std.fmt.bytesToHex(ref.digest, .lower), self.io);
+        try self.dir.renamePreserve("blob.tmp", self.dir, &std.fmt.bytesToHex(ref.digest, .lower), self.io);
         try syncDir(self.dir, self.io);
     }
 
@@ -189,6 +244,11 @@ pub const DiskStore = struct {
     pub fn outputDirectory(self: *DiskStore, a: Allocator) ![]const u8 {
         const dir = try self.dir.createDirPathOpen(self.io, "outputs", .{ .open_options = .{ .follow_symlinks = false } });
         defer dir.close(self.io);
+        if (self.pending) |pending| {
+            const base = try pending.parent.realPathFileAlloc(self.io, ".", a);
+            defer a.free(base);
+            return std.fs.path.join(a, &.{ base, &self.id.hex(), "outputs" });
+        }
         return dir.realPathFileAlloc(self.io, ".", a);
     }
 
@@ -289,12 +349,23 @@ pub const DiskStore = struct {
         return total;
     }
 
-    pub fn copyImports(self: *DiskStore, parent: *DiskStore, c: storage.Commit) !void {
-        if (c.id != self.id or self.id == parent.id or self.head != null or c.expected != null) return error.InvalidCommit;
-        try parent.checkWriter();
+    pub fn streamAttachment(self: *DiskStore, item: storage.outputs.Import, stream: *storage.outputs.Stream) !void {
+        try self.checkWriter();
+        const dir = try self.dir.openDir(self.io, if (item.kind == .image) "images" else "outputs", .{ .follow_symlinks = false });
+        defer dir.close(self.io);
+        const file = try files.checked(dir, self.io, item, stream, false);
+        file.close(self.io);
+    }
+
+    pub fn copyImports(self: *DiskStore, source: anytype, c: storage.Commit) !void {
+        if (c.id != self.id or self.head != null or c.expected != null) return error.InvalidCommit;
+        if (@TypeOf(source) == *DiskStore) {
+            if (self.id == source.id) return error.InvalidCommit;
+            try source.checkWriter();
+        }
         try self.checkWriter();
         if (self.dir.statFile(self.io, "state.json", .{ .follow_symlinks = false })) |_| return error.Conflict else |err| if (err != error.FileNotFound) return err;
-        try files.copy(parent.dir, parent.io, self.dir, self.io, c.imports);
+        try files.copy(source, self.dir, self.io, c.imports);
     }
 
     pub fn saveImage(self: *DiskStore, a: Allocator, data: []const u8) !void {
@@ -312,7 +383,7 @@ pub const DiskStore = struct {
             const dir = if (write) try self.dir.createDirPathOpen(self.io, folder, .{ .open_options = .{ .follow_symlinks = false } }) else try self.dir.openDir(self.io, folder, .{ .follow_symlinks = false });
             defer dir.close(self.io);
             if (item.path) |path| {
-                const root = try dir.realPathFileAlloc(self.io, ".", a);
+                const root = if (self.pending != null and item.kind == .output) try self.outputDirectory(a) else try dir.realPathFileAlloc(self.io, ".", a);
                 if (!std.mem.eql(u8, path, try std.fs.path.join(a, &.{ root, &hex }))) return error.InvalidPath;
             }
             if (self.readAttachment(a, item.kind, &hex)) |prior| {
@@ -341,7 +412,20 @@ pub const DiskStore = struct {
         log: ?struct { parent: ids.CallId, bytes: storage.Blob },
     };
 
-    fn planRetirement(self: *DiskStore, a: Allocator, prior: Current, next: storage.State, head: [32]u8) !bool {
+    const Cleanup = struct {
+        published: Retirement,
+        abandoned: Retirement,
+    };
+
+    fn absent(self: *DiskStore, path: []const u8) !bool {
+        _ = self.dir.statFile(self.io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return true,
+            else => return err,
+        };
+        return false;
+    }
+
+    fn planRetirement(self: *DiskStore, a: Allocator, prior: Current, next: storage.State, head: [32]u8, c: storage.Commit) !bool {
         var plan = Retirement{ .head = head, .blob = if (std.meta.eql(prior.code_store, next.code_store)) null else prior.code_store, .log = null };
         if (prior.log) |cursor| {
             const live = Cursor.of(next);
@@ -355,8 +439,21 @@ pub const DiskStore = struct {
                 plan.log = .{ .parent = cursor.parent, .bytes = .{ .size = cursor.offset, .digest = sum } };
             }
         }
-        if (plan.log == null and plan.blob == null) return false;
-        const bytes = try std.json.Stringify.valueAlloc(a, plan, .{});
+        // Authorize rollback only for new names. Shared history attachments
+        // are intentionally excluded, even when the candidate supplies bytes.
+        var abandoned = Retirement{ .head = self.head orelse return error.Conflict, .blob = null, .log = null };
+        if (c.code_store != null) {
+            const ref = next.code_store orelse return error.InvalidCommit;
+            if (try self.absent(&std.fmt.bytesToHex(ref.digest, .lower))) abandoned.blob = ref;
+        }
+        if (c.execution_log) |log| if (log.offset == 0) {
+            const cursor = Cursor.of(next) orelse return error.InvalidCommit;
+            var buf: [32]u8 = undefined;
+            const path = try std.fs.path.join(a, &.{ "executions", cursor.filename(&buf) });
+            if (try self.absent(path)) abandoned.log = .{ .parent = cursor.parent, .bytes = .{ .size = log.bytes.len, .digest = digest(log.bytes) } };
+        };
+        if (plan.log == null and plan.blob == null and abandoned.blob == null and abandoned.log == null) return false;
+        const bytes = try std.json.Stringify.valueAlloc(a, Cleanup{ .published = plan, .abandoned = abandoned }, .{});
         var tmp = try self.dir.createFileAtomic(self.io, "retire.json", .{ .permissions = .fromMode(0o600), .replace = true });
         defer tmp.deinit(self.io);
         try tmp.file.writePositionalAll(self.io, bytes, 0);
@@ -387,8 +484,8 @@ pub const DiskStore = struct {
         var buf: [2048]u8 = undefined;
         const bytes = buf[0..@intCast(stat.size)];
         if (try file.readPositionalAll(self.io, bytes, 0) != bytes.len) return error.Corrupt;
-        const plan = try std.json.parseFromSliceLeaky(Retirement, a, bytes, .{});
-        if (!std.meta.eql(head, plan.head)) return;
+        const cleanup = try std.json.parseFromSliceLeaky(Cleanup, a, bytes, .{});
+        const plan = if (std.meta.eql(head, cleanup.published.head)) cleanup.published else if (std.meta.eql(head, cleanup.abandoned.head)) cleanup.abandoned else return;
         try self.checkWriter();
         try syncDir(self.dir, self.io);
         if (plan.blob) |ref| {
@@ -488,6 +585,7 @@ pub const DiskStore = struct {
                 try syncDir(self.history, self.io);
                 try syncDir(self.dir, self.io);
                 try self.checkWriter();
+                try self.publishCreation();
                 self.head = digest(c.state);
                 self.confirming = false;
                 self.retireConfirmed(arena, published.code_store, published.log) catch {};
@@ -560,6 +658,7 @@ pub const DiskStore = struct {
             if (!std.meta.eql(request.ticket, c.ticket) or c.history.len > codec.max_segment) return error.InvalidCommit;
             return self.verify(arena, old, c);
         }
+        if (self.pending != null) return error.NotFound;
         const published = old orelse return error.NotFound;
         if (request.lookup) |q| {
             try self.checkBase(old, q.position);
@@ -614,6 +713,8 @@ pub const DiskStore = struct {
         const next_log = Cursor.of(candidate);
         try files.verify(self.dir, self.io, c.imports);
         try self.attachments(arena, c.attachments, true);
+        const head = digest(c.state);
+        const planned = if (old) |prior| self.planRetirement(arena, prior, candidate, head, c) catch false else false;
         try self.appendLog(prior_log, next_log, c.execution_log);
         if (c.code_store) |data| {
             try self.publishBlob(arena, candidate.code_store orelse return error.InvalidCommit, data);
@@ -635,8 +736,8 @@ pub const DiskStore = struct {
             const target = name(&buf, c.position.segment);
             // A preference-only first commit already created an empty segment.
             // Keep that published file in place while appending the first prompt.
-            const create = old == null or roll;
-            if (create) {
+            const create_segment = old == null or roll;
+            if (create_segment) {
                 if (old == null) {
                     if (self.first_write) |prior| {
                         if (!std.meta.eql(prior, digest(c.history))) return error.Conflict;
@@ -650,7 +751,7 @@ pub const DiskStore = struct {
                 if (old != null or self.first_write != null)
                     self.history.deleteFile(self.io, target) catch |err| if (err != error.FileNotFound) return err;
             }
-            const file = if (create)
+            const file = if (create_segment)
                 try self.history.createFile(self.io, target, .{ .exclusive = true })
             else
                 try self.segment(c.position.segment, true);
@@ -670,8 +771,6 @@ pub const DiskStore = struct {
         try file.writePositionalAll(self.io, c.state, 0);
         try file.sync(self.io);
         try self.checkWriter();
-        const head = digest(c.state);
-        const planned = if (old) |prior| self.planRetirement(arena, prior, candidate, head) catch false else false;
         try self.dir.rename("state.tmp", self.dir, "state.json", self.io);
         self.confirming = true;
         if (self.interrupt == .after_rename) {
@@ -680,6 +779,7 @@ pub const DiskStore = struct {
         }
         try syncDir(self.dir, self.io);
         try self.checkWriter();
+        self.publishCreation() catch |err| return if (self.pending.?.renamed) error.OutcomeUnknown else err;
         self.head = head;
         self.confirming = false;
         if (planned) self.retireConfirmed(arena, candidate.code_store, next_log) catch {};

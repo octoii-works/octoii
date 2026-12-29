@@ -1173,3 +1173,97 @@ test "restart completes confirmed Store retirement and leaves unknown or locked 
     try t.expectError(error.FileNotFound, disk.dir.statFile(io, "retire.json", .{}));
     _ = try disk.dir.statFile(io, &other, .{});
 }
+
+test "fresh creation keeps the public name absent through staging and reconciles an uncertain rename" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.create(io, tmp.dir, id);
+    defer disk.deinit();
+    var th = try init();
+    defer th.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try disk.outputDirectory(a);
+    try t.expect(std.mem.endsWith(u8, path, &id.hex() ++ "/outputs"));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, &id.hex(), .{}));
+    const c = (try prompt(&th, "first", "publish"))[0].effect.commit;
+    disk.interrupt = .after_rename;
+    try t.expectError(error.OutcomeUnknown, disk.commit(a, c));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, &id.hex(), .{}));
+    try t.expectError(error.NotFound, disk.load(a, .{ .ticket = c.ticket, .id = id }));
+    try t.expectEqual(0, try Disk.collectAbandoned(io, tmp.dir, null));
+    const actions = try load(&disk, &th, try uncertain(&th, c));
+    try t.expect(actions[4].effect == .model);
+    try t.expectEqualStrings(path, try disk.outputDirectory(a));
+    try t.expectError(error.PathAlreadyExists, Disk.create(io, tmp.dir, id));
+    try t.expectEqual(0, try Disk.collectAbandoned(io, tmp.dir, null));
+    _ = try tmp.dir.statFile(io, &id.hex() ++ "/state.json", .{});
+}
+
+test "abandoned creation cleanup requires matching ownership, workspace and inactive files" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const name = @import("../native/creation.zig").name(id);
+    {
+        var disk = try Disk.create(io, tmp.dir, id);
+        defer disk.deinit();
+        try disk.dir.writeFile(io, .{ .sub_path = "workspace", .data = "/here" });
+        try disk.history.writeFile(io, .{ .sub_path = "000001.jsonl", .data = "partial" });
+        try t.expectEqual(0, try Disk.collectAbandoned(io, tmp.dir, "/here"));
+        try disk.dir.writeFile(io, .{ .sub_path = "unrelated", .data = "keep" });
+    }
+    const dir = try tmp.dir.openDir(io, &name, .{});
+    defer dir.close(io);
+    try t.expectEqual(0, try Disk.collectAbandoned(io, tmp.dir, "/here"));
+    _ = try dir.statFile(io, "history/000001.jsonl", .{});
+    try dir.deleteFile(io, "unrelated");
+    try dir.symLink(io, "../outside", "state.tmp", .{});
+    try t.expectEqual(0, try Disk.collectAbandoned(io, tmp.dir, "/here"));
+    try dir.deleteFile(io, "state.tmp");
+    try t.expectEqual(0, try Disk.collectAbandoned(io, tmp.dir, "/elsewhere"));
+    {
+        const reader = try dir.openFile(io, "history/000001.jsonl", .{ .lock = .shared });
+        defer reader.close(io);
+        try t.expectEqual(0, try Disk.collectAbandoned(io, tmp.dir, "/here"));
+    }
+    try t.expectEqual(1, try Disk.collectAbandoned(io, tmp.dir, "/here"));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, &name, .{}));
+    try t.expectEqual(0, try Disk.collectAbandoned(io, tmp.dir, null));
+}
+
+test "restart discards only newly staged Store data when the prior state still wins" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |preexisting| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const prior = "{\"prior\":1}";
+        const draft = "{\"draft\":2}";
+        const key = std.fmt.bytesToHex(s.Blob.of(draft).?.digest, .lower);
+        {
+            var disk = try Disk.create(io, tmp.dir, id);
+            defer disk.deinit();
+            var state = s.State{ .id = id, .position = .{ .revision = 1 }, .next_id = 4, .updated_at = 90, .config = .{ .revision = 1 }, .usage = .{}, .execution = null, .code_store = s.Blob.of(prior) };
+            const first = s.Commit{ .id = id, .expected = null, .position = state.position, .state = try s.codec.stateBytes(a, state), .history = "", .code_store = prior, .ticket = .{ .id = @fromBackingInt(1) } };
+            _ = try disk.commit(a, first);
+            if (preexisting) try disk.dir.writeFile(io, .{ .sub_path = &key, .data = draft });
+            state.position.revision += 1;
+            state.code_store = s.Blob.of(draft);
+            disk.interrupt = .after_history;
+            try t.expectError(error.OutcomeUnknown, disk.commit(a, .{ .id = id, .expected = first.position, .position = state.position, .state = try s.codec.stateBytes(a, state), .history = "", .code_store = draft, .ticket = .{ .id = @fromBackingInt(2) } }));
+            _ = try disk.dir.statFile(io, &key, .{});
+        }
+        var restored = try Disk.open(io, tmp.dir, id);
+        defer restored.deinit();
+        const snapshot = try restored.load(a, .{ .id = id, .ticket = .{ .id = @fromBackingInt(3) } });
+        try t.expectEqualStrings(prior, snapshot.result.snapshot.code_store.?);
+        if (preexisting) {
+            _ = try restored.dir.statFile(io, &key, .{});
+        } else try t.expectError(error.FileNotFound, restored.dir.statFile(io, &key, .{}));
+    }
+}

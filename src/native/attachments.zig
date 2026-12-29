@@ -10,7 +10,7 @@ pub fn syncDir(dir: Dir, io: Io) !void {
     try f.sync(io);
 }
 
-const Sink = struct { file: Io.File, io: Io };
+const Sink = *@import("../storage/outputs.zig").Stream;
 
 pub fn checked(dir: Dir, io: Io, item: Import, sink: ?Sink, exclusive: bool) !Io.File {
     var buf: [64]u8 = undefined;
@@ -37,7 +37,7 @@ pub fn inspect(dir: Dir, io: Io, name: []const u8, size: ?u64, sink: ?Sink, excl
         const part = chunk[0..@min(stat.size - offset, chunk.len)];
         if (try file.readPositionalAll(io, part, offset) != part.len) return error.Corrupt;
         hash.update(part);
-        if (sink) |dest| try dest.file.writePositionalAll(dest.io, part, offset);
+        if (sink) |dest| try dest.writeAll(part);
         offset += part.len;
     }
     hash.final(sum);
@@ -56,11 +56,9 @@ pub fn verify(dir: Dir, io: Io, items: []const Import) !void {
     }
 }
 
-pub fn copy(src: Dir, src_io: Io, dest: Dir, io: Io, items: []const Import) !void {
+pub fn copy(source: anytype, dest: Dir, io: Io, items: []const Import) !void {
     for (items) |item| {
         const folder = if (item.kind == .image) "images" else "outputs";
-        const from = try src.openDir(src_io, folder, .{ .follow_symlinks = false });
-        defer from.close(src_io);
         const to = try dest.createDirPathOpen(io, folder, .{ .open_options = .{ .follow_symlinks = false } });
         defer to.close(io);
         if (checked(to, io, item, null, false)) |existing| {
@@ -73,8 +71,9 @@ pub fn copy(src: Dir, src_io: Io, dest: Dir, io: Io, items: []const Import) !voi
         const file = try to.createFile(io, tmp, .{ .exclusive = true, .permissions = .fromMode(0o600) });
         defer file.close(io);
         errdefer to.deleteFile(io, tmp) catch {};
-        const parent = try checked(from, src_io, item, .{ .file = file, .io = io }, false);
-        defer parent.close(src_io);
+        var buffer: [8192]u8 = undefined;
+        var writer = file.writer(io, &buffer);
+        try item.copyTo(source, &writer.interface);
         try file.sync(io);
         var buf: [64]u8 = undefined;
         try to.renamePreserve(tmp, to, item.filename(&buf), io);
