@@ -159,9 +159,19 @@ const Session = struct {
         return oct.McpClient.call(&self.mcp, io, a, call, timestamp);
     }
 
+    fn idle(ctx: *anyopaque) !void {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        try self.mcp.pollIdle();
+        try self.publishTools();
+    }
+
     fn refreshTools(ctx: *anyopaque) !void {
         const self: *Session = @ptrCast(@alignCast(ctx));
         try self.mcp.poll();
+        try self.publishTools();
+    }
+
+    fn publishTools(self: *Session) !void {
         if (!self.mcp.changed) return;
         var visible: std.ArrayList(oct.ToolDefinition) = .empty;
         defer visible.deinit(self.app.init.gpa);
@@ -175,7 +185,7 @@ const Session = struct {
         try refreshTools(self);
     }
 
-    fn open(self: *Session, app: *App, id: oct.ThreadId, resuming: bool, existing: ?*oct.DiskStore) !void {
+    fn open(self: *Session, app: *App, id: oct.ThreadId, resuming: bool, existing: ?*Session) !void {
         const io = app.init.io;
         const gpa = app.init.gpa;
         self.app = app;
@@ -195,7 +205,7 @@ const Session = struct {
             };
             dir.close(io);
         }
-        if (existing) |disk| self.disk = disk else {
+        if (existing) |old| self.disk = old.disk else {
             self.disk = try gpa.create(oct.DiskStore);
             errdefer gpa.destroy(self.disk);
             self.disk.* = try oct.DiskStore.open(io, app.threads, id);
@@ -250,6 +260,7 @@ const Session = struct {
             self.mcp.handler = editor.inbox.handler(io);
             self.mcp.progress = .{ .context = editor, .emit = terminal.Editor.emitProgress };
         }
+        if (existing) |old| try self.mcp.prepareReload(&old.mcp);
         if (use_mcp) try self.mcp.connect(io, app.init.environ_map);
         self.attempted = false;
         self.mcp.changed = false;
@@ -335,7 +346,7 @@ fn changeSession(slot: **Session, line: Text, reader: *Io.Reader) !void {
     const next = try gpa.create(Session);
     errdefer gpa.destroy(next);
     const restoring = if (reload) old.thread.position.revision != 0 else !fork and !eq(u8, line, "/new");
-    try next.open(app, id, restoring, if (reload) old.disk else null);
+    try next.open(app, id, restoring, if (reload) old else null);
     errdefer next.close(!reload);
     if (fork) {
         for (old.thread.context.items) |item| {
@@ -424,7 +435,11 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
     if (opts.print) return;
     try cli.write(io, "Octoii   /help for commands\n");
     while (true) {
-        const entry = (try editor.readLine("> ")) orelse break;
+        const entry = blk: {
+            editor.idle = .{ .context = session, .tick = Session.idle };
+            defer editor.idle = null;
+            break :blk (try editor.readLine("> ")) orelse break;
+        };
         const line = std.mem.trim(u8, entry.text, " \t\r");
         if (line.len == 0) continue;
         if (entry.pasted or line[0] != '/') {
@@ -463,13 +478,17 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
                 try cli.write(io, "Use /mcp, /mcp reconnect, /mcp enable NAME or /mcp disable NAME.\n");
                 continue;
             }
-            try Session.refreshTools(session);
+            try Session.idle(session);
             if (session.mcp.servers.len == 0) try cli.write(io, "No user MCP servers configured.\n");
-            for (session.mcp.servers) |*s| {
-                const status: Text = if (!s.spec.enabled) "disabled" else if (s.pending != null) "connecting" else if (s.connected) "connected" else if (s.failure != null) "failed" else "disconnected";
-                try cli.write(io, try std.fmt.allocPrint(temp, "{s}  {s}  {d} tools{s}{s}\n", .{
-                    try cli.safe(temp, s.name),                                     status,                                                                                 if (s.connected) s.defs.len else 0,
-                    if (s.connected and s.resources_enabled) "  resources" else "", if (s.failure) |err| try std.fmt.allocPrint(temp, "  {s}", .{@errorName(err)}) else "",
+            for (session.mcp.servers) |s| {
+                const status: Text = if (!s.enabled) "disabled" else if (s.connected) "connected" else if (s.pending != null) "connecting" else if (s.failure != null) "failed" else "disconnected";
+                try cli.write(io, try std.fmt.allocPrint(temp, "{s}  {s}  {d} tools{s}{s}{s}\n", .{
+                    try cli.safe(temp, s.name),
+                    status,
+                    if (s.connected) s.defs.len else 0,
+                    if (s.connected and s.resources_enabled) "  resources" else "",
+                    if (s.connected and s.pending != null) "  refreshing" else "",
+                    if (s.failure) |err| try std.fmt.allocPrint(temp, "  {s}", .{@errorName(err)}) else "",
                 }));
             }
             continue;

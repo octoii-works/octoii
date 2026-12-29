@@ -13,6 +13,8 @@ import threading
 import termios
 import time
 
+import stateless_mcp
+
 binary = Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/octoii").resolve()
 requests = []
 answers = []
@@ -37,6 +39,10 @@ def question(mode):
 
 def mcp_reply(request, transport="stdio"):
     method = request["method"]
+    if method == "server/discover":
+        assert request["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
+        return {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32601, "message": "unknown method"}}
+    expanded = server.notify.is_set() if transport == "events" else changed
     if request.get("params", {}).get("_meta"):
         assert request["params"].pop("_meta")["progressToken"] == request["id"]
     if method == "notifications/initialized":
@@ -47,6 +53,8 @@ def mcp_reply(request, transport="stdio"):
         capabilities.append(caps)
         value = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}, "resources": {}},
                  "serverInfo": {"name": "fixture", "version": "1"}}
+        if transport in ("events", "post-only") or "--notify" in sys.argv:
+            value["capabilities"]["tools"]["listChanged"] = True
     elif method in ("resources/list", "resources/templates/list"):
         templates = method == "resources/templates/list"
         field = "resourceTemplates" if templates else "resources"
@@ -70,12 +78,19 @@ def mcp_reply(request, transport="stdio"):
         else:
             value = {"tools": [{"name": "issue.get", "description": "Get fixture issue",
                                 "inputSchema": {"type": "object"}, "outputSchema": {"type": "object"}}]}
-            if changed:
+            if expanded:
+                if transport == "events":
+                    server.listed.set()
+                    assert server.release.wait(10)
+                elif "--notify" in sys.argv:
+                    Path("stdio-listed").touch()
+                    while not Path("stdio-release").exists():
+                        time.sleep(0.01)
                 value["tools"].append({"name": "issue.new", "inputSchema": {"type": "object"}})
     elif method == "tools/call":
         if request["params"] == {"name": "issue.get", "arguments": {"id": 25}}:
             value = {"content": [{"type": "image", "mimeType": "image/png", "data": png}]}
-        elif changed and request["params"] == {"name": "issue.new", "arguments": {}}:
+        elif expanded and request["params"] == {"name": "issue.new", "arguments": {}}:
             value = {"content": [{"type": "text", "text": "new tool"}]}
         else:
             assert request["params"] == {"name": "issue.get", "arguments": {"id": 17}}
@@ -86,9 +101,35 @@ def mcp_reply(request, transport="stdio"):
 
 
 if len(sys.argv) > 1 and sys.argv[1] == "--mcp":
+    if "--track" in sys.argv:
+        with Path("launches").open("a") as log:
+            print(os.getpid(), file=log)
+    if "--notify" in sys.argv:
+        def notify():
+            global changed
+            while not Path("stdio-notify").exists():
+                time.sleep(0.01)
+            print(json.dumps({"jsonrpc": "2.0", "method": "ping", "id": "idle-ping"}), flush=True)
+            changed = True
+            # Fragment a frame while the terminal is otherwise idle.
+            sys.stdout.write('{"jsonrpc":"2.0",')
+            sys.stdout.flush()
+            time.sleep(0.05)
+            print('"method":"notifications/tools/list_changed"}', flush=True)
+
+        threading.Thread(target=notify, daemon=True).start()
     for line in sys.stdin:
         body = json.loads(line)
+        if body.get("id") == "idle-ping":
+            assert body == {"jsonrpc": "2.0", "id": "idle-ping", "result": {}}
+            Path("stdio-pong").touch()
+            continue
+        if "--slow" in sys.argv and body["method"] == "server/discover":
+            # Send the probe response only after initialize has been dispatched.
+            delayed = mcp_reply(body)
+            continue
         if "--slow" in sys.argv and body["method"] == "initialize":
+            print(json.dumps(delayed), flush=True)
             while not Path("ready").exists():
                 time.sleep(0.02)
         if body["method"] == "tools/call" and body["params"]["arguments"].get("id") == 24:
@@ -127,12 +168,63 @@ class Provider(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        assert self.path in ("/events", "/post-only")
+        assert self.headers["Accept"] == "text/event-stream"
+        assert self.headers["MCP-Protocol-Version"] == "2025-11-25"
+        assert self.headers["Mcp-Session-Id"] == "fixture-session"
+        if self.path == "/post-only":
+            self.send_response(405)
+            self.end_headers()
+            self.server.refused.set()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if "Last-Event-ID" not in self.headers:
+            self.wfile.write(b"id: before-change\nretry: 250\ndata:\n\n")
+            return
+        assert self.headers["Last-Event-ID"] == "before-change"
+        self.server.watching.set()
+        assert self.server.notify.wait(10)
+        self.wfile.write(b'data: {"jsonrpc":"2.0","method":"ping","id":77}\n\n')
+        assert self.server.pong.wait(5)
+        self.wfile.write(b": heartbeat\n\nid: after-change\r\ndata: {\"jsonrpc\":\"2.0\",\r\n"
+                         b"data: \"method\":\"notifications/tools/list_changed\"}\r\n\r\n")
+        self.server.finish.wait(15)
+
     def do_POST(self):
-        if self.path == "/mcp":
+        if self.path == "/modern":
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            reply = self.server.modern.reply(request, self.headers)
+            if reply is None:
+                self.close_connection = True
+                return
+            self.send_response(400 if self.server.modern.scenario == "unsupported" else 200)
+            stream = request["method"] in ("tools/call", "subscriptions/listen")
+            self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
+            self.end_headers()
+            for packet in reply if isinstance(reply, list) else [reply]:
+                data = json.dumps(packet).encode()
+                self.wfile.write(b"data: " + data + b"\n\n" if stream else data)
+            return
+        if self.path in ("/mcp", "/events", "/post-only"):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if payload.get("method") == "server/discover":
+                assert self.headers["Mcp-Method"] == "server/discover"
+                assert self.headers["MCP-Protocol-Version"] == "2026-07-28"
+                self.send_response(400)
+                self.end_headers()
+                return
             if payload.get("method") != "initialize":
                 assert self.headers["Mcp-Session-Id"] == "fixture-session"
                 assert self.headers["MCP-Protocol-Version"] == "2025-11-25"
+            if payload.get("id") == 77 and "result" in payload:
+                assert payload == {"jsonrpc": "2.0", "id": 77, "result": {}}
+                self.send_response(202)
+                self.end_headers()
+                self.server.pong.set()
+                return
             if payload.get("method") == "notifications/cancelled":
                 assert waiting == [payload["params"]["requestId"]]
                 self.send_response(202)
@@ -170,7 +262,10 @@ class Provider(http.server.BaseHTTPRequestHandler):
                 final = {"jsonrpc": "2.0", "id": payload["id"], "result": result}
                 self.wfile.write(b"data: " + json.dumps(final).encode() + b"\n\n")
                 return
-            packet = mcp_reply(payload, "remote")
+            transport = {"/events": "events", "/post-only": "post-only", "/mcp": "remote"}[self.path]
+            if transport == "post-only" and payload.get("method") == "tools/call":
+                assert self.server.refused.wait(3)
+            packet = mcp_reply(payload, transport)
             self.send_response(200 if packet else 202)
             if payload["method"] == "initialize":
                 self.send_header("Mcp-Session-Id", "fixture-session")
@@ -305,6 +400,101 @@ def crash_after_ack():
         assert not (workspace / "late").exists()
     finally:
         held.release.set()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(slave)
+        os.close(master)
+
+
+def idle_notifications():
+    for name in ("notify", "watching", "listed", "release", "finish", "pong"):
+        setattr(server, name, threading.Event())
+    (settings / "mcp.json").write_text(json.dumps({"mcpServers": {
+        "pipe": {"command": sys.executable, "args": [str(Path(__file__).resolve()), "--mcp", "--notify", "--track"]},
+        "feed": {"url": f"http://127.0.0.1:{server.server_port}/events"},
+    }}))
+    master, slave = pty.openpty()
+    process = subprocess.Popen([binary], env=env, cwd=workspace, stdin=slave, stdout=slave, stderr=slave)
+
+    def prompt(command=None):
+        if command:
+            os.write(master, command + b"\n")
+        output = b""
+        while not output.endswith(b"> "):
+            assert select.select([master], [], [], 7)[0], (output, process.poll())
+            output += os.read(master, 32768)
+        return output
+
+    try:
+        assert b"Octoii" in prompt()
+        assert server.watching.wait(5)
+        before = len(requests)
+        config_path = settings / "mcp.json"
+        config = json.loads(config_path.read_text())
+        launches = workspace / "launches"
+        initial_pid = launches.read_text()
+        initial_http = len(capabilities)
+        assert b"Thread " in prompt(b"/reload")
+        assert launches.read_text() == initial_pid and len(capabilities) == initial_http
+        # No prompt, model request, or /mcp command triggers this refresh.
+        server.notify.set()
+        (workspace / "stdio-notify").touch()
+        assert server.listed.wait(4)
+        for _ in range(100):
+            if (workspace / "stdio-listed").exists():
+                break
+            time.sleep(0.01)
+        assert (workspace / "stdio-listed").exists()
+        assert (workspace / "stdio-pong").exists()
+        status = prompt(b"/mcp")
+        assert status.count(b"1 tools  resources  refreshing") == 2, status
+        assert len(requests) == before
+        server.release.set()
+        (workspace / "stdio-release").touch()
+        for _ in range(50):
+            status = prompt(b"/mcp")
+            if status.count(b"2 tools  resources") == 2:
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError(status)
+        answers.extend([call("execute", code="return [await tools.pipe['issue.new']({}),"
+                            "await tools.feed['issue.new']({})]"), "idle refresh"])
+        assert b"idle refresh" in prompt(b"call both tools")
+        assert len(requests) == before + 2
+        assert json.loads(requests[-1]["input"][-1]["output"]) == ["new tool", "new tool"]
+        # A bad replacement must leave the current connections and their catalogs intact.
+        config_path.write_text('{"mcpServers":{"broken":{}}}')
+        assert b"InvalidMcpConfig" in prompt(b"/reload")
+        assert prompt(b"/mcp").count(b"2 tools  resources") == 2
+        assert launches.read_text() == initial_pid and len(capabilities) == initial_http
+
+        # Only the changed child should restart. Keep the HTTP session, including its stream.
+        pipe = config["mcpServers"]["pipe"]
+        pipe["args"].remove("--notify")
+        pipe["env"] = {"MARKER": "second"}
+        config_path.write_text(json.dumps(config))
+        assert b"Thread " in prompt(b"/reload")
+        status = prompt(b"/mcp")
+        assert b"pipe  connected  1 tools" in status, status
+        assert b"feed  connected  2 tools" in status, status
+        assert len(launches.read_text().splitlines()) == 2 and len(capabilities) == initial_http
+        answers.extend([call("execute", code="return await tools.feed['issue.new']({})"), "retained"])
+        assert b"retained" in prompt(b"call retained service")
+        assert requests[-1]["input"][-1]["output"] == "new tool"
+        # Stopping an open SSE subscription must not wait for the server to close it.
+        assert b"feed  disabled" in prompt(b"/mcp disable feed")
+        assert b"Thread " in prompt(b"/reload")
+        assert b"feed  disabled" in prompt(b"/mcp")
+        assert len(capabilities) == initial_http
+        os.write(master, b"/exit\n")
+        assert process.wait(timeout=4) == 0
+    finally:
+        server.notify.set()
+        server.release.set()
+        server.finish.set()
+        (workspace / "stdio-release").touch()
         if process.poll() is None:
             process.kill()
             process.wait()
@@ -686,6 +876,16 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
         "slow": {"command": sys.executable, "args": [str(Path(__file__).resolve()), "--mcp", "--slow"]},
     }}))
     slow_startup()
+    idle_notifications()
+    server.refused = threading.Event()
+    (settings / "mcp.json").write_text(json.dumps({"mcpServers": {
+        "fallback": {"url": f"http://127.0.0.1:{server.server_port}/post-only"},
+    }}))
+    answers.extend([call("execute", code="return await tools.fallback['issue.get']({id:17})"), "post succeeded"])
+    assert run("-p", "call after GET refusal") == "post succeeded\n"
+    assert server.refused.is_set()
+    assert json.loads(requests[-1]["input"][-1]["output"]) == {"id": 17}
+    stateless_mcp.exercise(binary, settings, workspace, env, server, answers, requests, call, run)
     assert not answers
     server.shutdown()
-    print("CLI PASS: terminal, steering, cancellation, edit, JSONL, resume, shell, Code Mode, MCP transports, lifecycle, resources, images and elicitation")
+    print("CLI PASS: terminal, steering, cancellation, edit, JSONL, resume, shell, Code Mode, MCP transports, lifecycle, idle notifications, resources, images, session and stateless elicitation")

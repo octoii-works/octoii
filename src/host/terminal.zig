@@ -78,6 +78,7 @@ pub const Editor = struct {
     progress: ?core.ToolProgress = null,
 
     reporter: ?*@import("cli.zig").Reporter = null,
+    idle: ?struct { context: *anyopaque, tick: *const fn (*anyopaque) anyerror!void } = null,
     responding: bool = false,
     exiting: bool = false,
     text: std.ArrayList(u8) = .empty,
@@ -431,6 +432,9 @@ pub const Editor = struct {
                 }
             }
             if (!try ready(self.reader, if (done != null) 20 else 150)) {
+                if (done == null) {
+                    if (self.idle) |idle| try idle.tick(idle.context);
+                }
                 const resized = columns();
                 if (resized != cols) {
                     cols = resized;

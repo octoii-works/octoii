@@ -1,4 +1,4 @@
-//! Session-scoped MCP input. Questions and replies never enter a Thread.
+//! Operation-scoped MCP input. Questions and replies never enter a Thread.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const wire = @import("../message/wire.zig");
@@ -17,6 +17,23 @@ pub const Handler = struct {
 
 pub const Answer = union(enum) { accept: ?V, decline, cancel };
 
+pub fn ask(handler: Handler, io: std.Io, a: A, q: Question) !V {
+    try io.checkCancel();
+    const answer = try handler.ask(handler.context, io, a, q);
+    try io.checkCancel();
+    var response: V = .{ .object = .empty };
+    try response.object.put(a, "action", .{ .string = @tagName(answer) });
+    if (answer == .accept) switch (q.mode) {
+        .form => {
+            const content = answer.accept orelse return error.InvalidAnswer;
+            try q.validate(content);
+            try response.object.put(a, "content", content);
+        },
+        .url => if (answer.accept != null) return error.InvalidAnswer,
+    };
+    return response;
+}
+
 pub const Question = struct {
     server: Text,
     ticket: ids.Ticket,
@@ -28,6 +45,14 @@ pub const Question = struct {
     },
 
     pub fn parse(server: Text, ticket: ids.Ticket, id: V, params: V) !Question {
+        return decode(server, ticket, id, params, false);
+    }
+
+    pub fn parseInput(server: Text, ticket: ids.Ticket, key: Text, params: V) !Question {
+        return decode(server, ticket, .{ .string = key }, params, true);
+    }
+
+    fn decode(server: Text, ticket: ids.Ticket, id: V, params: V, stateless: bool) !Question {
         if (id != .integer and (id != .string or id.string.len > 256)) return error.InvalidElicitation;
         const message = try requiredString(params, "message");
         if (message.len == 0 or message.len > 4096) return error.InvalidElicitation;
@@ -35,7 +60,7 @@ pub const Question = struct {
         const mode = if (params.object.contains("mode")) try requiredString(params, "mode") else "form";
         if (eq(u8, mode, "url")) {
             const url = try requiredString(params, "url");
-            const token = try requiredString(params, "elicitationId");
+            const token = if (stateless) id.string else try requiredString(params, "elicitationId");
             if (token.len == 0 or token.len > 256 or params.object.contains("requestedSchema")) return error.InvalidElicitation;
             q.mode = .{ .url = .{ .url = url, .host = try displayHost(url), .elicitation_id = token } };
         } else if (eq(u8, mode, "form")) {

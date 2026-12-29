@@ -11,8 +11,11 @@ const Text = []const u8;
 const eq = std.mem.eql;
 const elicitation = @import("mcp/elicitation.zig");
 const resources = @import("mcp/resources.zig");
+const modern = @import("mcp/modern.zig");
+const routing = @import("mcp/headers.zig");
 const version = "2025-11-25";
-const max_message = 2 * 1024 * 1024;
+const sse = @import("mcp/sse.zig");
+const max_message = sse.max_message;
 
 fn parse(a: A, data: Text) !V {
     try wire.checkJsonBounds(a, data, max_message, 65536);
@@ -35,6 +38,28 @@ const Spec = struct {
     description: ?Text = null,
     enabled: bool = true,
 
+    fn sameMap(left: ?V, right: ?V) bool {
+        const a = left orelse return right == null;
+        const b = right orelse return false;
+        if (a.object.count() != b.object.count()) return false;
+        for (a.object.keys(), a.object.values()) |key, v| {
+            const other = b.object.get(key) orelse return false;
+            if (!eq(u8, v.string, other.string)) return false;
+        }
+        return true;
+    }
+
+    fn same(self: Spec, other: Spec) bool {
+        if (self.enabled != other.enabled or self.args.len != other.args.len) return false;
+        inline for (.{ "command", "cwd", "url", "description" }) |key| {
+            const left = @field(self, key);
+            const right = @field(other, key);
+            if ((left == null) != (right == null) or !eq(u8, left orelse "", right orelse "")) return false;
+        }
+        for (self.args, other.args) |l, r| if (!eq(u8, l, r)) return false;
+        return sameMap(self.env, other.env) and sameMap(self.headers, other.headers);
+    }
+
     fn validate(self: Spec) !void {
         if ((self.command == null) == (self.url == null)) return error.InvalidMcpConfig;
         if (self.command) |command| {
@@ -52,7 +77,8 @@ const Spec = struct {
                 if (value != .string or key.len == 0 or std.mem.findAny(u8, key, "=:\r\n\x00") != null or std.mem.findScalar(u8, value.string, 0) != null) return error.InvalidMcpConfig;
                 if (self.headers != null) {
                     for (key) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-') return error.InvalidMcpConfig;
-                    for ([_]Text{ "Host", "Content-Length", "Transfer-Encoding", "Connection", "Content-Type", "Accept", "Mcp-Session-Id", "MCP-Protocol-Version" }) |reserved| if (std.ascii.eqlIgnoreCase(key, reserved)) return error.InvalidMcpConfig;
+                    if (std.ascii.startsWithIgnoreCase(key, "Mcp-Param-")) return error.InvalidMcpConfig;
+                    for ([_]Text{ "Host", "Content-Length", "Transfer-Encoding", "Connection", "Content-Type", "Accept", "Mcp-Session-Id", "MCP-Protocol-Version", "Mcp-Method", "Mcp-Name", "Last-Event-ID" }) |reserved| if (std.ascii.eqlIgnoreCase(key, reserved)) return error.InvalidMcpConfig;
                     if (std.mem.findAny(u8, value.string, "\r\n") != null or !std.mem.startsWith(u8, self.url.?, "https://")) return error.InvalidMcpConfig;
                 }
             }
@@ -68,7 +94,8 @@ pub const Progress = struct {
 
 pub const Client = struct {
     progress: ?Progress = null,
-    servers: []Server,
+    servers: []*Server,
+    gpa: A,
     grace_ms: u32 = 2000,
     connection_timeout_ms: u32 = 30000,
     handler: ?elicitation.Handler = null,
@@ -79,38 +106,66 @@ pub const Client = struct {
 
     pub fn init(a: A, gpa: A, io: Io, bytes: Text) !Client {
         const root = try parse(a, bytes);
-        if (root.object.count() == 0) return .{ .servers = &.{} };
+        if (root.object.count() == 0) return .{ .servers = &.{}, .gpa = gpa };
         if (root.object.count() != 1) return error.InvalidMcpConfig;
         const list = root.object.get("mcpServers") orelse return error.InvalidMcpConfig;
         if (list != .object or list.object.count() > 16) return error.InvalidMcpConfig;
-        const servers = try a.alloc(Server, list.object.count());
+        const servers = try a.alloc(*Server, list.object.count());
+        var initialized: usize = 0;
+        errdefer for (servers[0..initialized]) |server| server.close();
         for (list.object.keys(), list.object.values(), servers) |name, v, *dest| {
             if (name.len == 0 or name.len > 128 or std.mem.findScalar(u8, name, '.') != null or eq(u8, name, "mcp") or eq(u8, name, "execute") or std.meta.stringToEnum(tools.Builtin, name) != null) return error.InvalidMcpConfig;
             for (name) |ch| if (ch < 33 or ch == 127) return error.InvalidMcpConfig;
             const spec = try json.parseFromValueLeaky(Spec, a, v, .{});
             try spec.validate();
-            dest.* = .{ .name = name, .spec = spec, .io = io, .arena = .init(gpa), .http = .{ .allocator = gpa, .io = io } };
+            dest.* = try Server.create(gpa, io, name, spec);
+            initialized += 1;
         }
-        return .{ .servers = servers, .helpers = try resources.definitions(a, servers.len) };
+        return .{ .servers = servers, .gpa = gpa, .helpers = try resources.definitions(a, servers.len) };
     }
+
+    /// Only for an idle reload in the same host and working directory.
+    /// Unchanged transports are pinned while the new Thread is validated.
+    /// Destroying either client transfers sole ownership to the survivor.
+    pub fn prepareReload(self: *Client, previous: *Client) !void {
+        if (self == previous or self.directory.capacity != 0) return error.Busy;
+        if (!std.meta.eql(self.gpa, previous.gpa) or !std.meta.eql(self.handler, previous.handler) or !std.meta.eql(self.progress, previous.progress)) return;
+        try self.directory.ensureTotalCapacity(self.gpa, self.helpers.len + 512 * self.servers.len);
+        for (self.servers) |*slot| {
+            const fresh = slot.*;
+            for (previous.servers) |old| {
+                if (old.reloading or old.active != null or old.lost.isSet()) continue;
+                if (!eq(u8, fresh.name, old.name) or !fresh.spec.same(old.spec)) continue;
+                if (!old.connected and old.pending == null and old.enabled) continue;
+                fresh.close();
+                slot.* = old;
+                old.reloading = true;
+                break;
+            }
+        }
+        self.publish();
+    }
+
     pub fn deinit(self: *Client) void {
-        if (self.servers.len != 0) self.directory.deinit(self.servers[0].http.allocator);
-        for (self.servers) |*server| server.close();
+        self.directory.deinit(self.gpa);
+        for (self.servers) |server| {
+            if (server.reloading) server.reloading = false else server.close();
+        }
     }
     pub fn disconnected(self: *const Client) bool {
-        for (self.servers) |*s| if (s.spec.enabled and !s.connected) return true;
+        for (self.servers) |s| if (s.enabled and !s.connected) return true;
         return false;
     }
 
     fn publish(self: *Client) void {
         self.directory.clearRetainingCapacity();
-        for (self.servers) |*s| if (s.connected) {
+        for (self.servers) |s| if (s.connected) {
             self.directory.appendSliceAssumeCapacity(s.defs);
         };
         for (self.helpers) |*helper| {
             const names = resources.names(helper);
             names.clearRetainingCapacity();
-            for (self.servers) |*s| if (s.connected and s.resources_enabled) {
+            for (self.servers) |s| if (s.connected and s.resources_enabled) {
                 names.appendAssumeCapacity(.{ .string = s.name });
             };
             if (names.items.len != 0) self.directory.appendAssumeCapacity(helper.*);
@@ -119,40 +174,61 @@ pub const Client = struct {
         self.changed = true;
     }
 
-    /// Finish background handshakes on the serial caller. Server storage is
-    /// stable until deinit, which joins any worker still using its arena.
+    /// Poll without waiting for a slow directory. Only the serial host
+    /// publishes completed lists, never the transport reader.
+    pub fn pollIdle(self: *Client) !void {
+        return self.update(true);
+    }
+
+    /// At a dispatch boundary join outstanding catalog refreshes so a call
+    /// cannot overtake the change that invalidated its contract.
     pub fn poll(self: *Client) !void {
-        var update = false;
-        for (self.servers) |*s| {
-            if (s.pending) |*future| {
+        return self.update(false);
+    }
+
+    fn update(self: *Client, idle: bool) !void {
+        var changed = false;
+        for (self.servers) |s| {
+            if (s.reloading) continue;
+            if (s.pending != null) {
                 if (!s.ready.isSet()) continue;
-                update = true;
-                const result = future.await(s.io);
-                s.pending = null;
-                result catch |err| {
-                    s.stop();
-                    s.failure = err;
-                    continue;
-                };
-                s.connected = true;
+                s.finishDiscovery();
+                changed = true;
             }
-            if (s.connected and s.dirty) {
-                update = true;
-                s.dirty = false;
-                s.timed(true, 2000) catch |err| {
+            if (!s.connected) continue;
+            if (s.lost.isSet()) {
+                s.stop();
+                s.failure = error.McpDisconnected;
+                changed = true;
+                continue;
+            }
+            if (s.dirty.swap(false, .acq_rel)) {
+                s.ready.reset();
+                s.pending = s.io.concurrent(Server.start, .{ s, @as(u32, 2000), true }) catch |err| {
                     s.stop();
                     s.failure = err;
+                    changed = true;
+                    continue;
                 };
             }
         }
-        if (update) self.publish();
+        // Refresh different servers concurrently, with a shared wait. New
+        // connections still use only the initial grace period in launch().
+        if (!idle) {
+            for (self.servers) |s| if (!s.reloading and s.connected and s.pending != null) {
+                s.finishDiscovery();
+                changed = true;
+            };
+        }
+        if (changed) self.publish();
     }
 
     pub fn setEnabled(self: *Client, name: Text, enabled: bool, io: Io, base: *const std.process.Environ.Map) !void {
-        for (self.servers) |*s| if (eq(u8, name, s.name)) {
-            if (s.spec.enabled == enabled) return;
+        for (self.servers) |s| if (eq(u8, name, s.name)) {
+            if (s.reloading) return error.Busy;
+            if (s.enabled == enabled) return;
             s.stop();
-            s.spec.enabled = enabled;
+            s.enabled = enabled;
             s.failure = null;
             if (enabled) return self.launch(io, base, name);
             self.publish();
@@ -170,31 +246,36 @@ pub const Client = struct {
     fn launch(self: *Client, io: Io, base: *const std.process.Environ.Map, name: ?Text) !void {
         if (self.servers.len == 0) return;
         // Publication and withdrawal cannot fail midway through a directory.
-        try self.directory.ensureTotalCapacity(self.servers[0].http.allocator, self.helpers.len + 512 * self.servers.len);
+        try self.directory.ensureTotalCapacity(self.gpa, self.helpers.len + 512 * self.servers.len);
         const deadline: Io.Timeout = .{ .deadline = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(self.grace_ms) }) };
         var started: [16]*Server = undefined;
         var count: usize = 0;
-        for (self.servers) |*s| {
-            if (!s.spec.enabled or s.connected or s.pending != null or (name != null and !eq(u8, name.?, s.name))) continue;
+        for (self.servers) |s| {
+            if (s.reloading or !s.enabled or s.connected or s.pending != null or (name != null and !eq(u8, name.?, s.name))) continue;
             s.stop();
-            _ = s.arena.reset(.free_all);
-            s.defs = &.{};
-            s.session = null;
             s.resources_enabled = false;
-            s.protocol = version;
+            // RPC 1 is reserved for server/discover on each new connection.
+            s.protocol = modern.version;
+            s.probe_ready.reset();
+            s.session_requests.store(false, .release);
             s.handler = self.handler;
             s.progress = self.progress;
             s.inflight = false;
             s.seq = 0;
             s.failure = null;
-            s.dirty = false;
+            s.dirty.store(false, .release);
+            s.lost.reset();
+            s.stopping.store(false, .release);
+            s.watch_tools = false;
+            s.expected.store(0, .release);
+            s.replies = .init(&.{});
             s.ready.reset();
             s.env = .init(s.arena.allocator());
             if (s.spec.command != null) {
                 for ([_]Text{ "HOME", "PATH", "LANG", "TMPDIR", "USER" }) |key| if (base.get(key)) |value| try s.env.put(key, value);
                 if (s.spec.env) |map| for (map.object.keys(), map.object.values()) |key, value| try s.env.put(key, value.string);
             }
-            s.pending = try io.concurrent(Server.start, .{ s, self.connection_timeout_ms });
+            s.pending = try io.concurrent(Server.start, .{ s, self.connection_timeout_ms, false });
             started[count] = s;
             count += 1;
         }
@@ -214,7 +295,8 @@ pub const Client = struct {
         else
             null;
         const server = if (resource) |r| r.server else invoke.name[0..dot];
-        for (self.servers) |*s| if (eq(u8, s.name, server) and s.connected) {
+        for (self.servers) |s| if (eq(u8, s.name, server) and s.connected) {
+            if (s.reloading or s.pending != null or s.lost.isSet()) return failed(a, invoke, timestamp, .failed, "MCP directory is unavailable. Call was not sent.");
             if (resource != null and !s.resources_enabled) return failed(a, invoke, timestamp, .failed, "MCP resources are unavailable on this server.");
             const Outcome = union(enum) { reply: anyerror!tools.ToolResult, deadline: void };
             var buf: [2]Outcome = undefined;
@@ -237,9 +319,11 @@ pub const Client = struct {
             switch (outcome) {
                 .reply => |reply| return reply catch |err| switch (err) {
                     error.OutOfMemory => return err,
+                    error.InvalidMcpHeader => failed(a, invoke, timestamp, .failed, "Invalid MCP routing parameter. Call was not sent."),
+                    error.McpInputLimit => failed(a, invoke, timestamp, .failed, "MCP continuation limit reached."),
                     error.InputRequired => blk: {
-                        s.stop();
-                        break :blk tools.ToolResult{ .ticket = invoke.ticket, .timestamp = timestamp, .status = .failed, .output = &.{}, .diagnostics = try a.dupe(msg.Diagnostic, &.{.{ .severity = .@"error", .code = "input_required", .message = "MCP requires interactive input. The operation was not retried." }}) };
+                        if (!s.stateless()) s.stop();
+                        break :blk tools.ToolResult{ .ticket = invoke.ticket, .timestamp = timestamp, .status = .failed, .output = &.{}, .diagnostics = try a.dupe(msg.Diagnostic, &.{.{ .severity = .@"error", .code = "input_required", .message = "MCP requires interactive input. No further requests were sent." }}) };
                     },
                     error.InvalidMcpContent, error.UnsupportedMcpContent => failed(a, invoke, timestamp, .failed, "Invalid or unsupported MCP content. The operation may have completed."),
                     error.InvalidResource => failed(a, invoke, timestamp, .failed, "Invalid or oversized MCP resource result."),
@@ -270,18 +354,29 @@ fn failed(a: A, call: tools.Invocation, ts: u64, status: tools.ToolStatus, reaso
 const Server = struct {
     name: Text,
     spec: Spec,
+    config: std.heap.ArenaAllocator,
+    enabled: bool,
+    reloading: bool = false,
     io: Io,
     arena: std.heap.ArenaAllocator,
     http: std.http.Client,
     child: ?std.process.Child = null,
     reader: Io.File.Reader = undefined,
+    writer_lock: Io.Mutex = .init,
     connected: bool = false,
     failure: ?anyerror = null,
     pending: ?Io.Future(anyerror!void) = null,
     ready: Io.Event = .unset,
     env: std.process.Environ.Map = undefined,
-    dirty: bool = false,
+    dirty: std.atomic.Value(bool) = .init(false),
+    watch_tools: bool = false,
+    watcher: ?Io.Future(void) = null,
+    lost: Io.Event = .unset,
+    stopping: std.atomic.Value(bool) = .init(false),
+    replies: Io.Queue([]u8) = .init(&.{}),
+    expected: std.atomic.Value(i64) = .init(0),
     list_arena: ?std.heap.ArenaAllocator = null,
+    staged: ?struct { arena: std.heap.ArenaAllocator, defs: []const tools.ToolDefinition } = null,
     resources_enabled: bool = false,
     handler: ?elicitation.Handler = null,
     active: ?@import("ids.zig").Ticket = null,
@@ -292,48 +387,103 @@ const Server = struct {
     seq: i64 = 0,
     session: ?Text = null,
     protocol: Text = version,
+    capabilities: V = .{ .object = .empty },
+    probe_ready: Io.Event = .unset,
+    session_requests: std.atomic.Value(bool) = .init(false),
+    subscribed: std.atomic.Value(bool) = .init(false),
     defs: []const tools.ToolDefinition = &.{},
 
-    fn sendCancellation(s: *Server, a: A) anyerror!void {
-        const bytes = try json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .method = "notifications/cancelled", .params = .{ .requestId = s.seq } }, .{});
-        if (s.child) |child| {
-            try child.stdin.?.writeStreamingAll(s.io, try std.mem.concat(a, u8, &.{ bytes, "\n" }));
-        } else _ = try s.post(a, bytes, true);
+    // Both the worker address and its configuration must outlive the CLI
+    // arena that parsed mcp.json when an unchanged connection is reused.
+    fn create(gpa: A, io: Io, name: Text, spec: Spec) !*Server {
+        const s = try gpa.create(Server);
+        errdefer gpa.destroy(s);
+        var owner = std.heap.ArenaAllocator.init(gpa);
+        errdefer owner.deinit();
+        const a = owner.allocator();
+        const encoded = try json.Stringify.valueAlloc(a, spec, .{});
+        const copy = try json.parseFromSliceLeaky(Spec, a, encoded, .{});
+        const owned_name = try a.dupe(u8, name);
+        s.* = .{ .config = owner, .name = owned_name, .spec = copy, .enabled = spec.enabled, .io = io, .arena = .init(gpa), .http = .{ .allocator = gpa, .io = io } };
+        return s;
+    }
+
+    fn sendCancellation(s: *Server, a: A, id: V) anyerror!void {
+        const bytes = try json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .method = "notifications/cancelled", .params = .{ .requestId = id } }, .{});
+        try s.sendNote(a, &s.http, bytes);
     }
 
     // Best effort only. The peer may already have applied the operation.
     fn cancelCall(s: *Server, a: A) void {
-        if (!s.inflight) return;
+        if (!s.inflight or (s.stateless() and s.child == null)) return;
         s.inflight = false;
+        s.cancelId(a, .{ .integer = s.seq });
+    }
+
+    fn cancelId(s: *Server, a: A, id: V) void {
         const Outcome = union(enum) { sent: anyerror!void, deadline: void };
         var buf: [2]Outcome = undefined;
         var select = Io.Select(Outcome).init(s.io, &buf);
         defer select.cancelDiscard();
         select.concurrent(.deadline, timeout, .{ s.io, @as(i64, 300) }) catch return;
-        select.concurrent(.sent, Server.sendCancellation, .{ s, a }) catch return;
+        select.concurrent(.sent, Server.sendCancellation, .{ s, a, id }) catch return;
         _ = select.await() catch return;
     }
 
     fn stop(s: *Server) void {
+        s.stopping.store(true, .release);
         if (s.pending) |*future| {
             _ = future.cancel(s.io) catch {};
             s.pending = null;
         }
+        if (s.subscribed.swap(false, .acq_rel)) s.cancelId(s.arena.allocator(), .{ .string = modern.Subscription.stdio_id });
+        if (s.watcher) |*worker| {
+            worker.cancel(s.io);
+            s.watcher = null;
+        }
+        if (s.staged) |*list| list.arena.deinit();
+        s.staged = null;
         if (s.list_arena) |*arena| arena.deinit();
         s.list_arena = null;
         s.defs = &.{};
         if (s.child) |*child| child.kill(s.io);
         s.child = null;
         s.connected = false;
+        s.session = null;
+        _ = s.arena.reset(.free_all);
     }
     fn close(s: *Server) void {
+        const gpa = s.http.allocator;
         s.stop();
         s.http.deinit();
         s.arena.deinit();
+        s.config.deinit();
+        gpa.destroy(s);
     }
-    fn start(s: *Server, ms: u32) anyerror!void {
+    fn start(s: *Server, ms: u32, refresh: bool) anyerror!void {
         defer s.ready.set(s.io);
-        try s.timed(false, ms);
+        try s.timed(refresh, ms);
+    }
+
+    fn finishDiscovery(s: *Server) void {
+        const discovery = s.pending.?.await(s.io);
+        s.pending = null;
+        discovery catch |err| {
+            s.stop();
+            s.failure = err;
+            return;
+        };
+        if (s.staged) |list| {
+            if (s.list_arena) |*old| old.deinit();
+            s.list_arena = list.arena;
+            s.defs = list.defs;
+            s.staged = null;
+        }
+        // The optional stream can fail independently of ordinary POSTs.
+        if (!s.connected and s.watch_tools and s.spec.url != null) {
+            s.watcher = s.io.concurrent(Server.watchHttp, .{s}) catch null;
+        }
+        s.connected = true;
     }
 
     fn timed(s: *Server, refresh: bool, ms: u32) !void {
@@ -356,25 +506,54 @@ const Server = struct {
             const argv = try std.mem.concat(a, Text, &.{ &.{command}, s.spec.args });
             s.child = try std.process.spawn(s.io, .{ .argv = argv, .environ_map = &s.env, .stdin = .pipe, .stdout = .pipe, .stderr = .ignore, .cwd = .{ .path = s.spec.cwd orelse "." } });
             s.reader = s.child.?.stdout.?.readerStreaming(s.io, try a.alloc(u8, max_message + 1));
+            s.watcher = try s.io.concurrent(Server.readStdio, .{s});
         }
-        const capabilities: V = if (s.handler) |h| try parse(a, if (h.url)
+        s.capabilities = if (s.handler) |h| try parse(a, if (h.url)
             \\{"elicitation":{"form":{},"url":{}}}
         else
             \\{"elicitation":{"form":{}}}
         ) else .{ .object = .empty };
-        const intro = try s.rpc(a, "initialize", .{ .protocolVersion = version, .capabilities = capabilities, .clientInfo = .{ .name = "octoii", .version = "0.1.0-dev" } });
-        s.protocol = try str(intro, "protocolVersion");
-        if (!eq(u8, s.protocol, version) and !eq(u8, s.protocol, "2025-06-18") and !eq(u8, s.protocol, "2025-03-26") and !eq(u8, s.protocol, "2024-11-05")) return error.UnsupportedMcpVersion;
+        // Only discovery negotiates protocol versions. Never fall back or
+        // change transports once an operation has been dispatched.
+        const intro = s.request(a, modern.discover, .{}) catch |err| switch (err) {
+            error.LegacyServer => try s.initialize(a),
+            else => return err,
+        };
+        if (s.stateless() and !modern.supports(intro.object.get("supportedVersions") orelse return error.InvalidMcpMessage))
+            return error.UnsupportedMcpVersion;
         const caps = intro.object.get("capabilities") orelse return error.InvalidMcpMessage;
         if (caps != .object) return error.InvalidMcpMessage;
-        const note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
-        if (s.child) |child| try child.stdin.?.writeStreamingAll(s.io, note ++ "\n") else _ = try s.post(a, note, true);
         if (caps.object.get("resources")) |cap| {
             if (cap != .object) return error.InvalidMcpMessage;
             s.resources_enabled = true;
         }
-        if (!caps.object.contains("tools")) return;
+        const tool_cap = caps.object.get("tools") orelse return;
+        if (tool_cap != .object) return error.InvalidMcpMessage;
+        if (tool_cap.object.get("listChanged")) |cap| {
+            if (cap != .bool) return error.InvalidMcpMessage;
+            s.watch_tools = cap.bool;
+        }
+        if (s.watch_tools and s.stateless() and s.child != null) {
+            const sub: modern.Subscription = .{ .id = modern.Subscription.stdio_id };
+            const request_bytes = try sub.request(a, s.capabilities);
+            s.subscribed.store(true, .release);
+            try s.writeLine(request_bytes);
+        }
         try s.listTools();
+    }
+
+    fn stateless(s: *const Server) bool {
+        return eq(u8, s.protocol, modern.version);
+    }
+
+    fn initialize(s: *Server, a: A) !V {
+        s.protocol = version;
+        s.session_requests.store(true, .release);
+        const intro = try s.exchange(a, "initialize", .{ .protocolVersion = version, .capabilities = s.capabilities, .clientInfo = .{ .name = "octoii", .version = "0.1.0-dev" } }, &.{});
+        s.protocol = try str(intro, "protocolVersion");
+        if (!eq(u8, s.protocol, version) and !eq(u8, s.protocol, "2025-06-18") and !eq(u8, s.protocol, "2025-03-26") and !eq(u8, s.protocol, "2024-11-05")) return error.UnsupportedMcpVersion;
+        try s.sendNote(a, &s.http, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+        return intro;
     }
 
     fn listTools(s: *Server) !void {
@@ -385,7 +564,7 @@ const Server = struct {
         var cursor: ?Text = null;
         var budget: usize = 512 * 1024;
         for (0..32) |_| {
-            const page = try s.rpc(a, "tools/list", .{ .cursor = cursor });
+            const page = try s.request(a, "tools/list", .{ .cursor = cursor });
             const array = page.object.get("tools") orelse return error.InvalidMcpMessage;
             if (array != .array) return error.InvalidMcpMessage;
             for (array.array.items) |item| {
@@ -395,6 +574,7 @@ const Server = struct {
                 const desc = if (item.object.contains("description")) try str(item, "description") else "";
                 if (local.len == 0 or s.name.len + 1 + local.len > 256 or input != .object or (output != null and output.? != .object) or list.items.len >= 512 or desc.len > 32768) return error.InvalidMcpMessage;
                 for (local) |ch| if (ch < 32 or ch == 127) return error.InvalidMcpMessage;
+                if (s.stateless() and s.spec.url != null and !routing.valid(a, input)) continue;
                 const size = try tools.jsonSize(input) + desc.len + local.len + (if (output) |schema| try tools.jsonSize(schema) else 0);
                 if (size > budget) return error.DirectoryLimit;
                 budget -= size;
@@ -403,9 +583,7 @@ const Server = struct {
                 try list.append(a, .{ .name = name, .description = desc, .input_schema = input, .output_schema = output });
             }
             if (!page.object.contains("nextCursor")) {
-                if (s.list_arena) |*old| old.deinit();
-                s.list_arena = arena;
-                s.defs = list.items;
+                s.staged = .{ .arena = arena, .defs = list.items };
                 return;
             }
             cursor = try str(page, "nextCursor");
@@ -413,16 +591,150 @@ const Server = struct {
         return error.DirectoryLimit;
     }
 
-    fn rpc(s: *Server, a: A, method: Text, params: anytype) !V {
+    fn writeLine(s: *Server, data: Text) !void {
+        try s.writer_lock.lock(s.io);
+        defer s.writer_lock.unlock(s.io);
+        const input = s.child.?.stdin.?;
+        try input.writeStreamingAll(s.io, data);
+        try input.writeStreamingAll(s.io, "\n");
+    }
+
+    fn sendNote(s: *Server, a: A, client: *std.http.Client, data: Text) anyerror!void {
+        if (s.child != null) return s.writeLine(data);
+        _ = try s.post(client, a, data, null, &.{});
+    }
+
+    fn ping(s: *Server, a: A, client: *std.http.Client, packet: V) !bool {
+        const id = packet.object.get("id") orelse return false;
+        if (!packet.object.contains("method") or !eq(u8, try str(packet, "method"), "ping")) return false;
+        if (!eq(u8, try str(packet, "jsonrpc"), "2.0") or packet.object.contains("result") or packet.object.contains("error") or
+            (id != .integer and (id != .string or id.string.len > 256))) return error.InvalidMcpMessage;
+        const bytes = try json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .id = id, .result = V{ .object = .empty } }, .{});
+        try s.sendNote(a, client, bytes);
+        return true;
+    }
+
+    // One owner reads stdout for the entire connection. The unbuffered
+    // rendezvous transfers one owned packet to the active RPC. Idle packets
+    // must never wait in a queue to be interpreted by a later call.
+    fn readStdio(s: *Server) void {
+        defer s.lost.set(s.io);
+        defer s.probe_ready.set(s.io);
+        defer s.replies.close(s.io);
+        const gpa = s.http.allocator;
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        var subscription: modern.Subscription = .{ .id = modern.Subscription.stdio_id };
+        while (true) {
+            s.io.checkCancel() catch return;
+            const line = (s.reader.interface.takeDelimiter('\n') catch return) orelse return;
+            if (line.len > max_message) return;
+            defer _ = scratch.reset(.{ .retain_with_limit = 16384 });
+            const packet = parse(scratch.allocator(), line) catch return;
+            if (s.subscribed.load(.acquire)) switch (subscription.receive(packet)) {
+                .changed => {
+                    s.dirty.store(true, .release);
+                    continue;
+                },
+                .closed => {
+                    s.subscribed.store(false, .release);
+                    continue;
+                },
+                .ignored => continue,
+                .unrelated => {},
+            };
+            if (s.session_requests.load(.acquire) and (s.ping(scratch.allocator(), &s.http, packet) catch return)) continue;
+            const expected = s.expected.load(.acquire);
+            if (s.notification(packet, expected > 1)) continue;
+            if (!packet.object.contains("method")) {
+                const id = packet.object.get("id") orelse return;
+                if ((id == .integer and id.integer == 1) or (expected == 1 and id == .null and packet.object.contains("error"))) {
+                    // A late discovery reply cannot satisfy initialize.
+                    if (s.expected.cmpxchgStrong(1, 0, .acq_rel, .acquire) != null) continue;
+                    s.probe_ready.set(s.io);
+                } else {
+                    if (expected == 0 or id != .integer or id.integer != expected) return;
+                    s.expected.store(0, .release);
+                }
+            } else if (expected <= 1) return;
+            const bytes = gpa.dupe(u8, line) catch return;
+            s.replies.putOne(s.io, bytes) catch {
+                gpa.free(bytes);
+                return;
+            };
+        }
+    }
+
+    fn notification(s: *Server, packet: V, active: bool) bool {
+        if (packet.object.contains("id") or !packet.object.contains("method")) return false;
+        if (packet.object.contains("result") or packet.object.contains("error")) return false;
+        if (!eq(u8, str(packet, "jsonrpc") catch return false, "2.0")) return false;
+        const method = str(packet, "method") catch return false;
+        if (s.session_requests.load(.acquire) and eq(u8, method, "notifications/tools/list_changed")) s.dirty.store(true, .release);
+        return !active or !eq(u8, method, "notifications/progress");
+    }
+
+    const Operation = struct {
+        name: ?Text = null,
+        arguments: ?V = null,
+        uri: ?Text = null,
+        cursor: ?Text = null,
+        schema: ?V = null,
+    };
+
+    fn request(s: *Server, a: A, method: Text, op: Operation) !V {
+        const progress = s.active != null and s.progress != null;
+        if (!s.stateless()) {
+            const meta = if (progress) .{ .progressToken = try std.math.add(i64, s.seq, 1) } else null;
+            return s.exchange(a, method, .{ .name = op.name, .arguments = op.arguments, .uri = op.uri, .cursor = op.cursor, ._meta = meta }, &.{});
+        }
+        const headers = if (s.child == null) try routing.route(a, method, op.name orelse op.uri, op.schema, op.arguments) else &.{};
+        var params: modern.Params = .{
+            ._meta = .{ .@"io.modelcontextprotocol/clientCapabilities" = s.capabilities },
+            .name = op.name,
+            .arguments = op.arguments,
+            .uri = op.uri,
+            .cursor = op.cursor,
+        };
+        for (0..modern.max_rounds + 1) |round_index| {
+            try s.io.checkCancel();
+            if (progress) params._meta.progressToken = try std.math.add(i64, s.seq, 1);
+            s.last_progress = null;
+            const reply = try s.exchange(a, method, params, headers);
+            const kind = try str(reply, "resultType");
+            if (eq(u8, kind, "complete")) {
+                if (reply.object.contains("inputRequests") or reply.object.contains("requestState")) return error.InvalidMcpMessage;
+                return reply;
+            }
+            if (!eq(u8, kind, "input_required") or (!eq(u8, method, "tools/call") and !eq(u8, method, "resources/read"))) return error.InvalidMcpMessage;
+            if (round_index == modern.max_rounds) return error.McpInputLimit;
+            const round = try modern.Round.parse(s.name, s.active orelse return error.InvalidMcpMessage, reply, modern.max_rounds - s.questions, s.handler != null and s.handler.?.url);
+            s.questions += round.count;
+            params.inputResponses = try round.respond(s.handler, s.io, a);
+            params.requestState = round.state;
+        }
+        unreachable;
+    }
+
+    fn exchange(s: *Server, a: A, method: Text, params: anytype, headers: []const std.http.Header) !V {
         s.seq = try std.math.add(i64, s.seq, 1);
         const bytes = try json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .id = s.seq, .method = method, .params = params }, .{ .emit_null_optional_fields = false });
         if (bytes.len > max_message) return error.MessageTooLarge;
-        if (s.child) |child| {
-            try child.stdin.?.writeStreamingAll(s.io, try std.mem.concat(a, u8, &.{ bytes, "\n" }));
+        if (s.child != null) {
+            s.expected.store(s.seq, .release);
+            defer s.expected.store(0, .release);
+            try s.writeLine(bytes);
+            if (s.seq == 1) {
+                s.probe_ready.waitTimeout(s.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(1000) } }) catch |err| switch (err) {
+                    error.Timeout => if (s.expected.cmpxchgStrong(1, 0, .acq_rel, .acquire) == null) return error.LegacyServer,
+                    else => return err,
+                };
+            }
             s.inflight = s.active != null;
             var remaining: usize = max_message;
             for (0..64) |_| {
-                const line = (try s.reader.interface.takeDelimiter('\n')) orelse return error.EndOfStream;
+                const line = try s.replies.getOne(s.io);
+                defer s.http.allocator.free(line);
                 if (line.len > remaining) return error.MessageTooLarge;
                 remaining -= line.len;
                 const msg_ = try parse(a, line);
@@ -431,7 +743,7 @@ const Server = struct {
             }
             return error.InvalidMcpMessage;
         }
-        const data = try s.post(a, bytes, false);
+        const data = try s.post(&s.http, a, bytes, method, headers);
         return s.result(try parse(a, data));
     }
 
@@ -466,10 +778,12 @@ const Server = struct {
     // during initialization, discovery, or outside that request's transport.
     fn handlePacket(s: *Server, a: A, packet: V) anyerror!bool {
         if (!packet.object.contains("method")) return false;
+        if (s.stateless() and packet.object.contains("id")) return error.InvalidMcpMessage;
+        if (try s.ping(a, &s.http, packet)) return true;
         if (!eq(u8, try str(packet, "jsonrpc"), "2.0") or packet.object.contains("result") or packet.object.contains("error")) return error.InvalidMcpMessage;
         const method = try str(packet, "method");
         const id = packet.object.get("id") orelse {
-            if (eq(u8, method, "notifications/tools/list_changed")) s.dirty = true;
+            if (!s.stateless() and eq(u8, method, "notifications/tools/list_changed")) s.dirty.store(true, .release);
             if (eq(u8, method, "notifications/progress")) s.reportProgress(packet.object.get("params") orelse return true);
             return true;
         };
@@ -482,54 +796,148 @@ const Server = struct {
         if (try tools.jsonSize(params) > 32768) return error.InputRequired;
         const question = elicitation.Question.parse(s.name, ticket, id, params) catch return error.InputRequired;
         if (question.mode == .url and (!handler.url or !eq(u8, s.protocol, version))) return error.InputRequired;
-        const reply = try handler.ask(handler.context, s.io, a, question);
-        const content = if (reply == .accept) reply.accept else null;
-        if (reply == .accept) switch (question.mode) {
-            .form => try question.validate(content orelse return error.InvalidAnswer),
-            .url => if (content != null) return error.InvalidAnswer,
-        };
-        const bytes = try json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .id = id, .result = .{ .action = @tagName(reply), .content = content } }, .{ .emit_null_optional_fields = false });
+        const reply = try elicitation.ask(handler, s.io, a, question);
+        const bytes = try json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .id = id, .result = reply }, .{});
         if (bytes.len > 32768) return error.MessageTooLarge;
-        if (s.child) |child| {
-            try child.stdin.?.writeStreamingAll(s.io, try std.mem.concat(a, u8, &.{ bytes, "\n" }));
-        } else _ = try s.post(a, bytes, true);
+        try s.sendNote(a, &s.http, bytes);
         return true;
     }
 
     fn result(s: *Server, response: V) !V {
         const id = response.object.get("id") orelse return error.InvalidMcpMessage;
-        if (!eq(u8, try str(response, "jsonrpc"), "2.0") or id != .integer or id.integer != s.seq) return error.InvalidMcpMessage;
+        const probe = s.seq == 1;
+        if (!eq(u8, try str(response, "jsonrpc"), "2.0")) return error.InvalidMcpMessage;
+        if (!(probe and id == .null and response.object.contains("error")) and (id != .integer or id.integer != s.seq)) return error.InvalidMcpMessage;
         s.inflight = false;
-        if (response.object.get("error")) |failure| {
-            if (failure == .object) if (failure.object.get("code")) |code| {
-                if (code == .integer and code.integer == -32042) return error.InputRequired;
-            };
+        if (response.object.contains("error")) {
+            if (response.object.contains("result")) return error.InvalidMcpMessage;
+            const code = modern.errorCode(response) orelse return error.InvalidMcpMessage;
+            if (code == -32020 and s.active != null) s.dirty.store(true, .release);
+            if (code == -32022) return error.UnsupportedMcpVersion;
+            if (probe and !modern.versionError(code)) return error.LegacyServer;
+            if (code == -32042 or code == -32021) return error.InputRequired;
             return error.McpRpcError;
         }
         const value = response.object.get("result") orelse return error.InvalidMcpMessage;
         if (value != .object) return error.InvalidMcpMessage;
-        if (value.object.contains("inputRequests")) return error.InputRequired;
+        if (!s.stateless() and (value.object.contains("inputRequests") or value.object.contains("resultType"))) return error.InputRequired;
         return value;
     }
 
-    fn post(s: *Server, a: A, body: Text, note: bool) !Text {
+    fn headersFor(s: *const Server, a: A, accept: Text, initialized: bool) !std.ArrayList(std.http.Header) {
         var headers: std.ArrayList(std.http.Header) = .empty;
-        try headers.append(a, .{ .name = "Accept", .value = "application/json, text/event-stream" });
-        if (s.seq > 1 or note) try headers.append(a, .{ .name = "MCP-Protocol-Version", .value = s.protocol });
+        try headers.append(a, .{ .name = "Accept", .value = accept });
+        if (initialized) try headers.append(a, .{ .name = "MCP-Protocol-Version", .value = s.protocol });
         if (s.session) |id| try headers.append(a, .{ .name = "Mcp-Session-Id", .value = id });
         if (s.spec.headers) |map| for (map.object.keys(), map.object.values()) |k, v| try headers.append(a, .{ .name = k, .value = v.string });
-        var req = try s.http.request(.POST, try std.Uri.parse(s.spec.url.?), .{ .keep_alive = false, .redirect_behavior = .unhandled, .headers = .{ .content_type = .{ .override = "application/json" }, .accept_encoding = .{ .override = "identity" } }, .extra_headers = headers.items });
+        return headers;
+    }
+
+    // The listener has its own HTTP client and per-frame allocations. It can signal
+    // catalog changes, but cannot resolve a call or request terminal input.
+    fn watchHttp(s: *Server) void {
+        var client: std.http.Client = .{ .io = s.io, .allocator = s.http.allocator };
+        defer client.deinit();
+        var cursor: sse.Resume = .{};
+        var delay: u32 = 500;
+        var generation: u64 = 0;
+        while (true) {
+            generation = std.math.add(u64, generation, 1) catch return;
+            const outcome = s.subscribe(&client, &cursor, generation) catch |err| switch (err) {
+                error.Canceled => return,
+                error.SessionExpired => {
+                    s.lost.set(s.io);
+                    return;
+                },
+                else => false,
+            };
+            if (outcome or s.stopping.load(.acquire)) return;
+            s.io.sleep(.fromMilliseconds(@max(delay, cursor.retry_ms)), .awake) catch return;
+            delay = @min(30000, delay * 2);
+        }
+    }
+
+    fn subscribe(s: *Server, client: *std.http.Client, cursor: *sse.Resume, generation: u64) !bool {
+        var arena = std.heap.ArenaAllocator.init(client.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const modern_stream = s.stateless();
+        var subscription: modern.Subscription = .{ .id = try std.fmt.allocPrint(a, "octoii-tools-{d}", .{generation}) };
+        var headers = try s.headersFor(a, if (modern_stream) "application/json, text/event-stream" else "text/event-stream", true);
+        if (modern_stream) {
+            try headers.append(a, .{ .name = "Mcp-Method", .value = modern.Subscription.method });
+        } else if (cursor.len != 0) try headers.append(a, .{ .name = "Last-Event-ID", .value = try a.dupe(u8, cursor.lastId()) });
+        var req = try client.request(if (modern_stream) .POST else .GET, try std.Uri.parse(s.spec.url.?), .{
+            .keep_alive = false,
+            .redirect_behavior = .unhandled,
+            .headers = .{ .content_type = if (modern_stream) .{ .override = "application/json" } else .omit, .accept_encoding = .{ .override = "identity" } },
+            .extra_headers = headers.items,
+        });
         defer req.deinit();
+        if (modern_stream) try sendBody(&req, try subscription.request(a, s.capabilities)) else try req.sendBodiless();
+        var response = try req.receiveHead(&.{});
+        if (response.head.status == .not_found and s.session != null) return error.SessionExpired;
+        if (response.head.status != .ok) return @backingInt(response.head.status) < 500;
+        if (!std.ascii.startsWithIgnoreCase(response.head.content_type orelse "", "text/event-stream")) return true;
+        var buf: [8192]u8 = undefined;
+        var decoder: sse.Decoder = .{ .reader = response.reader(&buf) };
+        var frame = std.heap.ArenaAllocator.init(client.allocator);
+        defer frame.deinit();
+        while (true) {
+            try s.io.checkCancel();
+            defer _ = frame.reset(.{ .retain_with_limit = 16384 });
+            decoder.budget = sse.max_wire;
+            const data = try decoder.frame(frame.allocator(), cursor);
+            if (data.len == 0) continue;
+            const packet = try parse(frame.allocator(), data);
+            if (modern_stream) {
+                switch (subscription.receive(packet)) {
+                    .changed => s.dirty.store(true, .release),
+                    .closed => return true,
+                    .unrelated, .ignored => {},
+                }
+            } else if (!try s.ping(frame.allocator(), client, packet)) _ = s.notification(packet, false);
+        }
+    }
+
+    fn sendBody(req: *std.http.Client.Request, body: Text) !void {
         req.transfer_encoding = .{ .content_length = body.len };
         var writer = try req.sendBodyUnflushed(&.{});
         try writer.writer.writeAll(body);
         try writer.end();
         try req.connection.?.flush();
+    }
+
+    fn post(s: *Server, client: *std.http.Client, a: A, body: Text, method: ?Text, extra: []const std.http.Header) !Text {
+        const note = method == null;
+        const initializing = !note and eq(u8, method.?, "initialize");
+        var headers = try s.headersFor(a, "application/json, text/event-stream", !initializing);
+        try headers.appendSlice(a, extra);
+        var req = try client.request(.POST, try std.Uri.parse(s.spec.url.?), .{ .keep_alive = false, .redirect_behavior = .unhandled, .headers = .{ .content_type = .{ .override = "application/json" }, .accept_encoding = .{ .override = "identity" } }, .extra_headers = headers.items });
+        defer req.deinit();
+        try sendBody(&req, body);
         if (!note) s.inflight = s.active != null;
         var response = try req.receiveHead(&.{});
         if (note and response.head.status == .accepted) return "";
+        if (!note and s.stateless() and response.head.status != .ok) {
+            const status = @backingInt(response.head.status);
+            if (status != 400 and status != 404 and status != 405) return error.McpTransport;
+            var error_buf: [4096]u8 = undefined;
+            const data = try response.reader(&error_buf).allocRemaining(a, .limited(65536));
+            const code = if (parse(a, data)) |packet| modern.errorCode(packet) else |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => null,
+            };
+            if (s.seq == 1 and !modern.versionError(code orelse 0)) return error.LegacyServer;
+            if (code == null) return error.McpTransport;
+            s.inflight = false;
+            if (code == -32020 and s.active != null) s.dirty.store(true, .release);
+            if (code == -32022) return error.UnsupportedMcpVersion;
+            if (code == -32021) return error.InputRequired;
+            return error.McpRpcError;
+        }
         if (response.head.status != .ok) return error.McpTransport;
-        if (s.seq == 1 and !note) {
+        if (initializing) {
             var iter = response.head.iterateHeaders();
             while (iter.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "mcp-session-id")) {
                 if (h.value.len == 0 or h.value.len > 1024) return error.InvalidMcpMessage;
@@ -542,24 +950,13 @@ const Server = struct {
         const reader = response.reader(&buf);
         if (note) return "";
         if (streaming) {
-            var event: std.ArrayList(u8) = .empty;
-            var line_buf = Io.Writer.Allocating.init(a);
-            var remaining: usize = max_message + 65536;
+            var decoder: sse.Decoder = .{ .reader = reader };
+            var cursor: sse.Resume = .{};
             for (0..4096) |_| {
-                line_buf.clearRetainingCapacity();
-                const n = try reader.streamDelimiterLimit(&line_buf.writer, '\n', .limited(remaining));
-                if (try reader.takeByte() != '\n') return error.InvalidMcpMessage;
-                remaining -= n + 1;
-                const line = std.mem.trimEnd(u8, line_buf.written(), "\r");
-                if (line.len == 0 and event.items.len != 0) {
-                    const packet = try parse(a, event.items);
-                    if (!try s.handlePacket(a, packet)) return event.items;
-                    event.clearRetainingCapacity();
-                } else if (std.mem.startsWith(u8, line, "data:")) {
-                    if (line.len + event.items.len > max_message) return error.MessageTooLarge;
-                    try event.appendSlice(a, std.mem.trimStart(u8, line[5..], " "));
-                    try event.append(a, '\n');
-                }
+                const data = try decoder.frame(a, &cursor);
+                if (data.len == 0) continue;
+                const packet = try parse(a, data);
+                if (!try s.handlePacket(a, packet)) return data;
             }
             return error.InvalidMcpMessage;
         }
@@ -571,16 +968,18 @@ const Server = struct {
         defer s.active = null;
         s.questions = 0;
         s.last_progress = null;
-        const meta = if (s.progress != null) .{ .progressToken = try std.math.add(i64, s.seq, 1) } else null;
         if (resource) |q| {
-            const page = try s.rpc(a, q.method.rpc(), .{ .uri = q.uri, .cursor = q.cursor, ._meta = meta });
+            const page = try s.request(a, q.method.rpc(), .{ .uri = q.uri, .cursor = q.cursor });
             const projected = q.project(a, page) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidResource,
             };
             return .{ .ticket = call.ticket, .timestamp = ts, .status = .completed, .output = &.{}, .structured_output = projected };
         }
-        const r = try s.rpc(a, "tools/call", .{ .name = local, .arguments = call.arguments, ._meta = meta });
+        const schema = for (s.defs) |def| {
+            if (eq(u8, def.name, call.name)) break def.input_schema;
+        } else return error.McpRpcError;
+        const r = try s.request(a, "tools/call", .{ .name = local, .arguments = call.arguments, .schema = schema });
         return @import("mcp/content.zig").project(a, call, ts, r);
     }
 };
@@ -657,4 +1056,45 @@ test "resource helpers follow ready capabilities even for resource-only servers"
     client.servers[0].stop();
     client.publish();
     try t.expectEqual(0, client.definitions.len);
+}
+
+test "a staged reload keeps the surviving transport and isolates changed bindings" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const original =
+        \\{"mcpServers":{"a":{"command":"test","args":["one"],"env":{"X":"1","Y":"2"}},"b":{"url":"https://example.invalid","headers":{"X-Test":"first"}}}}
+    ;
+    const updated =
+        \\{"mcpServers":{"b":{"url":"https://example.invalid","headers":{"X-Test":"second"}},"a":{"env":{"Y":"2","X":"1"},"command":"test","args":["one"]}}}
+    ;
+    var old = try Client.init(a, t.allocator, t.io, original);
+    defer old.deinit();
+    for (old.servers) |s| s.connected = true;
+    const first = old.servers[0];
+    {
+        var candidate = try Client.init(a, t.allocator, t.io, updated);
+        defer candidate.deinit();
+        try candidate.prepareReload(&old);
+        try t.expect(candidate.servers[0] != old.servers[1]);
+        try t.expect(candidate.servers[1] == first);
+        var env = std.process.Environ.Map.init(t.allocator);
+        defer env.deinit();
+        try t.expectError(error.Busy, candidate.setEnabled("a", false, t.io, &env));
+    }
+    try t.expect(old.servers[0] == first and !first.reloading and first.connected);
+}
+
+test "failed MCP client initialization releases independently owned servers" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn initClient(gpa: A) !void {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            var client = try Client.init(arena.allocator(), gpa, std.testing.io,
+                \\{"mcpServers":{"pipe":{"command":"test","env":{"X":"one"}},"http":{"url":"https://example.invalid"}}}
+            );
+            defer client.deinit();
+        }
+    }.initClient, .{});
 }
