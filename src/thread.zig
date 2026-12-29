@@ -356,19 +356,27 @@ pub const Thread = struct {
             var arena = Arena.init(self.gpa);
             errdefer arena.deinit();
             var seq = fresh.sequence;
-            const usage = try fresh.summaryUsage(&seq, timestamp, .interrupted, null);
-            var change: changes.Change = .{ .timestamp = timestamp, .entries = &.{usage}, .interrupted = true };
+            var change: changes.Change = .{ .timestamp = timestamp, .interrupted = true };
             var job = fresh.summary.?;
-            if (job.reason != .standalone and job.ticket.attempt <= fresh.retry_policy.max_retries) {
-                job.ticket = try job.ticket.retry();
-                job.binding = try job.binding.clone(arena.allocator());
-                change.summary = job;
-                change.preparation = .{ .turn = fresh.preparing.?, .steering = fresh.steering.items };
-            } else {
-                change.summary_end = .failed;
-                try prepare.advance(&fresh, arena.allocator(), &seq, &change, if (job.reason == .overflow) .failed else .start);
+            const resume_job = job.reason != .standalone and !job.invalidated;
+            if (job.retry_at == null) {
+                change.entries = try arena.allocator().dupe(Entry, &.{try fresh.summaryUsage(&seq, timestamp, .interrupted, null)});
             }
-            _ = try fresh.submit(&arena, seq, change);
+            if (resume_job and job.retry_at != null) {
+                fresh.outputs[0] = .{ .effect = .{ .timer = .{ .ticket = job.ticket, .due_ms = job.retry_at.? } } };
+                arena.deinit();
+            } else {
+                if (resume_job and job.ticket.attempt <= job.retry_policy.max_retries) {
+                    job.ticket = try job.ticket.retry();
+                    job.binding = try job.binding.clone(arena.allocator());
+                    change.summary = job;
+                    change.preparation = .{ .turn = fresh.preparing.?, .steering = fresh.steering.items };
+                } else {
+                    change.summary_end = .failed;
+                    try prepare.advance(&fresh, arena.allocator(), &seq, &change, if (job.reason == .overflow) .failed else .start);
+                }
+                _ = try fresh.submit(&arena, seq, change);
+            }
         } else if (preparing) {
             _ = try fresh.continuePreparation(timestamp, .start);
         } else if (active) |ex| {
@@ -386,8 +394,11 @@ pub const Thread = struct {
             } else {
                 var arena = Arena.init(self.gpa);
                 errdefer arena.deinit();
-                _ = try fresh.submit(&arena, fresh.sequence, .{
+                var seq = fresh.sequence;
+                const row = try fresh.attemptUsage(&seq, timestamp, .interrupted, null);
+                _ = try fresh.submit(&arena, seq, .{
                     .timestamp = timestamp,
+                    .entries = &.{row},
                     .next = try ex.ticket.retry(),
                     .resuming = true,
                 });
@@ -430,7 +441,13 @@ pub const Thread = struct {
         if (self.lookup) |*query| {
             if (input != .loaded) return error.Busy;
             const reply = input.loaded;
-            if (!std.meta.eql(reply.ticket, query.ticket) or reply.result != .lookup) return &.{};
+            if (!std.meta.eql(reply.ticket, query.ticket)) return &.{};
+            if (reply.result == .failed) {
+                query.arena.deinit();
+                self.lookup = null;
+                return self.reject(.{ .kind = .storage, .message = "Could not verify the prior request receipt." });
+            }
+            if (reply.result != .lookup) return &.{};
             const out = if (reply.result.lookup) |line| blk: {
                 const row = try storage.codec.decodeLine(query.arena.allocator(), line);
                 if (!projection.same(row.request_id, query.prompt.request_id) or row.data != .message or row.data.message != .user) return error.Corrupt;
@@ -617,8 +634,22 @@ pub const Thread = struct {
         switch (input) {
             .compact => return &.{},
             .cancel_compaction => |target| return if (job.reason == .standalone and target.id == (job.first_id orelse job.ticket.id)) self.endSummary(target.timestamp, .cancelled, null) else &.{},
+            .wake => |wake| {
+                const due = job.retry_at orelse return &.{};
+                if (!std.meta.eql(wake.ticket, job.ticket) or wake.timestamp < due) return &.{};
+                if (job.invalidated) return self.endSummary(wake.timestamp, .failed, null);
+                var next = job;
+                next.retry_at = null;
+                var arena = Arena.init(self.gpa);
+                errdefer arena.deinit();
+                return self.submit(&arena, self.sequence, .{
+                    .timestamp = wake.timestamp,
+                    .summary = next,
+                    .preparation = if (self.preparing) |turn| .{ .turn = turn, .steering = self.steering.items } else null,
+                });
+            },
             .model_event => |event_| {
-                if (!std.meta.eql(event_.ticket, job.ticket)) return &.{};
+                if (job.retry_at != null or !std.meta.eql(event_.ticket, job.ticket)) return &.{};
                 switch (event_.data) {
                     .began => |part| self.summary_stream.begin(self.gpa, part) catch |err| switch (err) {
                         error.InvalidStream => return self.endSummary(event_.timestamp, .failed, null),
@@ -646,7 +677,8 @@ pub const Thread = struct {
         var change: changes.Change = .{ .timestamp = timestamp };
         if (action == .cancelled and self.summary != null) {
             change.summary_end = .cancelled;
-            change.entries = try arena.allocator().dupe(Entry, &.{try self.summaryUsage(&seq, timestamp, .cancelled, null)});
+            if (self.summary.?.retry_at == null)
+                change.entries = try arena.allocator().dupe(Entry, &.{try self.summaryUsage(&seq, timestamp, .cancelled, null)});
         }
         try prepare.advance(self, arena.allocator(), &seq, &change, action);
         return self.submit(&arena, seq, change);
@@ -669,7 +701,23 @@ pub const Thread = struct {
         const a = arena.allocator();
         var seq = self.sequence;
         var rows: std.ArrayList(Entry) = .empty;
-        var text = if (status_ == .completed) blk: {
+        if (!job.invalidated and response != null) {
+            if (response.?.failure) |failure| {
+                if (job.retry_policy.delay(job.ticket.attempt, failure)) |delay| {
+                    var next = job;
+                    next.ticket = try job.ticket.retry();
+                    next.retry_at = try std.math.add(u64, timestamp, delay);
+                    const usage = try self.summaryUsage(&seq, timestamp, .failed, response);
+                    return self.submit(&arena, seq, .{
+                        .timestamp = timestamp,
+                        .entries = &.{usage},
+                        .summary = next,
+                        .preparation = if (self.preparing) |turn| .{ .turn = turn, .steering = self.steering.items } else null,
+                    });
+                }
+            }
+        }
+        var text = if (status_ == .completed and !job.invalidated) blk: {
             const content = self.summary_stream.finish(a, response.?.content, &seq, false) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => break :blk null,
@@ -679,7 +727,7 @@ pub const Thread = struct {
                 else => null,
             };
         } else null;
-        const overflowed = response != null and response.?.failure != null and response.?.failure.?.kind == .context_overflow;
+        const overflowed = !job.invalidated and response != null and response.?.failure != null and response.?.failure.?.kind == .context_overflow;
         const next_end = if (overflowed)
             schedule.smallerChunk(self.context.items, job)
         else if (text != null and job.end < job.count)
@@ -710,7 +758,7 @@ pub const Thread = struct {
             .failed => .failed,
             .cancelled => .cancelled,
         };
-        try rows.append(a, try self.summaryUsage(&seq, timestamp, attempt_status, response));
+        if (job.retry_at == null) try rows.append(a, try self.summaryUsage(&seq, timestamp, attempt_status, response));
         var change: changes.Change = .{ .timestamp = timestamp, .summary_end = status_final };
         if (text) |summary| {
             rows.items[0].data.usage.model = try job.binding.ref.clone(a);
@@ -930,7 +978,10 @@ pub const Thread = struct {
                 else => return err,
             };
         }
-        if (change.summary) |job| change.chunk_items = try schedule.chunkItems(self, owner.allocator(), job, change.items);
+        if (change.summary) |*job| {
+            if (self.summary == null) job.retry_policy = self.retry_policy;
+            if (job.retry_at == null) change.chunk_items = try schedule.chunkItems(self, owner.allocator(), job.*, change.items);
+        }
         try self.entries.ensureUnusedCapacity(self.gpa, change.entries.len);
         try self.context.ensureUnusedCapacity(self.gpa, change.items.len);
         try self.owners.ensureUnusedCapacity(self.gpa, 1);
@@ -992,6 +1043,15 @@ pub const Thread = struct {
         }
         if (change.config != null and change.window == null) {
             state.summary = self.summary;
+            if (state.summary) |*job| {
+                if (self.compaction_model == null and change.binding != null) {
+                    const old = job.binding;
+                    const new = change.binding.?;
+                    if (!projection.same(old.ref.provider, new.ref.provider) or !projection.same(old.ref.id, new.ref.id) or
+                        !projection.same(old.source, new.source) or old.images != new.images or
+                        old.context_window != new.context_window or !std.meta.eql(old.options, new.options)) job.invalidated = true;
+                }
+            }
             if (self.active != null) state.execution = self.activeSnapshot();
             if (self.preparing) |turn| state.preparation = .{ .turn = turn, .steering = self.steering.items };
         }
@@ -1148,7 +1208,7 @@ pub const Thread = struct {
                 switch (loaded.result) {
                     .verified => |receipt| return self.confirm(receipt),
                     .unpublished => return self.retryCommit(),
-                    .snapshot, .lookup => return &.{},
+                    .snapshot, .lookup, .failed => return &.{},
                 }
             },
             else => return error.Busy,
@@ -1183,6 +1243,7 @@ pub const Thread = struct {
         if (self.active) |*active| active.provisional = null;
         self.config = state.config;
         if (change.binding) |binding| self.bind(binding);
+        if (change.config != null and change.window == null) self.summary = state.summary;
         if (self.vm.machine) |m| {
             if (change.end != null or change.next != null or (change.tool != null and (change.tool.?.script == null or change.tool.?.ticket.id != m.parent or change.tool.?.cancelling or change.tool.?.script.?.stopping))) self.vm.reset(self.gpa);
         }
@@ -1231,6 +1292,14 @@ pub const Thread = struct {
         }
         if (change.reads != null) return self.applyReads(change, i);
         if (change.fork or change.queue_compact or (change.config != null and change.window == null)) return self.outputs[0..i];
+        if (self.summary) |prior| {
+            if (!change.interrupted and prior.ticket.attempt > 1 and (change.summary_end != null or
+                (change.summary != null and prior.retry_at == null)))
+            {
+                self.outputs[i] = .{ .event = .{ .retry_end = prior.ticket } };
+                i += 1;
+            }
+        }
         if (change.summary) |job| {
             if (self.active) |*active| {
                 active.response.deinit(self.gpa);
@@ -1250,7 +1319,12 @@ pub const Thread = struct {
             }
             self.summary_stream.deinit(self.gpa);
             self.summary = job;
-            if (!change.interrupted and job.first_id == null) {
+            if (job.retry_at) |due| {
+                self.outputs[i] = .{ .event = .{ .retry_start = .{ .ticket = job.ticket, .due_ms = due } } };
+                self.outputs[i + 1] = .{ .effect = .{ .timer = .{ .ticket = job.ticket, .due_ms = due } } };
+                return self.outputs[0 .. i + 2];
+            }
+            if (!change.interrupted and job.first_id == null and job.ticket.attempt == 1) {
                 self.outputs[i] = .{ .event = .{ .compaction_start = job.ticket } };
                 i += 1;
             }
@@ -1392,6 +1466,16 @@ pub const Thread = struct {
         return self.outputs[0 .. index + 2];
     }
 
+    fn attemptUsage(self: *const Thread, seq: *ids.IdSequence, timestamp: u64, status_: storage.AttemptStatus, usage: ?model.Usage) !Entry {
+        const active = self.active.?;
+        return .{ .id = try seq.take(ids.EntryId), .turn = active.turn, .timestamp = timestamp, .data = .{ .usage = .{
+            .model = active.model,
+            .ticket = active.ticket,
+            .status = status_,
+            .usage = usage orelse .{},
+        } } };
+    }
+
     fn receive(self: *Thread, e: stream.ModelEvent) ![]const Output {
         const active = &self.active.?;
         switch (e.data) {
@@ -1420,15 +1504,9 @@ pub const Thread = struct {
                         var arena = Arena.init(self.gpa);
                         errdefer arena.deinit();
                         var seq = self.sequence;
-                        var row: [1]Entry = undefined;
-                        if (response.usage) |u| row[0] = .{
-                            .id = try seq.take(ids.EntryId),
-                            .turn = active.turn,
-                            .timestamp = e.timestamp,
-                            .data = .{ .usage = .{ .ticket = active.ticket, .model = active.model, .usage = u } },
-                        };
+                        const row = try self.attemptUsage(&seq, e.timestamp, .failed, response.usage);
                         return self.submit(&arena, seq, .{
-                            .entries = if (response.usage != null) &row else &.{},
+                            .entries = &.{row},
                             .timestamp = e.timestamp,
                             .resuming = true,
                             .next = try active.ticket.retry(),
@@ -1443,7 +1521,6 @@ pub const Thread = struct {
     }
 
     fn overflow(self: *Thread, timestamp: u64, usage: ?model.Usage) ![]const Output {
-        const active = self.active.?;
         const count = projection.cut(self.context.items, self.compaction != null, 0) catch |err| switch (err) {
             error.NothingToCompact => return self.finish(timestamp, .failed, null, usage),
             else => return err,
@@ -1453,12 +1530,12 @@ pub const Thread = struct {
         var arena = Arena.init(self.gpa);
         errdefer arena.deinit();
         var seq = self.sequence;
-        const rows = &[_]Entry{.{ .id = try seq.take(ids.EntryId), .timestamp = timestamp, .turn = active.turn, .data = .{ .usage = .{ .model = active.model, .ticket = active.ticket, .usage = usage orelse .{} } } }};
+        const rows = &[_]Entry{try self.attemptUsage(&seq, timestamp, .failed, usage)};
         var control = self.control;
         control.overflow = true;
         control.requested = null;
         const job: storage.SummaryJob = .{ .end = chunk_end, .reason = .overflow, .ticket = .{ .id = try seq.take(ids.CallId) }, .binding = binding, .before = try schedule.estimate(self, self.system, self.context.items, null), .from = try schedule.boundary(self, rows, count, self.context.items.len), .count = @intCast(count) };
-        return self.submit(&arena, seq, .{ .timestamp = timestamp, .entries = rows, .control = control, .summary = job, .preparation = .{ .turn = active.turn, .steering = self.steering.items }, .notices = &.{.{ .step_end = .{ .ticket = active.ticket, .status = .failed } }} });
+        return self.submit(&arena, seq, .{ .timestamp = timestamp, .entries = rows, .control = control, .summary = job, .preparation = .{ .turn = self.active.?.turn, .steering = self.steering.items }, .notices = &.{.{ .step_end = .{ .ticket = self.active.?.ticket, .status = .failed } }} });
     }
 
     fn finish(self: *Thread, timestamp: u64, status_: storage.TurnStatus, response: ?stream.Finished, usage: ?model.Usage) ![]const Output {
@@ -1484,7 +1561,7 @@ pub const Thread = struct {
             for (content) |block| if (block == .tool_call) {
                 calls += 1;
             };
-            if (calls > 32) return error.InvalidStream;
+            if (calls > 32 or (response.?.refused and calls != 0)) return error.InvalidStream;
             const assistant: msg.Message = .{ .assistant = .{
                 .model = active.model,
                 .content = content,
@@ -1504,13 +1581,10 @@ pub const Thread = struct {
             before.appendAssumeCapacity(.{ .message_end = .{ .id = id, .ticket = active.ticket, .message = assistant } });
             try rows.append(self.gpa, .{ .id = id, .turn = active.turn, .timestamp = timestamp, .data = .{ .message = assistant } });
             try items.append(self.gpa, assistant);
-        } else if (usage) |u| {
-            try rows.append(self.gpa, .{
-                .id = try seq.take(ids.EntryId),
-                .turn = active.turn,
-                .timestamp = timestamp,
-                .data = .{ .usage = .{ .ticket = active.ticket, .model = active.model, .usage = u } },
-            });
+        } else if (active.retry_at == null) {
+            // A timer reserves the next ticket but has not issued a request.
+            const outcome: storage.AttemptStatus = if (status_ == .cancelled) .cancelled else if (self.loading != null) .interrupted else .failed;
+            try rows.append(self.gpa, try self.attemptUsage(&seq, timestamp, outcome, usage));
         }
 
         before.appendAssumeCapacity(.{ .step_end = .{ .ticket = active.ticket, .status = status_ } });

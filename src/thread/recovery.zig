@@ -202,6 +202,8 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
     if (state.summary) |job| {
         if (job.reason != .standalone) {
             if (state.preparation == null or (job.reason == .overflow and !state.control.overflow)) return error.Corrupt;
+        }
+        if (job.reason != .standalone and !job.invalidated) {
             const expected = thread.summaryBinding();
             const frozen = job.binding;
             if (!@import("../context.zig").same(frozen.source, expected.source) or

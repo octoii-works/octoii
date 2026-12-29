@@ -1,6 +1,18 @@
 # Octoii 验收审计
 
-审计基线为 [b889bc7d](https://github.com/octoii-works/octoii/commit/b889bc7df6ffdcfa82d3f903f7c1482498139245)，分支 `refactor/kernel`。2026-12-29 在 macOS arm64、Zig 0.17.1、Node.js 26.15.1 上执行。审计只增加证据和文档，未修改运行时代码或已批准的 RFC。
+## 首轮修复复验
+
+原始[验收报告和证据链接](https://github.com/octoii-works/octoii/blob/50fa40861e66ff161828e618f010cd66a31a9f0c/docs/ACCEPTANCE.md)与[逐项矩阵](https://github.com/octoii-works/octoii/blob/50fa40861e66ff161828e618f010cd66a31a9f0c/docs/ACCEPTANCE-MATRIX.md)保留在审计提交中。以下复验覆盖本轮修复，尚未重新核验全部 259 项判据。
+
+- [离线验收](../probes/acceptance.py) 原有 25 项全部通过，新增 17 项也通过。系统 cc 和 Zig 构建的 C 消费程序输出逐字节一致。CI 在原生宿主对照后运行这组探针。
+- 取消等待中的钩子和路径发现会撤销原 Ticket。转换失败、取消及取消后才收到真实结果时，保留状态和用量，阻止未转换内容进入后续请求。覆盖并行、嵌套、重启及迟到回执。纯文本拒答正常结束，含调用的拒答无法触发钩子或工具。
+- [摘要重试与恢复](../src/storage/tests.zig) 覆盖退避预算、提前和重复唤醒、丢确认、连续重启、原 ID 取消和等待期间受理输入。相关模型绑定变化使候选失效。已派发尝试缺少用量时记录不完整，计时器上预留的请求不计费。查询旧回执失败只拒绝该次输入。分页参数的可空性及上下限与解码行为一致。
+- macOS arm64 上 Debug 和 ReleaseSafe 各通过 211 项。WASI 通过 128 项，跳过 31 项。Zig、C 和 WASI 的 11 条执行轨迹一致。CLI、MCP 离线用例、81 项配置对照与十万行历史窗口探针通过。OpenRouter 上 DeepSeek V4.1 Flash 1214 的 responses、snapshot、completions、code、compact 五组实测均通过。
+- **升级边界**见[嵌入指南](EMBEDDING.md#durability)。进行中摘要的快照增加三个必填字段。旧版未完成的摘要快照不能直接恢复。完整验收仍待高级 SDK、环境替换、流式输出与跨平台等条款逐项复验。
+
+## 原始审计基线
+
+以下各节均记录原始审计时的行为。审计基线为 [b889bc7d](https://github.com/octoii-works/octoii/commit/b889bc7df6ffdcfa82d3f903f7c1482498139245)，分支 `refactor/kernel`。2026-12-29 在 macOS arm64、Zig 0.17.1、Node.js 26.15.1 上执行。审计只增加证据和文档，未修改运行时代码或已批准的 RFC。
 
 **结论为暂不签署完整验收。** Phase 0 至 8 的主要路径可以运行。现有测试全部通过，但后置转换被取消时原始内容会进入下一次请求，外部模型回送互相矛盾的终态也能触发写入派发。建议先解决这两项，再冻结嵌入协议和发布版本。
 

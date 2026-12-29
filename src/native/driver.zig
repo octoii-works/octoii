@@ -268,7 +268,10 @@ pub const Driver = struct {
     }
 
     fn storageInput(self: *Driver, a: A, e: @import("../effect.zig").Effect) !Input {
-        if (e == .load) return .{ .loaded = try self.store.load(a, e.load) };
+        if (e == .load) return .{ .loaded = self.store.load(a, e.load) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => if (e.load.lookup != null) .{ .ticket = e.load.ticket, .result = .failed } else return err,
+        } };
         const c = e.commit;
         return .{ .committed = self.store.commit(a, c) catch |err| switch (err) {
             error.OutcomeUnknown => return .{ .commit_failed = .{ .ticket = c.ticket, .kind = .unknown } },

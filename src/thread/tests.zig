@@ -164,7 +164,8 @@ test "malformed streams and incomplete calls cannot produce an assistant entry" 
         const history = th.history();
         try t.expectEqual(.turn_end, std.meta.activeTag(history[history.len - 1].data));
         if (scenario == 3) try t.expectEqual(1, history[2].data.usage.usage.input.?);
-        try t.expectEqual(if (scenario == 3) @as(usize, 4) else 3, history.len);
+        try t.expectEqual(4, history.len);
+        try t.expectEqual(.failed, history[2].data.usage.status);
     }
 }
 
@@ -228,7 +229,8 @@ test "oversized encoded input and unsupported calls do not escape the memory dri
     } }} } });
     try t.expectEqual(.failed, output[output.len - 1].event.turn_end.status);
     for (output) |item| try t.expect(item == .event);
-    try t.expectEqual(3, th.history().len);
+    try t.expectEqual(4, th.history().len);
+    try t.expectEqual(.failed, th.history()[2].data.usage.status);
 }
 
 test "fuzz stream ordering and terminal delivery" {

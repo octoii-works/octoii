@@ -18,6 +18,8 @@ class Host:
         self.proc = subprocess.Popen([program], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.options = dict(id="00000000000070008000000000000001", model="demo/main", durable=True, **options)
         self.clock = 0
+        self.hold_discovery = False
+        self.lose_receipt = False
         self.history = ""
         self.state = None
         self.send(options=self.options)
@@ -36,6 +38,8 @@ class Host:
     def step(self, tag, **fields):
         self.clock += 1
         item = dict(type=tag, timestamp=self.clock, **fields)
+        if tag == "loaded":
+            del item["timestamp"]
         rows = []
         for _ in range(30):
             response = self.send(input=item)
@@ -45,7 +49,7 @@ class Host:
             for row in response["outputs"]:
                 if "event" in row:
                     rows.append(row["event"])
-                elif row["effect"]["type"] in ("commit", "discover"):
+                elif row["effect"]["type"] == "commit" or (row["effect"]["type"] == "discover" and not self.hold_discovery):
                     actions.append(row["effect"])
                 else:
                     rows.append(row["effect"])
@@ -61,8 +65,17 @@ class Host:
                 self.history += action["history"]
                 assert int(action["position"]["offset"]) == len(self.history.encode())
                 self.state = action["state"]
-                item = dict(type="committed", expected=action.get("expected"),
-                            position=action["position"], ticket=action["ticket"])
+                receipt = dict(expected=action.get("expected"), position=action["position"], ticket=action["ticket"])
+                item = dict(type="committed", **receipt)
+                if self.lose_receipt:
+                    self.lose_receipt = False
+                    reply = self.send(input=dict(type="commit_failed", ticket=action["ticket"], kind="unknown"))
+                    request, = reply["outputs"]
+                    load = request["effect"]
+                    assert load["type"] == "load" and load["verify"]["history"] == action["history"]
+                    assert load["verify"]["state"] == action["state"]
+                    assert not self.send(input=item)["outputs"]
+                    item = dict(type="loaded", ticket=load["ticket"], result=dict(type="verified", **receipt))
         raise AssertionError("unexpected commit loop")
 
     def start(self, key="task"):
@@ -79,6 +92,8 @@ class Host:
                                      result=dict(type="snapshot", state=self.state, segments=[self.history])))
         if "error" in reply:
             raise AssertionError(reply)
+        if not reply["outputs"]:
+            return []
         c, = reply["outputs"]
         commit = c["effect"]
         assert commit["type"] == "commit"
@@ -125,6 +140,28 @@ def check(program):
     finally:
         h.close()
 
+    for name in ("read", "write"):
+        h = Host(program, env=env, hooks={"afterToolCall": True})
+        try:
+            model = h.start()
+            turn = json.loads(h.state)["execution"]["turn"]
+            h.hold_discovery = True
+            if name == "read":
+                tool = find(h.finish(model, content=[call("read", path="a")]), "tool")
+                rows = h.step("tool_result", ticket=tool["ticket"], status="completed", output=[text("RAW_FIXTURE")])
+            else:
+                rows = h.finish(model, content=[call("write", path="a", content="x")])
+            request = find(rows, "discover")
+            h.lose_receipt = True
+            rows = h.step("cancel", turn=turn)
+            revoked = find(rows, "cancel")
+            late = h.step("discovered", binding=request["binding"], ticket=request["ticket"], result={"type": "found"})
+            record("cancel-" + name + "-discovery", revoked["id"] == request["ticket"]["id"] and not late and
+                   "RAW_FIXTURE" not in h.history and not any(r["type"] in ("tool", "hook") for r in rows),
+                   [r["type"] for r in rows])
+        finally:
+            h.close()
+
     h = Host(program, env=env, hooks={"afterToolCall": True})
     try:
         model = h.start()
@@ -139,11 +176,57 @@ def check(program):
     finally:
         h.close()
 
+    h = Host(program, env=env, hooks={"afterToolCall": True})
+    try:
+        model = h.start()
+        turn = json.loads(h.state)["execution"]["turn"]
+        calls = [call("read", path="a"), dict(call("read", path="b"), id="101")]
+        tools = [r["ticket"] for r in h.finish(model, content=calls) if r["type"] == "tool"]
+        first, second = tools
+        raw = dict(status="completed", output=[text("RAW_FIXTURE")], details={"note": "RAW_FIXTURE"},
+                   structuredOutput={"value": "RAW_FIXTURE"}, usage={"input": 42})
+        find(h.step("tool_result", ticket=first, **raw), "hook")
+        cancels = h.step("cancel", turn=turn)
+        ids = [r["id"] for r in cancels if r["type"] == "cancel"]
+        assert not h.step("cancel", turn=turn)
+        assert not h.step("transformed", ticket=first, patch={})
+        rows = h.step("tool_result", ticket=second, **raw)
+        assert find(rows, "turn_end")["status"] == "cancelled"
+        assert not h.restart()
+        request = h.start("after-cancel")
+        results = [m for m in request["items"] if m["role"] == "tool_result"]
+        record("parallel-cancel-restore", ids == [first["id"], second["id"]] and len(results) == 2 and
+               "RAW_FIXTURE" not in json.dumps(request) and "RAW_FIXTURE" not in h.history and
+               all(m["status"] == "completed" and m["usage"]["input"] == 42 and
+                   m["diagnostics"][0]["code"] == "hook_failed" for m in results), ids)
+    finally:
+        h.close()
+
+    h = Host(program, env=env, hooks={"afterToolCall": True})
+    try:
+        ticket = find(h.finish(h.start(), content=[call("read", path="a")]), "tool")["ticket"]
+        find(h.step("tool_result", ticket=ticket, **raw), "hook")
+        find(h.restart(), "hook")
+        rows = h.step("transformed", ticket=ticket, patch=None)
+        result_message = find(rows, "model")["items"][-1]
+        record("failed-transform-restore", "RAW_FIXTURE" not in json.dumps(rows) and
+               result_message["status"] == "completed" and result_message["usage"]["input"] == 42 and
+               result_message["diagnostics"][0]["code"] == "hook_failed", result_message["status"])
+    finally:
+        h.close()
+
     h = Host(program, env=env)
     try:
         model = h.start()
-        spec = next(tool for tool in model["tools"] if tool["name"] == "read")
-        limit = spec["inputSchema"]["properties"]["limit"]
+        schemas = {tool["name"]: tool["inputSchema"] for tool in model["tools"]}
+        limit = schemas["read"]["properties"]["limit"]
+        assert schemas["read"]["required"] == ["path"]
+        assert limit["minimum"] == 1 and limit["maximum"] == 2000
+        assert schemas["read"]["properties"]["offset"]["minimum"] == 1
+        for name in ("glob", "grep"):
+            props = schemas[name]["properties"]
+            assert props["offset"]["minimum"] == 0 and props["limit"]["type"] == "integer"
+            assert props["limit"]["minimum"] == 1 and props["limit"]["maximum"] == 200
         reply = h.finish(model, content=[call("read", path="a", limit=None)])
         dispatched = any(r.get("type") == "tool" for r in reply)
         record("nullable-schema", ("null" in limit["type"]) == dispatched,
@@ -156,13 +239,36 @@ def check(program):
     finally:
         h.close()
 
+    h = Host(program, env=env)
+    try:
+        model = h.start()
+        for name, args in (("read", dict(path="a", offset=0)), ("read", dict(path="a", limit=2001)),
+                           ("glob", dict(pattern="*", limit=None)), ("grep", dict(pattern="x", limit=201))):
+            rows = h.finish(model, content=[call(name, **args)])
+            assert not any(r["type"] == "tool" for r in rows)
+            model = find(rows, "model")
+            assert model["items"][-1]["diagnostics"][0]["code"] == "invalid_arguments"
+        accepted = find(h.finish(model, content=[call("read", path="a", offset=1, limit=2000)]), "tool")
+        record("page-bounds", accepted["arguments"]["limit"] == 2000, accepted["arguments"])
+    finally:
+        h.close()
+
     failure = dict(status="failed", failure=dict(kind="network", message="offline"))
     h = Host(program)
     try:
         model = h.start()
+        h.lose_receipt = True
         rows = h.finish(model, **failure)
-        find(rows, "timer")
+        timer = find(rows, "timer")
+        totals = json.loads(h.state)["usage"]
+        assert totals["incompleteTokens"] and totals["incompleteCost"]
         record("unknown-retry-usage", *usage(rows, "failed"))
+        turn = json.loads(h.state)["execution"]["turn"]
+        rows = h.step("cancel", turn=turn)
+        assert not h.step("wake", ticket=timer["ticket"])
+        attempts = [r["status"] for r in map(json.loads, h.history.splitlines()) if r["type"] == "usage"]
+        record("cancel-conversation-timer", attempts == ["failed"] and json.loads(h.state)["usage"] == totals,
+               attempts)
     finally:
         h.close()
     h = Host(program)
@@ -196,10 +302,99 @@ def check(program):
             else:
                 h.finish(summary, content=[text("summary")])
                 query = find(h.step("prompt", requestId="task", content=[text("task")]), "load")
-                reply = h.send(input=dict(type="loaded", ticket=query["ticket"], result={"type": "failed"}))
-                record(case, "input_rejected" in json.dumps(reply), reply)
+                result_error = {"type": "failed"}
+                wrong = dict(query["ticket"], attempt=query["ticket"]["attempt"] + 1)
+                assert not h.step("loaded", ticket=wrong, result=result_error)
+                rows = h.step("loaded", ticket=query["ticket"], result=result_error)
+                assert not h.step("loaded", ticket=query["ticket"], result=result_error)
+                again = find(h.step("prompt", requestId="task", content=[text("task")]), "load")
+                assert again["ticket"] != query["ticket"]
+                found = h.step("loaded", ticket=again["ticket"], result={"type": "lookup", "value": None})
+                record(case, len(rows) == 1 and find(rows, "input_rejected")["kind"] == "storage" and
+                       find(found, "model")["purpose"] == "conversation", rows)
         finally:
             h.close()
+    for switch_back in (False, True):
+        h = Host(program, contextWindow=32768)
+        try:
+            h.finish(h.start(), content=[text("initial")])
+            summary = find(h.step("compact", keepRecentTokens=0), "model")
+            if switch_back:
+                h.step("select_model", binding=dict(ref="demo/other", contextWindow=32768))
+            h.step("select_model", binding=dict(ref="demo/main", contextWindow=32768))
+            h.lose_receipt = True
+            rows = h.finish(summary, content=[text("CANDIDATE")], usage={"input": 123})
+            status = find(rows, "compaction_end")["value"]
+            assert json.loads(h.state)["usage"]["input"] == 123
+            record("changed-back" if switch_back else "same-summary-binding",
+                   ("CANDIDATE" in h.history) != switch_back and
+                   status == ("failed" if switch_back else "completed"), status)
+        finally:
+            h.close()
+
+    for action in ("wake", "cancel", "restart", "invalidate"):
+        h = Host(program, contextWindow=32768)
+        try:
+            h.finish(h.start(), content=[text("answer")])
+            summary = find(h.step("compact", keepRecentTokens=0), "model")
+            h.lose_receipt = True
+            wait = h.finish(summary, **failure)
+            timer = find(wait, "timer")
+            ticket = timer["ticket"]
+            assert ticket == dict(summary["ticket"], attempt=2)
+            assert not h.step("wake", ticket=ticket)
+            assert not h.finish(summary, content=[text("STALE")])
+            assert not h.finish(timer, content=[text("PREMATURE")])
+            for key in ("first", "second"):
+                find(h.step("prompt", requestId=key, content=[text(key)]), "input_accepted")
+            if action == "invalidate":
+                find(h.step("select_model", binding=dict(ref="demo/small", contextWindow=8192)), "committed")
+            h.clock = timer["dueMs"] - 1
+            if action == "cancel":
+                rows = h.step("cancel_compaction", id=summary["ticket"]["id"])
+                assert find(rows, "cancel")["attempt"] == 2
+                assert not h.step("cancel_compaction", id=summary["ticket"]["id"])
+            elif action == "restart":
+                rows = h.restart()
+                assert not any(r["type"] in ("timer", "input_accepted", "compaction_start") for r in rows)
+            else:
+                h.lose_receipt = True
+                rows = h.step("wake", ticket=ticket)
+                if action == "wake":
+                    retry = find(rows, "model")
+                    assert retry["ticket"] == ticket and retry["items"] == summary["items"]
+                    assert not any(r["type"] == "compaction_start" for r in rows)
+                    assert not h.step("wake", ticket=ticket)
+                    h.lose_receipt = True
+                    rows = h.finish(retry, content=[text("NEW_SUMMARY")])
+                    assert find(rows, "retry_end")["attempt"] == 2
+            assert not h.step("wake", ticket=ticket)
+            req = find(rows, "model")
+            assert req["purpose"] == "conversation"
+            if action == "invalidate":
+                assert req["model"] == "demo/small"
+            attempts = [e["status"] for e in map(json.loads, h.history.splitlines()) if e["type"] == "usage"]
+            record("summary-timer-" + action, attempts == (["failed", "completed"] if action == "wake" else ["failed"])
+                   and ("NEW_SUMMARY" in h.history) == (action == "wake") and
+                   [m["content"][0]["text"] for m in req["items"][-2:]] == ["first", "second"], attempts)
+        finally:
+            h.close()
+
+    h = Host(program)
+    try:
+        h.finish(h.start(), content=[text("initial")])
+        summary = find(h.step("compact", keepRecentTokens=0), "model")
+        timer = find(h.finish(summary, **failure), "timer")
+        before = h.history
+        cleanup = h.restart()
+        assert len(cleanup) == 1 and not find(cleanup, "committed")["entries"]
+        assert not h.restart()
+        h.clock = timer["dueMs"]
+        record("standalone-double-restart", h.history == before and not h.step("wake", ticket=timer["ticket"])
+               and json.loads(h.state)["execution"] is None, "no replay or extra usage")
+    finally:
+        h.close()
+
     for action, code in (("skip", "skipped"), ("failed", "hook_failed")):
         h = Host(program, env=env, hooks={"beforeToolCall": True, "afterToolCall": True})
         try:
@@ -268,6 +463,39 @@ def check(program):
         result_message = find(rows, "model")["items"][-1]
         record("direct-external", result_message["status"] == "failed" and
                not any(r["type"] == "tool" for r in rows), result_message["status"])
+    finally:
+        h.close()
+
+    for action in ("cancel", "fail"):
+        h = Host(program, externalTools=external, hooks={"afterToolCall": True})
+        try:
+            model = h.start()
+            turn = json.loads(h.state)["execution"]["turn"]
+            js = "try {return await tools.demo.find({})} catch(e) {return 'caught'}"
+            ticket = find(h.finish(model, content=[call("execute", code=js)]), "tool")["ticket"]
+            find(h.step("tool_result", ticket=ticket, **raw), "hook")
+            if action == "cancel":
+                rows = h.step("cancel", turn=turn)
+                assert find(rows, "cancel")["id"] == ticket["id"]
+                assert not h.step("transformed", ticket=ticket, patch={})
+                record("nested-cancel", "RAW_FIXTURE" not in json.dumps(h.start("next")), ticket)
+            else:
+                parent = find(h.step("transformed", ticket=ticket, patch=None), "hook")
+                rows = h.step("transformed", ticket=parent["call"]["ticket"], patch={})
+                content = find(rows, "model")["items"][-1]["content"]
+                record("nested-failed-transform", content == [text("caught")] and
+                       "RAW_FIXTURE" not in json.dumps(rows), content)
+        finally:
+            h.close()
+
+    h = Host(program, env=env, hooks={"beforeToolCall": True})
+    try:
+        rows = h.finish(h.start(), content=[text("No.")], refused=True)
+        record("plain-refusal", find(rows, "turn_end")["status"] == "completed" and
+               find(rows, "message_end")["message"]["content"] == [text("No.")], "text only")
+        rows = h.finish(h.start("second"), content=[call("write", path="a", content="x")], refused=True)
+        record("refusal-before-hook", find(rows, "turn_end")["status"] == "failed" and
+               not any(r["type"] in ("hook", "tool") for r in rows), [r["type"] for r in rows])
     finally:
         h.close()
 

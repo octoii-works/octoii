@@ -30,6 +30,26 @@ pub fn diagnostic(a: Allocator, f: Frame, status: tools.ToolStatus, code: []cons
     return .{ .call_id = f.ticket.id, .name = f.name, .status = status, .content = &.{}, .diagnostics = try a.dupe(msg.Diagnostic, &.{.{ .severity = .@"error", .code = code, .message = message }}) };
 }
 
+// A result waiting for an after hook is not a deliverable result. Keep
+// execution facts, never the unapproved content or structured value.
+fn withheld(a: Allocator, f: *Frame, result: Result, code: []const u8) !Result {
+    f.structured_output = null;
+    var safe = try diagnostic(a, f.*, result.status, code, "Tool output was withheld because transformation did not complete.");
+    safe.usage = result.usage;
+    return safe;
+}
+
+fn revokeWaiting(a: Allocator, frame: Frame) ![]const ids.Ticket {
+    var tickets: std.ArrayList(ids.Ticket) = .empty;
+    if (frame.script) |script| {
+        for (script.slots) |slot| {
+            const child = slot.frame;
+            if (child.stage != .running) try tickets.append(a, child.discovery orelse child.ticket);
+        }
+    } else if (frame.stage != .running) try tickets.append(a, frame.discovery orelse frame.ticket);
+    return tickets.items;
+}
+
 fn owned(a: Allocator, result: Result) !Result {
     const value: msg.Message = .{ .tool_result = result };
     const bytes = try value.encode(a);
@@ -118,6 +138,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         if (cursor == blocks.len) return error.Corrupt;
         cursor += 1;
         cancel = f.cancelling or action == .cancel;
+        if (action == .cancel) revoke = try revokeWaiting(a, f);
         if (f.stage == .script) {
             const effect = try scripts.advance(th, a, seq, &f, action, timestamp, &system, &notices);
             attachments = effect.attachments;
@@ -138,7 +159,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
                     f.stage = .after;
                     f.result = r;
                 } else final = r;
-            } else return .{ .timestamp = timestamp, .tool = f, .notices = notices.items, .launch = effect.launch };
+            } else return .{ .timestamp = timestamp, .tool = f, .notices = notices.items, .launch = effect.launch, .revoke = revoke };
         } else final = try transition(th, a, seq, &f, action, &system, &notices);
         if (final == null) {
             f.instructions = system.instructions;
@@ -253,22 +274,27 @@ pub fn transition(th: anytype, a: Allocator, seq: *ids.IdSequence, f: *Frame, ac
                 error.OutOfMemory => return err,
                 else => null,
             };
-            if ((read or th.hooks.after_tool_call) and !cancel) {
+            if (cancel and th.hooks.after_tool_call) {
+                final = try withheld(a, f, result, "hook_failed");
+            } else if ((read or th.hooks.after_tool_call) and !cancel) {
                 f.stage = if (read) .reading else .after;
                 f.result = result;
                 if (r.structured_output != null and f.structured_output == null) f.result = try diagnostic(a, f.*, r.status, "invalid_output", "Invalid structured tool output.");
             } else final = result;
         },
         .after => |reply| {
-            const patch = reply.patch;
-            if (patch.structured_output) |v| f.structured_output = try tools.cloneJson(a, v);
             var result = f.result.?;
+            const patch = reply.patch orelse return try withheld(a, f, result, "hook_failed");
+            if (patch.structured_output) |v| f.structured_output = tools.cloneJson(a, v) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return try withheld(a, f, result, "invalid_output"),
+            };
             if (patch.output) |data| result.content = data;
             if (patch.details) |data| result.details = data;
             if (patch.diagnostics) |data| result.diagnostics = data;
             final = owned(a, result) catch |err| switch (err) {
                 error.OutOfMemory => return err,
-                else => try diagnostic(a, f.*, result.status, "invalid_output", "Invalid hook output."),
+                else => try withheld(a, f, result, "invalid_output"),
             };
         },
         .recover => {
@@ -279,7 +305,11 @@ pub fn transition(th: anytype, a: Allocator, seq: *ids.IdSequence, f: *Frame, ac
             } else if (f.stage == .running) f.ticket = try f.ticket.retry();
         },
         .cancel => {
-            if (f.stage == .running) f.cancelling = true else final = f.result orelse try diagnostic(a, f.*, .cancelled, "cancelled", "Cancelled before dispatch.");
+            if (f.stage == .running) {
+                f.cancelling = true;
+            } else if (f.result) |result| {
+                final = if (th.hooks.after_tool_call) try withheld(a, f, result, "hook_failed") else result;
+            } else final = try diagnostic(a, f.*, .cancelled, "cancelled", "Cancelled before dispatch.");
         },
     }
 

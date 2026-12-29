@@ -47,11 +47,15 @@ For a model effect, send the model's normalized reply using the actual ticket. T
 
 [The host contract](rfcs/0006-host.md) maps effects to their corresponding inputs. See [the executable driver](../probes/embed.mjs) for discovery, hook resolution, result transformation and tool execution. A host-supplied image must be persisted separately and referenced by digest. Inline `tool_result.imageBytes` is rejected.
 
+For an after hook, send `transformed` with the original ticket, a timestamp and a required `patch`. Use `{}` to keep all fields, an object to replace selected fields, or `null` if transformation failed. A failed or cancelled transformation preserves execution status and usage while withholding the original output. A nested call rejects its promise. Filter data that must stay out of storage before sending the original result.
+
 ## Durability
 
 - Enable `durable` when creating the session. A commit supplies the original state and history as strings. Preserve their UTF-8 bytes exactly. Append the history to the indicated segment at the expected boundary. Offsets and revisions in positions are decimal strings. Publish execution log appends, script Store data and attachments before publishing the new state.
 - Return a `committed` input with `ticket`, `expected` (null for first publication) and `position`. On uncertain publication return `commit_failed` with `kind` set to `unknown`. Reconcile the verification load against the stored bytes. A verified result uses `{"type":"verified","ticket":...,"expected":...,"position":...}`. An unpublished result uses `{"type":"unpublished"}`.
-- Create a fresh handle to resume. Send `{"wire":2,"storage":1,"input":{"type":"restore","timestamp":9}}`. Respond to the load using `loaded` with the returned ticket and a `result` of type `snapshot`. Supply `state`, `segments` and, where applicable, `start`, `executionLog` and `codeStore`. A lookup load expects `{"type":"lookup","value":...}` with the original line or null.
+- Create a fresh handle to resume. Send `{"wire":2,"storage":1,"input":{"type":"restore","timestamp":9}}`. Respond to the load using `loaded` with the returned ticket and a `result` of type `snapshot`. Supply `state`, `segments` and, where applicable, `start`, `executionLog` and `codeStore`. A lookup load expects `{"type":"lookup","value":...}` with the original line or null. If the lookup could not be performed, send `{"type":"failed"}` as its result. The kernel rejects the prompt with a storage error. Only a successful lookup can establish that a key was absent.
+- For conversation and summary retries, deliver `wake` with the timer ticket and a timestamp at or after `dueMs`. Dispatch only a new model effect after confirmation. Recovery resumes a turn's timer at the saved deadline and abandons an unpublished standalone compaction. A reserved attempt does not consume usage.
+- Pending summary snapshots now require `retryPolicy`, `retryAt` and `invalidated` in `execution.summary`. Finish in-flight summaries before upgrading from a build that lacks these fields. No conversion is provided.
 - `octoii_fork` takes a fresh child and an idle parent. Read the resulting child outputs as for a successful step. Follow [the segmented publication and attachment rules](../README.md#context-and-forks). The host owns dependency transfer.
 
 ## Ownership and failures
@@ -75,6 +79,8 @@ In Wasm, allocate input buffers with `octoii_alloc` and release them with `octoi
 The creation frame limit is 4 MiB. Step and output frames are bounded at 192 MiB. JSON input is checked before building a tree, with depth 32 and 524,288 tokens. Individual messages and storage segments have tighter limits. Encoding retries retain the original output sequence. A frame exceeding the output cap cannot be recovered by allocating more memory. Tool failures and terminal turn failures travel in the ordered response.
 
 ## Acceptance scope
+
+Run `python3 probes/acceptance.py zig-out/bin/c-host` to check the independent C consumer against offline fixtures. This includes cancelled and failed transformations, contradictory model responses, ambiguous commit acknowledgements, interrupted requests, timer recovery and receipt lookup failures.
 
 The driver compares complete ordered outputs for 11 scenarios. The Zig reference executes the real built-ins on a memory filesystem. The C and Wasm consumers use independent virtual tool results supplied by the JavaScript host. The fixtures cover a plain conversation, direct and scripted editing, a restart at the edit hook, missing or ambiguous targets, unrelated concurrent changes and a lost post-edit commit receipt. Every editing case requires exactly two reads and one edit. The driver also checks invalid frames, binary output, Wasm memory growth and a Wasm fork.
 

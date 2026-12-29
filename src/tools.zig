@@ -212,7 +212,8 @@ pub const ToolResultPatch = struct {
     diagnostics: ?[]const msg.Diagnostic = null,
     details: ?Json = null,
 };
-pub const Transformed = struct { ticket: ids.Ticket, timestamp: u64, patch: ToolResultPatch };
+/// An empty patch approves the result. Null reports a failed transformation.
+pub const Transformed = struct { ticket: ids.Ticket, timestamp: u64, patch: ?ToolResultPatch };
 pub const Hook = struct { call: Invocation, result: ?msg.ToolResultMessage = null, structured_output: ?Json = null };
 /// Only the admitted prefix occupies slots. Finished slots hold the final
 /// projection instead of a second copy of the invocation and host result.
@@ -325,7 +326,15 @@ pub const Catalog = struct {
 pub fn schema(a: Allocator, comptime T: type) !Json {
     if (T == []const u8) return structured(a, .{ .type = "string" });
     return switch (@typeInfo(T)) {
-        .optional => |opt| schema(a, opt.child),
+        .optional => |opt| blk: {
+            var inner = try schema(a, opt.child);
+            const tag = inner.object.getPtr("type").?;
+            var types = std.json.Array.init(a);
+            try types.append(tag.*);
+            try types.append(.{ .string = "null" });
+            tag.* = .{ .array = types };
+            break :blk inner;
+        },
         .int => structured(a, .{ .type = "integer" }),
         .bool => structured(a, .{ .type = "boolean" }),
         .pointer => |ptr| structured(a, .{ .type = "array", .items = try schema(a, ptr.child) }),
@@ -341,6 +350,13 @@ pub fn schema(a: Allocator, comptime T: type) !Json {
                     (if (T == @FieldType(Arguments, "read")) "Maximum lines, default and maximum 2000." else "Maximum results, default 100, maximum 200.")
                 else if (comptime std.mem.eql(u8, field, "timeout")) "Positive milliseconds. Omit for no tool timeout." else if (comptime std.mem.eql(u8, field, "cwd")) "Working directory for this command only." else null;
                 if (hint) |text| try property.object.put(a, "description", .{ .string = text });
+                if (comptime std.mem.eql(u8, field, "limit") or std.mem.eql(u8, field, "timeout") or std.mem.eql(u8, field, "offset")) {
+                    const read = T == @FieldType(Arguments, "read");
+                    const zero_based = !read and std.mem.eql(u8, field, "offset");
+                    try property.object.put(a, "minimum", .{ .integer = if (zero_based) 0 else 1 });
+                    if (comptime std.mem.eql(u8, field, "limit"))
+                        try property.object.put(a, "maximum", .{ .integer = if (read) 2000 else 200 });
+                }
                 try properties.object.put(a, name, property);
                 if (comptime attrs.defaultValue(Child) == null) try required.append(a, name);
             }

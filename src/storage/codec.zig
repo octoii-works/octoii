@@ -114,6 +114,14 @@ pub fn stateBytes(arena: Allocator, state: s.State) ![]const u8 {
             try out.write(job.reason);
             try out.objectField("before");
             try out.write(job.before);
+            try out.objectField("retryAt");
+            try out.write(job.retry_at);
+            try out.objectField("retryPolicy");
+            try out.beginObject();
+            try wire.writeFields(&out, job.retry_policy);
+            try out.endObject();
+            try out.objectField("invalidated");
+            try out.write(job.invalidated);
             try out.objectField("from");
             try out.write(job.from);
             try out.objectField("count");
@@ -346,12 +354,15 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
             if (!preparing) return error.Corrupt;
             return state;
         }
-        try object(job, 14);
+        try object(job, 17);
         const ticket = try field(job, "ticket");
         try object(ticket, 2);
         state.summary = .{
             .reason = try wire.read(s.Reason, arena, try field(job, "reason")),
             .before = try integer(u64, job, "before"),
+            .retry_at = try wire.read(?u64, arena, try field(job, "retryAt")),
+            .retry_policy = try wire.read(model.RetryPolicy, arena, try field(job, "retryPolicy")),
+            .invalidated = try wire.read(bool, arena, try field(job, "invalidated")),
             .ticket = .{ .id = try ids.CallId.parse(try str(ticket, "id")), .attempt = try integer(u32, ticket, "attempt") },
             .binding = .{
                 .ref = try model.ModelRef.parse(try str(job, "model")),
@@ -368,6 +379,8 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
             .first_id = try wire.read(?ids.CallId, arena, try field(job, "firstId")),
         };
         const chunk = state.summary.?;
+        if (chunk.ticket.attempt == 0 or chunk.ticket.attempt - 1 > chunk.retry_policy.max_retries or
+            (chunk.retry_at != null and chunk.ticket.attempt < 2)) return error.Corrupt;
         if (chunk.binding.context_window == 0 or chunk.binding.options.max_output_tokens == 0) return error.Corrupt;
         if (chunk.start >= chunk.end or chunk.end > chunk.count or (chunk.start == 0) != (chunk.previous == null) or (chunk.start != 0 and chunk.first_id == null)) return error.Corrupt;
         if (chunk.previous) |text| if (text.len > 256 * 1024 or std.mem.trim(u8, text, " \r\n\t").len == 0) return error.Corrupt;

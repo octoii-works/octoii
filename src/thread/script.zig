@@ -32,6 +32,11 @@ fn rejected(a: Allocator, slot: cm.Slot, r: Result, code: Text, reason: Text) !c
 fn deliver(a: Allocator, slot: cm.Slot, r: Result) !cm.Delivery {
     const f = slot.frame;
     const structured = slot.structured;
+    if (r.diagnostics.len != 0) {
+        const d = r.diagnostics[0];
+        if (d.code) |code| if (eql(u8, code, "hook_failed") or eql(u8, code, "invalid_output"))
+            return rejected(a, slot, r, code, d.message);
+    }
     if (r.status == .interrupted or r.status == .cancelled or (r.status == .failed and (!structured or f.structured_output == null))) {
         if (r.diagnostics.len != 0) {
             const d = r.diagnostics[0];

@@ -133,7 +133,7 @@ test "steering survives restart, stale attempts and abandoned complete lines" {
         var th = try init();
         defer th.deinit();
         const retry = (try restore(&disk, &th))[0].effect.commit;
-        try t.expectEqual(0, retry.history.len);
+        try t.expect(std.mem.find(u8, retry.history, "\"interrupted\"") != null);
         const release = try ack(&disk, &th, retry);
         try t.expectEqual(3, release.len);
         const request = release[2].effect.model;
@@ -154,9 +154,10 @@ test "steering survives restart, stale attempts and abandoned complete lines" {
     var th = try init();
     defer th.deinit();
     _ = try restore(&disk, &th);
-    try t.expectEqual(6, th.history().len);
-    try t.expectEqualStrings("published", th.history()[2].data.message.assistant.content[0].text.text);
-    try t.expectEqual(queued, th.history()[3].id);
+    try t.expectEqual(7, th.history().len);
+    try t.expectEqual(.interrupted, th.history()[2].data.usage.status);
+    try t.expectEqualStrings("published", th.history()[3].data.message.assistant.content[0].text.text);
+    try t.expectEqual(queued, th.history()[4].id);
 }
 
 test "restart after cancellation intent only publishes terminal facts" {
@@ -338,17 +339,19 @@ test "repeated restart keeps one logical call and stops after five retries" {
     defer th.deinit();
     const c = (try prompt(&th, "question", "hello"))[0].effect.commit;
     var state = c.state;
+    var history = c.history;
     const original = (try s.codec.decodeState(a, state)).execution.?.ticket;
     for (1..7) |attempt| {
         var fresh = try init();
         defer fresh.deinit();
         const load_request = (try fresh.restore(120))[0].effect.load;
         const action = try fresh.step(.{ .loaded = .{ .ticket = load_request.ticket, .result = .{
-            .snapshot = .{ .state = state, .segments = &.{c.history} },
+            .snapshot = .{ .state = state, .segments = &.{history} },
         } } });
         try t.expectEqual(1, action.len);
         const commit = action[0].effect.commit;
         state = try a.dupe(u8, commit.state);
+        history = try std.mem.concat(a, u8, &.{ history, commit.history });
         const outputs = try fresh.step(.{ .committed = commit.receipt() });
         if (attempt == 6) {
             try t.expectEqual(.failed, outputs[outputs.len - 1].event.turn_end.status);
@@ -660,6 +663,53 @@ fn overflowReply(th: *Thread, ticket: ids.Ticket) !s.Commit {
     return (try th.step(.{ .model_event = .{ .ticket = ticket, .timestamp = 60, .data = .{ .finished = .{ .status = .failed, .failure = .{ .kind = .context_overflow, .message = "Input too long" } } } } }))[0].effect.commit;
 }
 
+test "turn summary backoff restores the committed deadline and frozen retry budget" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.open(io, tmp.dir, id);
+    defer disk.deinit();
+    var th = try init();
+    defer th.deinit();
+    th.retry_policy = .{ .max_retries = 1, .base_delay_ms = 23 };
+    const first = (try ack(&disk, &th, (try prompt(&th, null, "old"))[0].effect.commit))[4].effect.model;
+    _ = try ack(&disk, &th, try answer(&th, first.ticket, "done"));
+    const next = (try ack(&disk, &th, (try prompt(&th, null, "current"))[0].effect.commit))[4].effect.model;
+    const outputs = try ack(&disk, &th, try overflowReply(&th, next.ticket));
+    const job = outputs[outputs.len - 1].effect.model;
+    const failure = @import("../model/stream.zig").Finished{ .status = .failed, .failure = .{ .kind = .network, .message = "offline" } };
+    const intent = try th.step(.{ .model_event = .{ .ticket = job.ticket, .timestamp = 61, .data = .{ .finished = failure } } });
+    try t.expectEqual(1, intent.len);
+    const waiting = try ack(&disk, &th, intent[0].effect.commit);
+    const timer = waiting[2].effect.timer;
+    try t.expectEqual(84, timer.due_ms);
+    try t.expectEqual(try job.ticket.retry(), timer.ticket);
+    try t.expectEqual(timer.ticket, waiting[1].event.retry_start.ticket);
+    try t.expectEqual(.failed, waiting[0].event.committed.entries[0].data.usage.status);
+    _ = try ack(&disk, &th, (try prompt(&th, null, "guidance"))[0].effect.commit);
+
+    var fresh = try init();
+    defer fresh.deinit();
+    const replay = try restore(&disk, &fresh);
+    try t.expectEqual(1, replay.len);
+    try t.expectEqual(timer, replay[0].effect.timer);
+    try t.expectEqualDeep(th.usage, fresh.usage);
+    try t.expectEqual(0, (try fresh.step(.{ .wake = .{ .ticket = timer.ticket, .timestamp = 83 } })).len);
+    const wake = @import("../thread.zig").Input{ .wake = .{ .ticket = timer.ticket, .timestamp = 84 } };
+    const pending = try fresh.step(wake);
+    try t.expectEqual(1, pending.len);
+    try t.expectEqual(0, pending[0].effect.commit.history.len);
+    const retry = (try ack(&disk, &fresh, pending[0].effect.commit))[1].effect.model;
+    try t.expectEqual(timer.ticket, retry.ticket);
+    try t.expectEqualDeep(job.items, retry.items);
+    try t.expectEqual(0, (try fresh.step(wake)).len);
+    const exhausted = try fresh.step(.{ .model_event = .{ .ticket = retry.ticket, .timestamp = 85, .data = .{ .finished = failure } } });
+    const done = try ack(&disk, &fresh, exhausted[0].effect.commit);
+    try t.expectEqual(.failed, done[done.len - 1].event.turn_end.status);
+    try t.expectEqual(1, done[done.len - 1].event.turn_end.unprocessed.len);
+    try t.expectEqual(.idle, fresh.status());
+}
+
 test "input overflow rebuilds once across both summary and conversation restarts" {
     if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
     var tmp = t.tmpDir(.{});
@@ -767,7 +817,9 @@ test "a recovered summary chunk retries only its frozen step and publishes one c
     try t.expectEqual(try second.ticket.retry(), retry.ticket);
     try t.expectEqual(second.cutoff, retry.cutoff);
     try t.expectEqualStrings("<summary>\ncandidate 1\n</summary>", retry.items[0].user.content[0].text.text);
-    const third = (try ack(&disk, &resumed, try answer(&resumed, retry.ticket, "candidate 2")))[1].effect.model;
+    const resumed_chunk = try ack(&disk, &resumed, try answer(&resumed, retry.ticket, "candidate 2"));
+    try t.expectEqual(retry.ticket, resumed_chunk[1].event.retry_end);
+    const third = resumed_chunk[2].effect.model;
     const published = try ack(&disk, &resumed, try answer(&resumed, third.ticket, "only final"));
     const next = published[published.len - 1].effect.model;
     try t.expectEqual(.conversation, next.purpose);
@@ -895,7 +947,9 @@ test "overflow recovery checks the frozen summary source and uses new preference
     try t.expectEqual(try interrupted.retry(), retry.ticket);
     try t.expectEqualStrings("original-notes", retry.source.?);
     try t.expectEqual(100, retry.options.max_output_tokens.?);
-    const second = (try ack(&disk, &restored, try answer(&restored, retry.ticket, "partial")))[1].effect.model;
+    const resumed_chunk = try ack(&disk, &restored, try answer(&restored, retry.ticket, "partial"));
+    try t.expectEqual(retry.ticket, resumed_chunk[1].event.retry_end);
+    const second = resumed_chunk[2].effect.model;
     try t.expectEqualStrings("original-notes", second.source.?);
     try t.expectEqualStrings("small", second.model.id);
     try t.expectEqual(3, second.items.len);
@@ -958,7 +1012,9 @@ test "automatic compaction restores the reduced first chunk under the summary bu
     try t.expectEqual(first_id, th.summary.?.first_id.?);
     try t.expectEqual(try reduced.retry(), retry.ticket);
     try t.expectEqual(2, retry.items.len);
-    const end = (try ack(&disk, &th, try answer(&th, retry.ticket, "partial")))[1].effect.model;
+    const resumed_chunk = try ack(&disk, &th, try answer(&th, retry.ticket, "partial"));
+    try t.expectEqual(retry.ticket, resumed_chunk[1].event.retry_end);
+    const end = resumed_chunk[2].effect.model;
     try t.expectEqual(3, end.items.len);
     try t.expectEqualStrings("notes", end.source.?);
     const done = try ack(&disk, &th, try answer(&th, end.ticket, "full"));

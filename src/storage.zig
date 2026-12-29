@@ -66,6 +66,9 @@ pub const SummaryJob = struct {
     first_id: ?ids.CallId = null,
     reason: Reason = .standalone,
     before: u64 = 0,
+    retry_policy: model.RetryPolicy = .{},
+    retry_at: ?u64 = null,
+    invalidated: bool = false,
     ticket: ids.Ticket,
     binding: model.Binding,
     count: u32,
@@ -277,6 +280,8 @@ pub const Loaded = struct {
     ticket: ids.Ticket,
     result: union(enum) {
         lookup: ?[]const u8,
+        /// A receipt lookup could not establish whether the key exists.
+        failed,
         snapshot: Snapshot,
         verified: Receipt,
         unpublished,

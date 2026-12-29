@@ -276,7 +276,7 @@ const Session = struct {
             if (state.execution) |ex| {
                 if (!ex.cancelling) frozen = ex.model;
             } else if (state.summary) |job| {
-                if (job.reason != .standalone) {
+                if (job.reason != .standalone and !job.invalidated) {
                     const target = config.lookup(job.binding.ref) catch return error.UnknownCompactionModel;
                     frozen_summary = try self.summaryBinding(a, target);
                 }
