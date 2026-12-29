@@ -202,7 +202,11 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
     if (state.summary) |job| {
         if (job.reason != .standalone) {
             if (state.preparation == null or (job.reason == .overflow and !state.control.overflow)) return error.Corrupt;
-            if (!@import("../context.zig").same(job.source, thread.source) or !std.mem.eql(u8, job.model.provider, thread.model.provider) or !std.mem.eql(u8, job.model.id, thread.model.id)) return error.BindingMismatch;
+            const expected = thread.summaryBinding();
+            const frozen = job.binding;
+            if (!@import("../context.zig").same(frozen.source, expected.source) or
+                !std.mem.eql(u8, frozen.ref.provider, expected.ref.provider) or !std.mem.eql(u8, frozen.ref.id, expected.ref.id) or
+                frozen.context_window != expected.context_window or frozen.images != expected.images) return error.BindingMismatch;
         }
         if (paired != declared or job.count <= @as(usize, @intFromBool(state.compaction != null)) or job.count > thread.context.items.len or
             job.ticket.attempt == 0 or @backingInt(job.ticket.id) >= state.next_id or index.seen.contains(@fromBackingInt(@backingInt(job.ticket.id))) or

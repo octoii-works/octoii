@@ -290,6 +290,27 @@ The [native store](src/native/store.zig) appends whole commits to numbered JSONL
 
 ## Context and forks
 
+By default summaries follow the current conversation model. Set `compaction.model` to a configured `provider/model` in either settings file to use a dedicated model, including one with tools disabled. A separate provider receives the selected transcript and uses its own credentials. Choose one you trust with that history. Replace the example IDs and capacities with those of your deployment.
+
+```json
+{
+  "model": "openrouter/example/chat",
+  "providers": {
+    "openrouter": {
+      "models": {
+        "example/chat": { "contextWindow": 128000 },
+        "example/summary": { "contextWindow": 32000, "maxOutputTokens": 4096, "tools": false }
+      }
+    }
+  },
+  "compaction": { "model": "openrouter/example/summary" }
+}
+```
+
+Use `/reload` after editing the file and `/context` to see the explicit summary target. Setting `compaction.model` to `null` restores inheritance. The conversation window determines when to compact. Each summary uses its own context window, protocol and output cap. The CLI leaves reasoning at the dedicated model's default. Summary requests omit tool declarations, reasoning blocks and provider metadata. Unsupported images become text markers only in the summary input. If a provider rejects the estimated size, Octoii retries a smaller group of complete steps. A single oversized step leaves the previous window intact.
+
+SDK hosts can set `ThreadOptions.compaction_model` to a resolved `ModelBinding` with a context window and optional output limit. Its `images` setting accepts `.none`, `.user` or `.all`. For a restored in-turn summary, initialize with the original target and use `restoreWithModels` to supply the next conversation and compaction bindings. The original request source and capabilities must match. Summary attempts record usage against the actual summary model. Pending summary snapshots from earlier builds lack the new window and image fields and cannot be resumed.
+
 Pass the model's context window to `ThreadOptions.context_window` to enable automatic planning before conversation requests. The portable Thread has no provider registry to consult. Without that value, manual compaction and provider overflow handling are still available. The default `reserve_tokens` is 16,384, capped at a quarter of the window. The default `keep_recent_tokens` is 20,000. The [scheduler](src/thread/schedule.zig) aligns the cut to complete steps, counts queued guidance and checks the hard input limit again after compaction.
 
 Submit `.compact = .{ .timestamp = now_ms, .keep_recent_tokens = 20000 }` to request a summary. Idle requests start immediately. During a turn, repeated requests coalesce at the next complete step boundary. Return model events for each summary request as usual. Each chunk receives complete steps and the previous candidate. Only the final Markdown summary moves the window. Empty, refused, incomplete and tool-bearing replies cannot replace it. A single step that cannot fit is never split.

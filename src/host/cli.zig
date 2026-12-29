@@ -187,6 +187,9 @@ pub const Reporter = struct {
     pub fn fail(self: *Reporter, err: anyerror) !u8 {
         const message: Text = switch (err) {
             error.InteractiveTerminalRequired => "Interactive mode requires a terminal. Use -p for a single task.",
+            error.UnknownCompactionModel => "Configure compaction.model as a known provider/model or remove it to follow the conversation model.",
+            error.SummaryStepTooLarge => "A complete step exceeds the summary model's input budget. Choose a larger context window.",
+            error.CompactionFailed => "The summary request failed. The conversation window was preserved.",
             error.ModelRequired, error.UnknownModel => "Configure model and providers.<provider>.models.<id>.contextWindow in ~/.octoii/config.json.",
             error.OAuthLoginRequired, error.AuthenticationFailed => "Sign in again with /login or /mcp login NAME.",
             error.LoginCancelled => "Login cancelled.",

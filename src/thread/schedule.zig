@@ -1,5 +1,6 @@
 //! Budget the complete next request. Only a paired prefix is eligible for a summary.
 const std = @import("std");
+const model = @import("../model.zig");
 const ctx = @import("../context.zig");
 const msg = @import("../message.zig");
 const ids = @import("../ids.zig");
@@ -93,7 +94,8 @@ pub fn plan(th: anytype, scratch: Allocator, seq: *ids.IdSequence, change: *Chan
         if (tail > hard) return error.ContextOverflow;
     }
 
-    const chunk_end = try chunkEnd(th, history[0..count], 0, null) orelse {
+    const binding = th.summaryBinding();
+    const chunk_end = try chunkEnd(th.gpa, binding, history[0..count], 0, null) orelse {
         if (!ended and before > hard) return error.ContextOverflow;
         var control = th.control;
         control.requested = null;
@@ -118,9 +120,7 @@ pub fn plan(th: anytype, scratch: Allocator, seq: *ids.IdSequence, change: *Chan
     change.next = null;
     change.summary = .{
         .ticket = ticket,
-        .model = th.model,
-        .source = th.source,
-        .options = th.model_options,
+        .binding = binding,
         .from = try boundary(th, change.entries, count, history.len),
         .end = chunk_end,
         .count = std.math.cast(u32, count) orelse return error.HistoryLimit,
@@ -197,18 +197,83 @@ pub fn failTurn(th: anytype, a: Allocator, seq: *ids.IdSequence, change: *Change
     change.end = end;
 }
 
-/// One provider attempt covers as many complete steps as will fit. The
-/// preceding candidate replaces earlier chunks and never joins the transcript.
-pub fn chunkEnd(th: anytype, items: []const msg.Message, start: usize, previous: ?[]const u8) !?u32 {
-    const budget = th.limits.budget(th.model_options.max_output_tokens);
+/// A provider may count more input than our estimate. Reduce the rejected
+/// chunk at a complete step, leaving the selected range and prefix intact.
+pub fn smallerChunk(items: []const msg.Message, job: storage.SummaryJob) ?u32 {
+    const midpoint = job.start + (job.end - job.start) / 2;
+    var cursor: usize = job.start;
+    var end: ?u32 = null;
+    while (nextStep(items[0..job.end], cursor)) |next| {
+        if (next >= job.end) break;
+        end = @intCast(next);
+        if (next >= midpoint) break;
+        cursor = next;
+    }
+    return end;
+}
+
+fn content(a: Allocator, blocks: []const msg.Content, accepts_images: bool) ![]const msg.Content {
+    if (accepts_images or !@import("../model/images.zig").contains(blocks)) return blocks;
+    const copy = try a.dupe(msg.Content, blocks);
+    for (copy) |*block| if (block.* == .image) {
+        const image = block.image;
+        const text = try std.fmt.allocPrint(a, "[Image omitted: {s}, {d}x{d}]", .{ image.mime_type, image.width, image.height });
+        block.* = .{ .text = .{ .text = text } };
+    };
+    return copy;
+}
+
+// The summary provider only needs visible transcript data. Keep call IDs,
+// arguments and results paired even when the target has no tool support.
+fn project(a: Allocator, images: model.ImageInput, item: msg.Message) !msg.Message {
+    var result = item;
+    switch (result) {
+        .system => return error.InvalidMessage,
+        .user => |*user| user.content = try content(a, user.content, images != .none),
+        .assistant => |*assistant| {
+            assistant.usage = null;
+            var parts: std.ArrayList(msg.AssistantContent) = .empty;
+            for (assistant.content) |part| switch (part) {
+                .reasoning => continue,
+                .text => try parts.append(a, part),
+                .tool_call => |call| {
+                    var visible = call;
+                    visible.provider_data = null;
+                    try parts.append(a, .{ .tool_call = visible });
+                },
+            };
+            if (parts.items.len == 0) try parts.append(a, .{ .text = .{ .text = "[No visible reply]" } });
+            assistant.content = parts.items;
+        },
+        .tool_result => |*tool| {
+            tool.usage = null;
+            tool.details = null;
+            tool.content = try content(a, tool.content, images == .all);
+        },
+    }
+    return result;
+}
+
+/// Each chunk uses the original summary binding, even if the conversation
+/// model changes while an earlier chunk is in flight.
+pub fn chunkEnd(gpa: Allocator, binding: model.Binding, items: []const msg.Message, start: usize, previous: ?[]const u8) !?u32 {
+    const limits: Limits = .{ .context_window = binding.context_window };
+    const budget = limits.budget(binding.options.max_output_tokens);
     const hard = if (budget) |b| hardLimit(b) else std.math.maxInt(u64);
     const input_limit = @min(hard, 3 * 1024 * 1024);
     var size: u64 = (@embedFile("summary.txt").len + 3) / 4 + 64;
-    if (previous) |text| size += (text.len + 3) / 4 + 24;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    if (previous) |text| size += try ctx.tokens(try ctx.wrap(a, text));
     var i = start;
     while (i < items.len) {
         const next = nextStep(items, i) orelse return error.IncompleteStep;
-        for (items[i..next]) |item| size +|= try ctx.tokens(item);
+        for (items[i..next]) |item| {
+            defer _ = scratch.reset(.{ .retain_with_limit = 8192 });
+            size +|= try ctx.tokens(try project(a, binding.images, item));
+            if (size > input_limit) break;
+        }
         if (size > input_limit) break;
         i = next;
     }
@@ -216,8 +281,49 @@ pub fn chunkEnd(th: anytype, items: []const msg.Message, start: usize, previous:
     return std.math.cast(u32, i) orelse error.HistoryLimit;
 }
 
-pub fn chunkItems(th: anytype, a: Allocator, job: storage.SummaryJob) ![]const msg.Message {
-    const previous = job.previous orelse return &.{};
-    const prefix = try ctx.wrap(a, previous);
-    return std.mem.concat(a, msg.Message, &.{ &.{prefix}, th.context.items[job.start..job.end] });
+/// A first chunk can include messages in the pending commit. Prepare the
+/// entire projection before publishing it or exposing any borrowed slices.
+pub fn chunkItems(th: anytype, a: Allocator, job: storage.SummaryJob, pending: []const msg.Message) ![]const msg.Message {
+    const prior = th.context.items;
+    if (job.end > prior.len + pending.len or job.start >= job.end) return error.IncompleteStep;
+    const offset: usize = @intFromBool(job.previous != null);
+    const result = try a.alloc(msg.Message, (job.end - job.start) + offset);
+    if (job.previous) |text| result[0] = try ctx.wrap(a, text);
+    for (result[offset..], job.start..) |*out, i| {
+        const item = if (i < prior.len) prior[i] else pending[i - prior.len];
+        out.* = try project(a, job.binding.images, item);
+    }
+    return result;
+}
+
+test "summary projection retains tool identity and visible text without opaque data or unsupported images" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id: ids.CallId = @fromBackingInt(9);
+    const private = std.json.Value{ .string = "opaque" };
+    const media: msg.Content = .{ .image = .{ .blob = "image-ref", .width = 2048, .height = 2048, .mime_type = "image/png" } };
+    const items = [_]msg.Message{
+        .{ .user = .{ .content = &.{ media, .{ .text = .{ .text = "visible" } } } } },
+        .{ .assistant = .{ .model = try model.ModelRef.parse("chat/a"), .stop_reason = .tool_calls, .usage = .{ .input = 10 }, .content = &.{
+            .{ .reasoning = .{ .text = "hidden", .provider_data = private } },
+            .{ .tool_call = .{ .id = id, .name = "read", .arguments = .{ .object = .empty }, .provider_data = private } },
+        } } },
+        .{ .tool_result = .{ .call_id = id, .name = "read", .content = &.{media}, .status = .completed, .details = private } },
+    };
+    var binding: model.Binding = .{ .ref = try model.ModelRef.parse("summary/b"), .context_window = 1024, .images = .none };
+    try t.expectEqual(3, (try chunkEnd(t.allocator, binding, &items, 0, null)).?);
+    binding.images = .all;
+    try t.expectEqual(null, try chunkEnd(t.allocator, binding, &items, 0, null));
+    const projected = try project(a, .none, items[0]);
+    try t.expect(std.mem.find(u8, projected.user.content[0].text.text, "Image omitted") != null);
+    try t.expectEqualStrings("visible", projected.user.content[1].text.text);
+    try t.expect((try project(a, .user, items[0])).user.content[0] == .image);
+    const reply = (try project(a, .none, items[1])).assistant;
+    try t.expect(reply.usage == null and reply.content.len == 1 and reply.content[0].tool_call.provider_data == null);
+    const result = (try project(a, .user, items[2])).tool_result;
+    try t.expectEqual(reply.content[0].tool_call.id, result.call_id);
+    try t.expect(result.details == null and result.content[0] == .text);
+    try t.expect(items[1].assistant.content[1].tool_call.provider_data != null and items[2].tool_result.content[0] == .image);
 }

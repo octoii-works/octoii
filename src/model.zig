@@ -31,12 +31,15 @@ pub const ModelRef = struct {
     }
 };
 
+pub const ImageInput = enum { none, user, all };
+
 /// Resolved by the host. Only an explicit model preference enters State.config.
 pub const Binding = struct {
     ref: ModelRef,
     source: ?[]const u8 = null,
     context_window: ?u32 = null,
     options: ModelOptions = .{},
+    images: ImageInput = .all,
 
     pub fn clone(self: Binding, arena: std.mem.Allocator) !Binding {
         if (self.context_window == 0 or self.options.max_output_tokens == 0) return error.InvalidLimits;

@@ -57,7 +57,7 @@ pub fn validCut(th: anytype, job: store.SummaryJob) !bool {
     if (job.count < th.context.items.len and th.context.items[job.count] == .tool_result) return false;
     const actual = try start(th, job.count);
     if (std.meta.eql(job.from, actual)) return true;
-    if ((job.ticket.attempt > 1 or job.start != 0) and job.from.before(actual)) {
+    if ((job.ticket.attempt > 1 or job.first_id != null) and job.from.before(actual)) {
         var matched = false;
         for (th.history()) |row| {
             if (row.location.before(job.from)) continue;

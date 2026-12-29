@@ -542,3 +542,99 @@ test "model selection during backoff preserves the frozen retry and attributes b
     try t.expectEqualStrings("next", th.source.?);
     try t.expectEqualStrings("other", th.history()[0].data.usage.model.id);
 }
+
+test "a dedicated summary uses an owned binding and freezes the budget across model changes" {
+    const model = @import("../model.zig");
+    var name = "small".*;
+    var source = "summary-service".*;
+    var th = try Thread.init(t.allocator, .{
+        .id = ids.ThreadId.init(3, 5),
+        .model = try model.ModelRef.parse("chat/large"),
+        .context_window = 32000,
+        .model_options = .{ .reasoning = .high },
+        .compaction_model = .{ .ref = .{ .provider = "other", .id = &name }, .context_window = 900, .source = &source, .options = .{ .max_output_tokens = 100 } },
+    });
+    defer th.deinit();
+    @memset(&name, 'x');
+    @memset(&source, 'x');
+    for (0..3) |_| {
+        const request = (try prompt(&th, null, &@as([1100]u8, @splat('a'))))[4].effect.model;
+        try t.expectEqual(.conversation, request.purpose);
+        try t.expectEqual(.high, request.options.reasoning.?);
+        _ = try answer(&th, request.ticket, "done");
+    }
+    var req = (try th.step(.{ .compact = .{ .timestamp = 50, .keep_recent_tokens = 0 } }))[2].effect.model;
+    for (0..3) |index| {
+        try t.expectEqual(.summary, req.purpose);
+        try t.expectEqualStrings("other", req.model.provider);
+        try t.expectEqualStrings("small", req.model.id);
+        try t.expectEqualStrings("summary-service", req.source.?);
+        try t.expectEqual(100, req.options.max_output_tokens.?);
+        try t.expect(req.options.reasoning == null and req.tools.len == 0 and req.measured_after == null);
+        try t.expectEqual(if (index == 0) @as(usize, 2) else 3, req.items.len);
+        const ticket = req.ticket;
+        if (index == 0) _ = try th.step(.{ .select_model = .{
+            .timestamp = 51,
+            .binding = .{ .ref = try model.ModelRef.parse("chat/replacement"), .context_window = 48000 },
+        } });
+        const output = try answer(&th, ticket, "handoff");
+        try t.expectEqualStrings("small", output[0].event.committed.entries[0].data.usage.model.id);
+        if (index < 2) req = output[output.len - 1].effect.model else try t.expectEqual(.completed, output[1].event.compaction_end);
+    }
+    const next = (try prompt(&th, null, "continue"))[4].effect.model;
+    try t.expectEqualStrings("replacement", next.model.id);
+    try t.expectEqualStrings("<summary>\nhandoff\n</summary>", next.items[0].user.content[0].text.text);
+    try t.expectEqualStrings("small", th.summaryBinding().ref.id);
+}
+
+test "a small summary model cannot shrink the conversation window or split a step" {
+    const model = @import("../model.zig");
+    var th = try Thread.init(t.allocator, .{
+        .id = ids.ThreadId.init(3, 6),
+        .model = try model.ModelRef.parse("chat/large"),
+        .context_window = 32000,
+        .compaction_model = .{ .ref = try model.ModelRef.parse("other/small"), .context_window = 700, .options = .{ .max_output_tokens = 250 } },
+    });
+    defer th.deinit();
+    const request = (try prompt(&th, null, &@as([1100]u8, @splat('b'))))[4].effect.model;
+    _ = try answer(&th, request.ticket, "done");
+    const before = th.position;
+    try t.expectError(error.SummaryStepTooLarge, th.step(.{ .compact = .{ .timestamp = 50, .keep_recent_tokens = 0 } }));
+    try t.expectEqual(before, th.position);
+    try t.expectEqual(.idle, th.status());
+    try t.expectEqual(32000, th.limits.context_window.?);
+    try t.expectEqual(.conversation, (try prompt(&th, null, "continue"))[4].effect.model.purpose);
+}
+
+test "a summary overflow retries a smaller whole step without nested compaction" {
+    const model = @import("../model.zig");
+    for ([_]bool{ false, true }) |cancel| {
+        var th = try Thread.init(t.allocator, .{
+            .id = ids.ThreadId.init(3, 7),
+            .model = try model.ModelRef.parse("chat/primary"),
+            .compaction_model = .{ .ref = try model.ModelRef.parse("notes/summary"), .context_window = 8192 },
+        });
+        defer th.deinit();
+        for (0..2) |_| {
+            const ticket = (try prompt(&th, null, "turn"))[4].effect.model.ticket;
+            _ = try answer(&th, ticket, "answer");
+        }
+        const first = (try th.step(.{ .compact = .{ .timestamp = 50, .keep_recent_tokens = 0 } }))[2].effect.model;
+        try t.expectEqual(4, first.items.len);
+        const failure = stream.Finished{ .status = .failed, .failure = .{ .kind = .context_overflow, .message = "too large" } };
+        const reduced = try send(&th, first.ticket, .{ .finished = failure });
+        try t.expectEqual(2, reduced.len);
+        try t.expectEqual(.failed, reduced[0].event.committed.entries[0].data.usage.status);
+        const retry = reduced[1].effect.model;
+        try t.expectEqualStrings("summary", retry.model.id);
+        try t.expectEqual(2, retry.items.len);
+        try t.expect(retry.ticket.id != first.ticket.id);
+        const final = if (cancel)
+            try th.step(.{ .cancel_compaction = .{ .id = first.ticket.id, .timestamp = 52 } })
+        else
+            try send(&th, retry.ticket, .{ .finished = failure });
+        try t.expectEqual(if (cancel) @as(@import("../storage.zig").TurnStatus, .cancelled) else .failed, final[final.len - 1].event.compaction_end);
+        try t.expectEqual(4, th.context.items.len);
+        try t.expectEqual(null, th.compaction);
+    }
+}

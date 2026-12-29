@@ -32,6 +32,8 @@ pub const Options = struct {
     instructions: []const u8 = default_system,
     source: ?[]const u8 = null,
     model_options: model.ModelOptions = .{},
+    images: model.ImageInput = .all,
+    compaction_model: ?model.Binding = null,
     context_window: ?u32 = null,
     reserve_tokens: u32 = 16384,
     keep_recent_tokens: u32 = 20000,
@@ -99,7 +101,9 @@ pub const Thread = struct {
     limits: schedule.Limits,
     control: storage.Control = .{},
     config: storage.ThreadConfig = .{},
-    after_restore: ?model.Binding = null,
+    images: model.ImageInput,
+    compaction_model: ?model.Binding,
+    after_restore: ?struct { conversation: model.Binding, compaction: ?model.Binding } = null,
     retry_policy: model.RetryPolicy,
     durable: bool,
     hooks: tools.Hooks,
@@ -143,6 +147,20 @@ pub const Thread = struct {
     vm: @import("codemode.zig").Session = .{},
     batch: std.ArrayList(Output) = .empty,
 
+    pub fn summaryBinding(self: *const Thread) model.Binding {
+        return self.compaction_model orelse self.conversationBinding();
+    }
+
+    fn conversationBinding(self: *const Thread) model.Binding {
+        return .{ .ref = self.model, .source = self.source, .context_window = self.limits.context_window, .options = self.model_options, .images = self.images };
+    }
+
+    fn cloneCompaction(a: Allocator, binding: ?model.Binding) !?model.Binding {
+        const target = binding orelse return null;
+        if (target.context_window == null) return error.InvalidLimits;
+        return try target.clone(a);
+    }
+
     pub fn init(gpa: Allocator, options: Options) !Thread {
         _ = try ids.ThreadId.parse(&options.id.hex());
         if (options.instructions.len > 1024 * 1024 or !std.unicode.utf8ValidateSlice(options.instructions))
@@ -167,6 +185,8 @@ pub const Thread = struct {
             .gpa = gpa,
             .source = bound.source,
             .model_options = options.model_options,
+            .images = options.images,
+            .compaction_model = try cloneCompaction(a, options.compaction_model),
             .limits = .{ .context_window = options.context_window, .reserve_tokens = options.reserve_tokens, .keep_recent_tokens = options.keep_recent_tokens },
             .retry_policy = options.retry_policy,
             .durable = options.durable,
@@ -270,8 +290,15 @@ pub const Thread = struct {
     /// Validate recovery against the original binding supplied to init. Apply
     /// the host's effective preference only to subsequent logical requests.
     pub fn restoreWithNext(self: *Thread, timestamp: u64, next: model.Binding) ![]const Output {
+        return self.restoreWithModels(timestamp, next, self.compaction_model);
+    }
+
+    /// Initialize with the bindings of the frozen request. A new selection
+    /// takes effect after validation, never midway through a summary.
+    pub fn restoreWithModels(self: *Thread, timestamp: u64, next: model.Binding, compaction: ?model.Binding) ![]const Output {
         if (self.status() != .idle or self.position.revision != 0 or !self.durable) return error.Busy;
-        self.after_restore = try next.clone(self.owners.items[0].allocator());
+        const a = self.owners.items[0].allocator();
+        self.after_restore = .{ .conversation = try next.clone(a), .compaction = try cloneCompaction(a, compaction) };
         return self.restore(timestamp);
     }
 
@@ -280,6 +307,7 @@ pub const Thread = struct {
         self.source = next.source;
         self.limits.context_window = next.context_window;
         self.model_options = next.options;
+        self.images = next.images;
     }
 
     const restore_ticket: Ticket = .{ .id = @fromBackingInt(1) };
@@ -296,6 +324,8 @@ pub const Thread = struct {
             .durable = true,
             .source = self.source,
             .model_options = self.model_options,
+            .images = self.images,
+            .compaction_model = self.compaction_model,
             .context_window = self.limits.context_window,
             .reserve_tokens = self.limits.reserve_tokens,
             .keep_recent_tokens = self.limits.keep_recent_tokens,
@@ -309,7 +339,11 @@ pub const Thread = struct {
         });
         errdefer fresh.deinit();
         const active = try @import("thread/recovery.zig").load(&fresh, loaded.result.snapshot);
-        if (self.after_restore) |next| fresh.bind(try next.clone(fresh.owners.items[0].allocator()));
+        if (self.after_restore) |next| {
+            const a = fresh.owners.items[0].allocator();
+            fresh.bind(try next.conversation.clone(a));
+            fresh.compaction_model = try cloneCompaction(a, next.compaction);
+        }
         const summarizing = fresh.summary != null;
         const preparing = fresh.preparing != null;
         if (summarizing) {
@@ -322,8 +356,7 @@ pub const Thread = struct {
             var job = fresh.summary.?;
             if (job.reason != .standalone and job.ticket.attempt <= fresh.retry_policy.max_retries) {
                 job.ticket = try job.ticket.retry();
-                job.model = try job.model.clone(arena.allocator());
-                if (job.source) |source| job.source = try arena.allocator().dupe(u8, source);
+                job.binding = try job.binding.clone(arena.allocator());
                 change.summary = job;
                 change.preparation = .{ .turn = fresh.preparing.?, .steering = fresh.steering.items };
             } else {
@@ -563,8 +596,9 @@ pub const Thread = struct {
         var seq = self.sequence;
         var arena = Arena.init(self.gpa);
         errdefer arena.deinit();
-        const chunk_end = try schedule.chunkEnd(self, self.context.items[0..count], 0, null) orelse return error.SummaryStepTooLarge;
-        const job: storage.SummaryJob = .{ .end = chunk_end, .ticket = .{ .id = try seq.take(ids.CallId) }, .model = self.model, .source = self.source, .options = self.model_options, .from = try window.start(self, count), .count = std.math.cast(u32, count) orelse return error.HistoryLimit };
+        const binding = self.summaryBinding();
+        const chunk_end = try schedule.chunkEnd(self.gpa, binding, self.context.items[0..count], 0, null) orelse return error.SummaryStepTooLarge;
+        const job: storage.SummaryJob = .{ .end = chunk_end, .ticket = .{ .id = try seq.take(ids.CallId) }, .binding = binding, .from = try window.start(self, count), .count = std.math.cast(u32, count) orelse return error.HistoryLimit };
         return self.submit(&arena, seq, .{ .timestamp = timestamp, .summary = job });
     }
 
@@ -611,7 +645,7 @@ pub const Thread = struct {
     fn summaryUsage(self: *Thread, seq: *ids.IdSequence, timestamp: u64, status_: storage.AttemptStatus, response: ?stream.Finished) !Entry {
         return .{ .id = try seq.take(ids.EntryId), .turn = if (self.summary.?.reason == .standalone) null else self.preparing, .timestamp = timestamp, .data = .{ .usage = .{
             .ticket = self.summary.?.ticket,
-            .model = self.summary.?.model,
+            .model = self.summary.?.binding.ref,
             .usage = if (response) |r| r.usage orelse .{} else .{},
             .summary = true,
             .status = status_,
@@ -635,24 +669,31 @@ pub const Thread = struct {
                 else => null,
             };
         } else null;
-        if (text != null and job.end < job.count) {
-            if (try schedule.chunkEnd(self, self.context.items[0..job.count], job.end, text)) |end| {
-                const usage = try self.summaryUsage(&seq, timestamp, .completed, response);
-                var next = job;
+        const overflowed = response != null and response.?.failure != null and response.?.failure.?.kind == .context_overflow;
+        const next_end = if (overflowed)
+            schedule.smallerChunk(self.context.items, job)
+        else if (text != null and job.end < job.count)
+            try schedule.chunkEnd(self.gpa, job.binding, self.context.items[0..job.count], job.end, text)
+        else
+            null;
+        if (next_end) |end| {
+            const usage = try self.summaryUsage(&seq, timestamp, if (overflowed) .failed else .completed, response);
+            var next = job;
+            if (!overflowed) {
                 next.start = job.end;
-                next.end = end;
                 next.previous = text;
-                next.first_id = job.first_id orelse job.ticket.id;
-                next.ticket = .{ .id = try seq.take(ids.CallId) };
-                return self.submit(&arena, seq, .{
-                    .timestamp = timestamp,
-                    .entries = &.{usage},
-                    .summary = next,
-                    .preparation = if (self.preparing) |turn| .{ .turn = turn, .steering = self.steering.items } else null,
-                });
             }
-            text = null;
+            next.end = end;
+            next.first_id = job.first_id orelse job.ticket.id;
+            next.ticket = .{ .id = try seq.take(ids.CallId) };
+            return self.submit(&arena, seq, .{
+                .timestamp = timestamp,
+                .entries = &.{usage},
+                .summary = next,
+                .preparation = if (self.preparing) |turn| .{ .turn = turn, .steering = self.steering.items } else null,
+            });
         }
+        if (job.end < job.count) text = null;
         const status_final = if (status_ == .completed and text == null) storage.TurnStatus.failed else status_;
         const attempt_status: storage.AttemptStatus = switch (status_final) {
             .completed => .completed,
@@ -662,7 +703,7 @@ pub const Thread = struct {
         try rows.append(a, try self.summaryUsage(&seq, timestamp, attempt_status, response));
         var change: changes.Change = .{ .timestamp = timestamp, .summary_end = status_final };
         if (text) |summary| {
-            rows.items[0].data.usage.model = try job.model.clone(a);
+            rows.items[0].data.usage.model = try job.binding.ref.clone(a);
             try rows.append(a, .{ .timestamp = timestamp, .turn = null, .id = try seq.take(ids.EntryId), .data = .{ .compaction = .{ .summary = summary, .from = job.from } } });
             if (!self.durable) {
                 change.receipts = try window.receipts(a, self.gpa, self.history(), job.from);
@@ -859,8 +900,7 @@ pub const Thread = struct {
         if (change.window != null) {
             // The old window may own the latest model selection.
             const a = owner.allocator();
-            const binding: model.Binding = .{ .ref = self.model, .source = self.source, .context_window = self.limits.context_window, .options = self.model_options };
-            change.binding = try binding.clone(a);
+            change.binding = try self.conversationBinding().clone(a);
             change.config = self.config;
             if (self.config.model) |ref| change.config.?.model = try ref.clone(a);
         }
@@ -880,7 +920,7 @@ pub const Thread = struct {
                 else => return err,
             };
         }
-        if (change.summary) |job| change.chunk_items = try schedule.chunkItems(self, owner.allocator(), job);
+        if (change.summary) |job| change.chunk_items = try schedule.chunkItems(self, owner.allocator(), job, change.items);
         try self.entries.ensureUnusedCapacity(self.gpa, change.entries.len);
         try self.context.ensureUnusedCapacity(self.gpa, change.items.len);
         try self.owners.ensureUnusedCapacity(self.gpa, 1);
@@ -1186,18 +1226,18 @@ pub const Thread = struct {
             }
             self.summary_stream.deinit(self.gpa);
             self.summary = job;
-            if (!change.interrupted and job.start == 0) {
+            if (!change.interrupted and job.first_id == null) {
                 self.outputs[i] = .{ .event = .{ .compaction_start = job.ticket } };
                 i += 1;
             }
             self.outputs[i] = .{ .effect = .{ .model = .{
                 .purpose = .summary,
                 .ticket = job.ticket,
-                .model = job.model,
-                .source = job.source,
-                .options = job.options,
+                .model = job.binding.ref,
+                .source = job.binding.source,
+                .options = job.binding.options,
                 .instructions = @embedFile("thread/summary.txt"),
-                .items = if (job.start == 0) self.context.items[0..job.end] else change.chunk_items,
+                .items = change.chunk_items,
                 .cutoff = window.lastSelected(self, job.end),
             } } };
             return self.outputs[0 .. i + 1];
@@ -1384,7 +1424,8 @@ pub const Thread = struct {
             error.NothingToCompact => return self.finish(timestamp, .failed, null, usage),
             else => return err,
         };
-        const chunk_end = try schedule.chunkEnd(self, self.context.items[0..count], 0, null) orelse return self.finish(timestamp, .failed, null, usage);
+        const binding = self.summaryBinding();
+        const chunk_end = try schedule.chunkEnd(self.gpa, binding, self.context.items[0..count], 0, null) orelse return self.finish(timestamp, .failed, null, usage);
         var arena = Arena.init(self.gpa);
         errdefer arena.deinit();
         var seq = self.sequence;
@@ -1392,7 +1433,7 @@ pub const Thread = struct {
         var control = self.control;
         control.overflow = true;
         control.requested = null;
-        const job: storage.SummaryJob = .{ .end = chunk_end, .reason = .overflow, .ticket = .{ .id = try seq.take(ids.CallId) }, .model = self.model, .options = self.model_options, .source = self.source, .before = try schedule.estimate(self, self.system, self.context.items, null), .from = try schedule.boundary(self, rows, count, self.context.items.len), .count = @intCast(count) };
+        const job: storage.SummaryJob = .{ .end = chunk_end, .reason = .overflow, .ticket = .{ .id = try seq.take(ids.CallId) }, .binding = binding, .before = try schedule.estimate(self, self.system, self.context.items, null), .from = try schedule.boundary(self, rows, count, self.context.items.len), .count = @intCast(count) };
         return self.submit(&arena, seq, .{ .timestamp = timestamp, .entries = rows, .control = control, .summary = job, .preparation = .{ .turn = active.turn, .steering = self.steering.items }, .notices = &.{.{ .step_end = .{ .ticket = active.ticket, .status = .failed } }} });
     }
 

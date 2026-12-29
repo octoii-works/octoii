@@ -49,9 +49,11 @@ positive = {
                                  "stream": False, "auth": "none", "models": {"a": {"contextWindow": 4096}}}}},
         provider(auth="oauth", oauth=oauth), provider(oauth=oauth), provider(auth="apiKey"),
         {"compaction": {"reserveTokens": 8000, "keepRecentTokens": 0}},
+        {"compaction": {"model": None}},
+        {"compaction": {"model": "openrouter/team/test"}, **model(contextWindow=8192, tools=False)},
         {"tools": {"disabled": ["shell", "execute", "docs.lookup"]}},
     ],
-    "project-config": [{}, model(contextWindow=8192), model(tools=False), {"reasoning": "off"}],
+    "project-config": [{}, {"compaction": {"model": "openrouter/team/test"}}, model(contextWindow=8192), model(tools=False), {"reasoning": "off"}],
     "mcp": [{}, mcp(command="/bin/echo", args=["--stdio"], env={"APP": "x"}),
             mcp(url=remote, oauth=oauth, logLevel="warning", roots=True), mcp(url=remote, headers={"X-Test": "ok"}),
             mcp(url="http://localhost:1234/mcp?test=1", enabled=False)],
@@ -59,6 +61,7 @@ positive = {
 }
 negative = {
     "config": [
+        {"compaction": {"model": "missing-slash"}}, {"compaction": {"model": 42}},
         {"mcp": {}}, {"apiKey": "private-test-value"}, {"oauthBackgroundRefresh": 1},
         {"shellLogRetentionDays": 0}, {"compaction": {"threshold": 80}}, {"compaction": {"keepTurns": 4}},
         {"compaction": {"reserveTokens": "8"}}, {"reasoning": "3"}, {"reasoning": 2},
@@ -146,6 +149,8 @@ with tempfile.TemporaryDirectory() as temp:
     check(False, "mcpServers.*.logLevel")
     (user / "mcp.json").unlink()
     # Cross-document constraints cannot be checked by a single-file schema.
+    (user / "config.json").write_text('{"compaction":{"model":"unknown/summary"}}')
+    check(False, "compaction.model")
     (user / "config.json").write_text('{"model":"openai/unknown"}')
     check(False, "effective model")
     (user / "config.json").write_text('{"reasoning":"high","reasoning":"low"}')

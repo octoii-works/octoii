@@ -16,7 +16,7 @@ const File = struct {
     providers: ?Value = null,
     reasoning: ?model.Reasoning = null,
     tools: struct { disabled: []const Text = &.{} } = .{},
-    compaction: struct { reserveTokens: u32 = 16384, keepRecentTokens: u32 = 20000 } = .{},
+    compaction: struct { model: ?Text = null, reserveTokens: u32 = 16384, keepRecentTokens: u32 = 20000 } = .{},
     shellLogRetentionDays: ?u32 = null,
     oauthBackgroundRefresh: bool = false,
 };
@@ -76,6 +76,7 @@ pub const Config = struct {
     choices: []const Choice,
     oauth_background_refresh: bool = false,
     selected: ?Text,
+    compaction_model: ?model.ModelRef = null,
     reasoning: ?model.Reasoning,
     disabled: []const Text,
     reserve: u32,
@@ -87,11 +88,20 @@ pub const Config = struct {
     }
 
     pub fn find(self: Config, ref: model.ModelRef) !Choice {
-        for (self.choices) |item| if (eql(u8, ref.provider, item.ref.provider) and eql(u8, ref.id, item.ref.id)) {
-            if (self.reasoning != null and !item.def.reasoning) return error.UnsupportedReasoning;
-            return item;
-        };
+        const item = try self.lookup(ref);
+        if (self.reasoning != null and !item.def.reasoning) return error.UnsupportedReasoning;
+        return item;
+    }
+
+    // A summary or frozen attempt has its own generation options.
+    pub fn lookup(self: Config, ref: model.ModelRef) !Choice {
+        for (self.choices) |item| if (eql(u8, ref.provider, item.ref.provider) and eql(u8, ref.id, item.ref.id)) return item;
         return error.UnknownModel;
+    }
+
+    pub fn summary(self: Config) !?Choice {
+        const ref = self.compaction_model orelse return null;
+        return self.lookup(ref) catch return error.UnknownCompactionModel;
     }
 
     pub fn enabled(self: Config, name: Text) bool {
@@ -150,6 +160,9 @@ pub fn parseChecked(a: A, user: Text, project: Text, path: *Text) !Config {
         const selected = try model.ModelRef.parse(ref);
         if (selected.provider.len > 1024 or selected.id.len > 4096) return error.InvalidModelRef;
     }
+    path.* = "compaction.model";
+    const compaction_model = if (file.compaction.model) |name| try model.ModelRef.parse(name) else null;
+    if (compaction_model) |ref| if (ref.provider.len > 1024 or ref.id.len > 4096) return error.InvalidModelRef;
     path.* = "compaction.reserveTokens";
     if (file.compaction.reserveTokens == 0) return error.InvalidLimits;
     path.* = "shellLogRetentionDays";
@@ -207,7 +220,7 @@ pub fn parseChecked(a: A, user: Text, project: Text, path: *Text) !Config {
         }
     }
     path.* = "";
-    return .{ .oauth_background_refresh = original.oauthBackgroundRefresh, .choices = choices.items, .selected = file.model, .reasoning = file.reasoning, .disabled = disabled, .reserve = file.compaction.reserveTokens, .keep = file.compaction.keepRecentTokens };
+    return .{ .compaction_model = compaction_model, .oauth_background_refresh = original.oauthBackgroundRefresh, .choices = choices.items, .selected = file.model, .reasoning = file.reasoning, .disabled = disabled, .reserve = file.compaction.reserveTokens, .keep = file.compaction.keepRecentTokens };
 }
 
 pub fn readOptional(a: A, io: std.Io, dir: std.Io.Dir, path: Text) !Text {

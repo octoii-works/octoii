@@ -826,3 +826,144 @@ test "model preferences publish only on confirmation and survive a lost first re
     try t.expectEqual(null, fresh.config.model);
     try t.expectEqual(0, fresh.position.offset);
 }
+
+test "overflow recovery checks the frozen summary source and uses new preferences only after the last chunk" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const model = @import("../model.zig");
+    const summary: model.Binding = .{
+        .ref = try model.ModelRef.parse("notes/small"),
+        .source = "original-notes",
+        .context_window = 900,
+        .images = .none,
+        .options = .{ .max_output_tokens = 100 },
+    };
+    const opts = @import("../thread.zig").Options{
+        .id = id,
+        .model = try model.ModelRef.parse("chat/main"),
+        .context_window = 32000,
+        .source = "original-chat",
+        .compaction_model = summary,
+        .durable = true,
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.open(io, tmp.dir, id);
+    defer disk.deinit();
+    var interrupted: ids.Ticket = undefined;
+    {
+        var th = try Thread.init(t.allocator, opts);
+        defer th.deinit();
+        for (0..2) |_| {
+            const req = (try ack(&disk, &th, (try prompt(&th, null, &@as([1100]u8, @splat('a'))))[0].effect.commit))[4].effect.model;
+            _ = try ack(&disk, &th, try answer(&th, req.ticket, "answer"));
+        }
+        const current = (try ack(&disk, &th, (try prompt(&th, null, "pending"))[0].effect.commit))[4].effect.model;
+        const outputs = try ack(&disk, &th, try overflowReply(&th, current.ticket));
+        const job = outputs[outputs.len - 1].effect.model;
+        try t.expectEqualStrings("small", job.model.id);
+        try t.expectEqual(2, job.items.len);
+        interrupted = job.ticket;
+        _ = try ack(&disk, &th, (try prompt(&th, null, "steer"))[0].effect.commit);
+    }
+    for (0..3) |case| {
+        var changed = opts;
+        switch (case) {
+            0 => changed.compaction_model.?.source = "other-endpoint",
+            1 => changed.compaction_model.?.context_window = 1200,
+            else => changed.compaction_model = null,
+        }
+        var bad = try Thread.init(t.allocator, changed);
+        defer bad.deinit();
+        try t.expectError(error.BindingMismatch, restore(&disk, &bad));
+    }
+    var restored = try Thread.init(t.allocator, opts);
+    defer restored.deinit();
+    const loader = (try restored.restoreWithModels(70, .{
+        .ref = try model.ModelRef.parse("new/chat"),
+        .source = "new-chat",
+        .context_window = 64000,
+    }, .{
+        .ref = try model.ModelRef.parse("new/summary"),
+        .source = "new-notes",
+        .context_window = 64000,
+    }))[0].effect.load;
+    const replay = try ack(&disk, &restored, (try load(&disk, &restored, loader))[0].effect.commit);
+    const usage = replay[0].event.committed.entries[0].data.usage;
+    try t.expect(usage.summary and usage.status == .interrupted);
+    try t.expectEqualStrings("notes", usage.model.provider);
+    const retry = replay[1].effect.model;
+    try t.expectEqual(try interrupted.retry(), retry.ticket);
+    try t.expectEqualStrings("original-notes", retry.source.?);
+    try t.expectEqual(100, retry.options.max_output_tokens.?);
+    const second = (try ack(&disk, &restored, try answer(&restored, retry.ticket, "partial")))[1].effect.model;
+    try t.expectEqualStrings("original-notes", second.source.?);
+    try t.expectEqualStrings("small", second.model.id);
+    try t.expectEqual(3, second.items.len);
+    const published = try ack(&disk, &restored, try answer(&restored, second.ticket, "complete"));
+    const resumed = published[published.len - 1].effect.model;
+    try t.expectEqual(.conversation, resumed.purpose);
+    try t.expectEqualStrings("new-chat", resumed.source.?);
+    try t.expectEqualStrings("pending", resumed.items[1].user.content[0].text.text);
+    try t.expectEqualStrings("steer", resumed.items[2].user.content[0].text.text);
+    _ = try ack(&disk, &restored, try answer(&restored, resumed.ticket, "done"));
+    const manual = try ack(&disk, &restored, (try restored.step(.{ .compact = .{ .timestamp = 90, .keep_recent_tokens = 0 } }))[0].effect.commit);
+    try t.expectEqualStrings("new-notes", manual[2].effect.model.source.?);
+}
+
+test "automatic compaction restores the reduced first chunk under the summary budget" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.open(io, tmp.dir, id);
+    defer disk.deinit();
+    var opts = @import("../thread.zig").Options{
+        .id = id,
+        .model = .{ .provider = "example", .id = "chat" },
+        .durable = true,
+        .keep_recent_tokens = 0,
+        .compaction_model = .{
+            .ref = .{ .provider = "other", .id = "summary" },
+            .context_window = 8192,
+            .source = "notes",
+        },
+    };
+    {
+        var th = try Thread.init(t.allocator, opts);
+        defer th.deinit();
+        for (0..2) |_| {
+            const req = (try ack(&disk, &th, (try prompt(&th, null, &@as([1200]u8, @splat('a'))))[0].effect.commit))[4].effect.model;
+            _ = try ack(&disk, &th, try answer(&th, req.ticket, "ok"));
+        }
+    }
+    opts.context_window = 900;
+    var first_id: ids.CallId = undefined;
+    var reduced: ids.Ticket = undefined;
+    {
+        var th = try Thread.init(t.allocator, opts);
+        defer th.deinit();
+        _ = try restore(&disk, &th);
+        const task = try ack(&disk, &th, (try prompt(&th, null, "current"))[0].effect.commit);
+        const first = task[task.len - 1].effect.model;
+        try t.expectEqualStrings("notes", first.source.?);
+        try t.expectEqual(4, first.items.len);
+        first_id = first.ticket.id;
+        const smaller = try ack(&disk, &th, try overflowReply(&th, first.ticket));
+        try t.expectEqual(2, smaller.len);
+        reduced = smaller[1].effect.model.ticket;
+        try t.expectEqual(2, smaller[1].effect.model.items.len);
+    }
+    var th = try Thread.init(t.allocator, opts);
+    defer th.deinit();
+    const retry = (try ack(&disk, &th, (try restore(&disk, &th))[0].effect.commit))[1].effect.model;
+    try t.expectEqual(first_id, th.summary.?.first_id.?);
+    try t.expectEqual(try reduced.retry(), retry.ticket);
+    try t.expectEqual(2, retry.items.len);
+    const end = (try ack(&disk, &th, try answer(&th, retry.ticket, "partial")))[1].effect.model;
+    try t.expectEqual(3, end.items.len);
+    try t.expectEqualStrings("notes", end.source.?);
+    const done = try ack(&disk, &th, try answer(&th, end.ticket, "full"));
+    const conversation = done[done.len - 1].effect.model;
+    try t.expectEqualStrings("chat", conversation.model.id);
+    try t.expectEqualStrings("<summary>\nfull\n</summary>", conversation.items[0].user.content[0].text.text);
+    try t.expectEqualStrings("current", conversation.items[1].user.content[0].text.text);
+}

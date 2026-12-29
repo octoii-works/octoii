@@ -121,12 +121,16 @@ pub fn stateBytes(arena: Allocator, state: s.State) ![]const u8 {
             try out.objectField("ticket");
             try out.write(job.ticket);
             try out.objectField("model");
-            try out.write(job.model);
+            try out.write(job.binding.ref);
             try out.objectField("source");
-            try out.write(job.source);
+            try out.write(job.binding.source);
+            try out.objectField("contextWindow");
+            try out.write(job.binding.context_window);
+            try out.objectField("images");
+            try out.write(job.binding.images);
             try out.objectField("options");
             try out.beginObject();
-            try wire.writeFields(&out, job.options);
+            try wire.writeFields(&out, job.binding.options);
             try out.endObject();
             try out.endObject();
         } else try out.write(null);
@@ -342,16 +346,20 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
             if (!preparing) return error.Corrupt;
             return state;
         }
-        try object(job, 12);
+        try object(job, 14);
         const ticket = try field(job, "ticket");
         try object(ticket, 2);
         state.summary = .{
             .reason = try wire.read(s.Reason, arena, try field(job, "reason")),
             .before = try integer(u64, job, "before"),
             .ticket = .{ .id = try ids.CallId.parse(try str(ticket, "id")), .attempt = try integer(u32, ticket, "attempt") },
-            .model = try model.ModelRef.parse(try str(job, "model")),
-            .source = try wire.read(?[]const u8, arena, try field(job, "source")),
-            .options = try wire.read(model.ModelOptions, arena, try field(job, "options")),
+            .binding = .{
+                .ref = try model.ModelRef.parse(try str(job, "model")),
+                .source = try wire.read(?[]const u8, arena, try field(job, "source")),
+                .options = try wire.read(model.ModelOptions, arena, try field(job, "options")),
+                .context_window = try wire.read(?u32, arena, try field(job, "contextWindow")),
+                .images = try wire.read(model.ImageInput, arena, try field(job, "images")),
+            },
             .count = try integer(u32, job, "count"),
             .from = try location(try field(job, "from")),
             .start = try integer(u32, job, "start"),
@@ -360,8 +368,10 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
             .first_id = try wire.read(?ids.CallId, arena, try field(job, "firstId")),
         };
         const chunk = state.summary.?;
-        if (chunk.start >= chunk.end or chunk.end > chunk.count or (chunk.start == 0) != (chunk.previous == null) or (chunk.start == 0) != (chunk.first_id == null)) return error.Corrupt;
-        if (chunk.previous) |text| if (text.len > 256 * 1024 or std.mem.trim(u8, text, " \r\n\t").len == 0 or @backingInt(chunk.first_id.?) >= @backingInt(chunk.ticket.id)) return error.Corrupt;
+        if (chunk.binding.context_window == 0 or chunk.binding.options.max_output_tokens == 0) return error.Corrupt;
+        if (chunk.start >= chunk.end or chunk.end > chunk.count or (chunk.start == 0) != (chunk.previous == null) or (chunk.start != 0 and chunk.first_id == null)) return error.Corrupt;
+        if (chunk.previous) |text| if (text.len > 256 * 1024 or std.mem.trim(u8, text, " \r\n\t").len == 0) return error.Corrupt;
+        if (chunk.first_id) |first| if (@backingInt(first) >= @backingInt(chunk.ticket.id)) return error.Corrupt;
         return state;
     }
     if (active != .object) return error.Corrupt;

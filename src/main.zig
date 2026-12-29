@@ -100,6 +100,7 @@ const Session = struct {
     log_dir: Dir,
     shell: oct.NativeShell = undefined,
     next_binding: oct.ModelBinding,
+    next_compaction: ?oct.ModelBinding,
     tools_enabled: bool,
     thread: oct.Thread,
     driver: oct.NativeDriver,
@@ -119,12 +120,25 @@ const Session = struct {
 
     fn binding(self: *Session, a: A, choice: cfg.Choice) !oct.ModelBinding {
         const http = self.adapter(choice);
-        return .{ .ref = choice.ref, .source = try http.source(a, choice.ref), .context_window = choice.def.context_window, .options = .{ .reasoning = self.config.reasoning } };
+        const protocol = choice.def.protocol orelse choice.provider.protocol;
+        return .{
+            .ref = choice.ref,
+            .source = try http.source(a, choice.ref),
+            .context_window = choice.def.context_window,
+            .options = .{ .reasoning = self.config.reasoning },
+            .images = if (!choice.def.image_input) .none else if (protocol == .completions) .user else .all,
+        };
+    }
+
+    fn summaryBinding(self: *Session, a: A, choice: cfg.Choice) !oct.ModelBinding {
+        var result = try self.binding(a, choice);
+        result.options = .{};
+        return result;
     }
 
     fn resolve(ctx: *anyopaque, a: A, ref: oct.ModelRef) !oct.Provider {
         const self: *Session = @ptrCast(@alignCast(ctx));
-        const choice = try self.config.find(ref);
+        const choice = try self.config.lookup(ref);
         const http = try a.create(oct.HttpProvider);
         http.* = self.adapter(choice);
         http.credentials = try cfg.credentials(a, self.app.init.io, self.app.user, self.app.init.environ_map, choice, self.app.client);
@@ -233,6 +247,7 @@ const Session = struct {
         const config = try cfg.parse(a, try cfg.readOptional(a, io, app.user, "config.json"), if (eq(u8, app.root, app.home)) "{}" else try cfg.readOptional(a, io, project, ".octoii/config.json"));
         const project_mcp = try app.projectMcp(a, project);
         self.config = config;
+        self.next_compaction = if (try config.summary()) |choice| try self.summaryBinding(a, choice) else null;
         if (resuming and existing == null) {
             const dir = app.threads.openDir(io, &id.hex(), .{ .follow_symlinks = false }) catch |err| switch (err) {
                 error.FileNotFound => return error.ThreadNotFound,
@@ -251,6 +266,7 @@ const Session = struct {
         };
         var preference: ?oct.ModelRef = null;
         var frozen: ?oct.ModelRef = null;
+        var frozen_summary: ?oct.ModelBinding = null;
         if (resuming) {
             const marker = try cfg.readOptional(a, io, self.disk.dir, "workspace");
             if (!eq(u8, marker, app.cwd)) return error.ThreadNotFound;
@@ -260,13 +276,17 @@ const Session = struct {
             if (state.execution) |ex| {
                 if (!ex.cancelling) frozen = ex.model;
             } else if (state.summary) |job| {
-                if (job.reason != .standalone) frozen = job.model;
+                if (job.reason != .standalone) {
+                    const target = config.lookup(job.binding.ref) catch return error.UnknownCompactionModel;
+                    frozen_summary = try self.summaryBinding(a, target);
+                }
             }
         }
         const selected = if (app.options.model == null and preference != null) try config.find(preference.?) else try config.select(app.options.model);
         self.next_binding = try self.binding(a, selected);
         const choice = if (frozen) |ref| try config.find(ref) else selected;
         if (choice.def.tools != selected.def.tools) return error.ToolSetMismatch;
+        const conversation = try self.binding(a, choice);
         self.tools_enabled = choice.def.tools;
         if (frozen != null or app.options.print) {
             var scratch = std.heap.ArenaAllocator.init(gpa);
@@ -311,7 +331,9 @@ const Session = struct {
             .model = choice.ref,
             .context_window = choice.def.context_window,
             .model_options = .{ .reasoning = config.reasoning },
-            .source = (try self.binding(a, choice)).source,
+            .source = conversation.source,
+            .images = conversation.images,
+            .compaction_model = frozen_summary orelse self.next_compaction,
             .env = env,
             .durable = true,
             .output_directory = outputs,
@@ -365,7 +387,7 @@ const Session = struct {
         }
         if (self.attempted and !restore) try self.reconnect() else if (!restore) try refreshTools(self);
         self.attempted = true;
-        const initial = if (restore) try self.thread.restoreWithNext(now(self.app.init.io), self.next_binding) else if (prompt) |p| try self.thread.step(.{ .prompt = p }) else return;
+        const initial = if (restore) try self.thread.restoreWithModels(now(self.app.init.io), self.next_binding, self.next_compaction) else if (prompt) |p| try self.thread.step(.{ .prompt = p }) else return;
         self.driver.drive(&self.thread, initial, if (restore) prompt else null) catch |err| {
             if (self.app.editor != null and self.thread.status() == .idle and err == error.TurnCancelled) {
                 try cli.write(self.app.init.io, "Turn cancelled.\n");
@@ -477,6 +499,9 @@ fn checkConfig(init: std.process.Init) !void {
     const config = try cfg.parseChecked(a, user, local, &field);
     location = "config.json (effective model)";
     if (config.selected != null) _ = try config.select(null);
+    field = "compaction.model";
+    _ = try config.summary();
+    field = "";
     location = "~/.octoii/mcp.json";
     const servers = if (user_dir) |dir| try cfg.readOptional(a, io, dir, "mcp.json") else "{}";
     try oct.McpClient.checkConfig(a, servers, null, &field);
@@ -647,11 +672,15 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
             continue;
         }
         if (eq(u8, line, "/compact")) {
-            _ = Session.resolve(session, temp, session.thread.model) catch |err| {
+            _ = Session.resolve(session, temp, session.thread.summaryBinding().ref) catch |err| {
                 _ = try report.fail(err);
                 continue;
             };
             const out = session.thread.step(.{ .compact = .{ .timestamp = now(io), .keep_recent_tokens = session.config.keep } }) catch |err| switch (err) {
+                error.SummaryStepTooLarge => {
+                    _ = try report.fail(err);
+                    continue;
+                },
                 error.NothingToCompact => {
                     try cli.write(io, "No completed steps to summarize.\n");
                     continue;
@@ -677,6 +706,9 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
             var buf: [6200]u8 = undefined;
             const th = &session.thread;
             try cli.write(io, try cli.safe(temp, try std.fmt.bufPrint(&buf, "{s}  {s}/{s}  {d} messages  {d} token window  {?d} reported tokens\n", .{ &th.id.hex(), th.model.provider, th.model.id, th.context.items.len, th.limits.context_window.?, th.usage.total })));
+            if (th.compaction_model) |target| {
+                try cli.write(io, try cli.safe(temp, try std.fmt.bufPrint(&buf, "Summary model  {s}/{s}  {d} token window\n", .{ target.ref.provider, target.ref.id, target.context_window.? })));
+            }
             continue;
         }
         try cli.write(io, "Unknown command. Use /help.\n");

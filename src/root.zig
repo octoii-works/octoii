@@ -15,6 +15,7 @@ pub const AssistantContent = message.AssistantContent;
 pub const ToolCall = message.ToolCall;
 pub const ToolStatus = @import("tools.zig").ToolStatus;
 pub const ToolDefinition = @import("tools.zig").ToolDefinition;
+pub const ImageInput = @import("model.zig").ImageInput;
 pub const ModelBinding = @import("model.zig").Binding;
 pub const ModelRef = @import("model.zig").ModelRef;
 pub const Usage = @import("model.zig").Usage;

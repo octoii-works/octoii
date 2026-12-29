@@ -67,9 +67,7 @@ pub const SummaryJob = struct {
     reason: Reason = .standalone,
     before: u64 = 0,
     ticket: ids.Ticket,
-    model: model.ModelRef,
-    source: ?[]const u8,
-    options: model.ModelOptions,
+    binding: model.Binding,
     count: u32,
     from: Location,
 };

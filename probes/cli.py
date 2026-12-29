@@ -430,6 +430,106 @@ def interactive():
             process.wait()
 
 
+def summary_model():
+    """A separate Messages endpoint summarizes history for a Responses model."""
+    seen = []
+
+    class Summarizer(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            assert self.path == "/v1/messages"
+            assert self.headers.get("Authorization") is None and self.headers.get("x-api-key") is None
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append(body)
+            assert body["model"] == "digest" and body["max_tokens"] == 256
+            assert not body["stream"] and "tools" not in body and "reasoning" not in body
+            assert "Markdown" in body["system"]
+            assert "first response" in str(body["messages"])
+            data = json.dumps({"role": "assistant", "stop_reason": "end_turn",
+                               "content": [{"type": "text", "text": "separate handoff"}],
+                               "usage": {"input_tokens": 400, "output_tokens": 5}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Summarizer) as summaries:
+        threading.Thread(target=summaries.serve_forever, daemon=True).start()
+        path = settings / "config.json"
+        original = path.read_bytes()
+        config = json.loads(original)
+        config["reasoning"] = "high"
+        for model in config["providers"]["local"]["models"].values():
+            model["reasoning"] = True
+        config["providers"]["notes"] = {
+            "baseUrl": f"http://127.0.0.1:{summaries.server_port}/v1", "protocol": "messages",
+            "auth": "none", "stream": False,
+            "models": {"digest": {"contextWindow": 8192, "maxOutputTokens": 256, "tools": False},
+                       "tiny": {"contextWindow": 100, "tools": False}}}
+        config["compaction"] = {"model": "notes/tiny", "keepRecentTokens": 0}
+        path.write_text(json.dumps(config))
+        master, slave = pty.openpty()
+        process = subprocess.Popen([binary], env=env, cwd=workspace, stdin=slave, stdout=slave, stderr=slave)
+
+        def prompt(command=None):
+            if command:
+                os.write(master, (command + "\n").encode())
+            output = b""
+            while not output.endswith(b"> "):
+                assert select.select([master], [], [], 10)[0], (output, process.poll())
+                output += os.read(master, 32768)
+            return output.decode()
+
+        def reload_model(name):
+            config["compaction"]["model"] = name
+            path.write_text(json.dumps(config))
+            return prompt("/reload")
+
+        try:
+            assert "Octoii" in prompt()
+            answers.append("first response")
+            assert "first response" in prompt("hello")
+            thread = re.search(r"[0-9a-f]{32}", prompt("/context")).group()
+            count = len(requests)
+            assert "SummaryStepTooLarge" in prompt("/compact")
+            assert thread in reload_model("secure/test")
+            assert "MissingCredentials" in prompt("/compact")
+            assert thread in reload_model("notes/digest")
+            assert "notes/digest  8192 token window" in prompt("/context")
+            assert "UnknownCompactionModel" in reload_model("notes/absent")
+            assert not seen and len(requests) == count
+            assert "Model selected" in prompt("/model local/alternate")
+            assert "History summarized" in prompt("/compact")
+            assert len(seen) == 1 and len(requests) == count
+            rows = [json.loads(line) for line in (settings / "threads" / thread / "history" / "000001.jsonl").read_text().splitlines()]
+            usage = [r for r in rows if r.get("purpose") == "summary"]
+            assert len(usage) == 1 and usage[0]["model"] == "notes/digest"
+            assert usage[0]["usage"]["output"] == 5
+            answers.append("continued")
+            assert "continued" in prompt("continue")
+            req = requests[-1]
+            assert req["model"] == "alternate" and req["reasoning"]["effort"] == "high"
+            assert "separate handoff" in str(req["input"]) and "first response" not in str(req["input"])
+            assert req["tools"]
+            assert thread in reload_model(None)
+            answers.append("inherited")
+            assert "History summarized" in prompt("/compact")
+            assert requests[-1]["model"] == "alternate" and len(seen) == 1
+            os.write(master, b"/exit\n")
+            assert process.wait(timeout=5) == 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            os.close(master)
+            os.close(slave)
+            path.write_bytes(original)
+            summaries.shutdown()
+
+
 def crash_after_ack():
     """Restart from an accepted prompt while its original model request is pending."""
     master, slave = pty.openpty()
@@ -1020,6 +1120,7 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
     assert "fixture" in str(requests[-1]["input"][-1])
     assert "shell" in {t["name"] for t in requests[-1]["tools"]}
     interactive()
+    summary_model()
     crash_after_ack()
     (settings / "mcp.json").write_text(json.dumps({"mcpServers": {
         "stdio": {"command": sys.executable, "args": [str(Path(__file__).resolve()), "--mcp"]},
@@ -1075,4 +1176,4 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
     project_mcp()
     assert not answers
     server.shutdown()
-    print("CLI PASS: terminal, steering, cancellation, edit, JSONL, resume, shell, Code Mode, MCP transports, lifecycle, idle notifications, resources, images, session and stateless elicitation, project MCP")
+    print("CLI PASS: terminal, summary model, steering, cancellation, edit, JSONL, resume, shell, Code Mode, MCP transports, lifecycle, idle notifications, resources, images, session and stateless elicitation, project MCP")
