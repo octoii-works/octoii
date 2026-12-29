@@ -129,6 +129,13 @@ pub const Session = struct {
         if (std.mem.eql(u8, tag.string, "restore")) {
             const data = try wire.read(struct { type: Text, timestamp: u64 }, a, item);
             try self.accept(try self.thread.restore(data.timestamp));
+        } else if (std.mem.eql(u8, tag.string, "replace_env")) {
+            const data = try wire.read(struct { type: Text, env: ?Environment }, a, item);
+            try self.accept(try self.thread.replaceEnv(if (data.env) |e| e.describe(&self.fs) else null));
+        } else if (std.mem.eql(u8, tag.string, "cancel_env_change")) {
+            const data = try wire.read(struct { type: Text, ticket: ids.Ticket }, a, item);
+            self.thread.cancelEnvChange(data.ticket);
+            try self.accept(&.{});
         } else {
             const input = try wire.read(kernel.Input, a, item);
             if (input == .tool_result and input.tool_result.image_bytes != null) return error.InvalidMessage;

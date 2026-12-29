@@ -378,31 +378,41 @@ pub const DiskStore = struct {
         for (items) |item| {
             if (item.bytes.len > left or !std.meta.eql(digest(item.bytes), item.digest)) return error.InvalidCommit;
             left -= item.bytes.len;
-            const hex = std.fmt.bytesToHex(item.digest, .lower);
-            const folder = storage.Attachment.directory(item.kind);
-            const dir = if (write) try self.dir.createDirPathOpen(self.io, folder, .{ .open_options = .{ .follow_symlinks = false } }) else try self.dir.openDir(self.io, folder, .{ .follow_symlinks = false });
-            defer dir.close(self.io);
-            if (item.path) |path| {
-                const root = if (self.pending != null and item.kind == .output) try self.outputDirectory(a) else try dir.realPathFileAlloc(self.io, ".", a);
-                if (!std.mem.eql(u8, path, try std.fs.path.join(a, &.{ root, &hex }))) return error.InvalidPath;
-            }
-            if (self.readAttachment(a, item.kind, &hex)) |prior| {
-                if (!std.mem.eql(u8, prior, item.bytes)) return error.Conflict;
-            } else |err| {
-                if (!write or err != error.FileNotFound) return err;
-                var nonce: [16]u8 = undefined;
-                self.io.random(&nonce);
-                const tmp = std.fmt.bytesToHex(nonce, .lower) ++ ".tmp";
-                const file = try dir.createFile(self.io, tmp, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-                defer file.close(self.io);
-                errdefer dir.deleteFile(self.io, tmp) catch {};
-                try file.writePositionalAll(self.io, item.bytes, 0);
-                try file.sync(self.io);
-                try dir.renamePreserve(tmp, dir, &hex, self.io);
-            }
-            try syncDir(dir, self.io);
+            self.attachment(a, item, write) catch |err| {
+                if (write and item.kind == .output) switch (err) {
+                    error.NoSpaceLeft, error.ReadOnlyFileSystem, error.AccessDenied, error.PermissionDenied, error.NotDir, error.DiskQuota, error.FileTooBig, error.InputOutput => return error.OutputUnavailable,
+                    else => {},
+                };
+                return err;
+            };
         }
         if (items.len != 0) try syncDir(self.dir, self.io);
+    }
+
+    fn attachment(self: *DiskStore, a: Allocator, item: storage.Attachment, write: bool) !void {
+        const hex = std.fmt.bytesToHex(item.digest, .lower);
+        const folder = storage.Attachment.directory(item.kind);
+        const dir = if (write) try self.dir.createDirPathOpen(self.io, folder, .{ .open_options = .{ .follow_symlinks = false } }) else try self.dir.openDir(self.io, folder, .{ .follow_symlinks = false });
+        defer dir.close(self.io);
+        if (item.path) |path| {
+            const root = if (self.pending != null and item.kind == .output) try self.outputDirectory(a) else try dir.realPathFileAlloc(self.io, ".", a);
+            if (!std.mem.eql(u8, path, try std.fs.path.join(a, &.{ root, &hex }))) return error.InvalidPath;
+        }
+        if (self.readAttachment(a, item.kind, &hex)) |prior| {
+            if (!std.mem.eql(u8, prior, item.bytes)) return error.Conflict;
+        } else |err| {
+            if (!write or err != error.FileNotFound) return err;
+            var nonce: [16]u8 = undefined;
+            self.io.random(&nonce);
+            const tmp = std.fmt.bytesToHex(nonce, .lower) ++ ".tmp";
+            const file = try dir.createFile(self.io, tmp, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+            defer file.close(self.io);
+            errdefer dir.deleteFile(self.io, tmp) catch {};
+            try file.writePositionalAll(self.io, item.bytes, 0);
+            try file.sync(self.io);
+            try dir.renamePreserve(tmp, dir, &hex, self.io);
+        }
+        try syncDir(dir, self.io);
     }
 
     // This is a cleanup hint only. It never participates in state selection.

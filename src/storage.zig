@@ -256,7 +256,7 @@ pub const Failure = struct {
     ticket: ids.Ticket,
     /// A host can stop retrying a definitively unpublished prompt. Unknown
     /// outcomes always require verification before any such decision.
-    kind: enum { unpublished, unknown },
+    kind: enum { unpublished, unknown, output_unavailable },
     retry: bool = true,
 };
 

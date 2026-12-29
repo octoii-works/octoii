@@ -5,6 +5,8 @@ const ids = @import("ids.zig");
 const msg = @import("message.zig");
 const model = @import("model.zig");
 const stream = @import("model/stream.zig");
+const environment = @import("thread/environment.zig");
+const Env = @import("env.zig").ExecutionEnv;
 const window = @import("thread/window.zig");
 const schedule = @import("thread/schedule.zig");
 const prepare = @import("thread/prepare.zig");
@@ -114,7 +116,11 @@ pub const Thread = struct {
     output_retention_days: ?u32,
     output_directory: ?[]const u8,
     code_store: []const u8 = "{}",
-    env: ?@import("env.zig").ExecutionEnv,
+    env: ?Env,
+    environment_arena: Arena,
+    candidate: ?environment.Candidate = null,
+    ready_system: ?projection.System = null,
+    declared: environment.Declared = .{},
     system: projection.System = .{},
     archived: std.ArrayList(window.Receipt) = .empty,
     lookup: ?struct { arena: Arena, ticket: Ticket, prompt: Prompt } = null,
@@ -181,6 +187,8 @@ pub const Thread = struct {
             if (name.len == 0 or name.len > 256 or !std.unicode.utf8ValidateSlice(name)) return error.InvalidTools;
             dest.* = try a.dupe(u8, name);
         }
+        var env_arena = Arena.init(gpa);
+        errdefer env_arena.deinit();
         var self: Thread = .{
             .disabled_tools = disabled_names,
             .attachment_arena = Arena.init(gpa),
@@ -194,40 +202,58 @@ pub const Thread = struct {
             .limits = .{ .context_window = options.context_window, .reserve_tokens = options.reserve_tokens, .keep_recent_tokens = options.keep_recent_tokens },
             .retry_policy = options.retry_policy,
             .durable = options.durable,
-            .env = if (options.env) |e| try e.clone(a) else null,
-            .catalog = if (options.env) |e| try tools.Catalog.init(a, e, options.hooks) else .{},
+            .env = if (options.env) |e| try e.clone(env_arena.allocator()) else null,
+            .environment_arena = undefined,
+            .catalog = .{},
             .hooks = options.hooks,
             .id = options.id,
             .model = bound.ref,
             .instructions = try a.dupe(u8, options.instructions),
         };
-        if (disabled_names.len != 0) {
-            var filtered: std.ArrayList(tools.ToolDefinition) = .empty;
-            for (self.catalog.definitions) |def| if (!self.disabled(def.name)) try filtered.append(a, def);
-            self.catalog.definitions = filtered.items;
-            if (self.catalog.binding) |binding| {
-                var hash = std.crypto.hash.Blake3.init(.{});
-                hash.update(binding);
-                for (filtered.items) |def| hash.update(def.name);
-                var digest: [32]u8 = undefined;
-                hash.final(&digest);
-                self.catalog.binding = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
-            }
-        }
-        if (!self.disabled("execute") and (options.code_mode or options.external_tools.len != 0)) {
-            try @import("codemode/catalog.zig").enable(&self.catalog, a, options.external_tools);
-            self.system.codemode = self.catalog.code_prompt;
-        }
+        self.catalog = try environment.catalogFor(&self, env_arena.allocator(), self.env, options.code_mode or options.external_tools.len != 0, options.external_tools);
+        self.environment_arena = env_arena;
+        if (self.catalog.code_prompt) |prompt_text| self.system.codemode = try a.dupe(u8, prompt_text);
         try self.owners.append(gpa, arena);
         return self;
     }
 
-    fn disabled(self: *const Thread, name: []const u8) bool {
-        for (self.disabled_tools) |s| if (std.mem.eql(u8, s, name)) return true;
-        return false;
+    /// Discover against the candidate environment, then send the matching
+    /// discovered input. Removing an environment completes synchronously.
+    pub fn replaceEnv(self: *Thread, next: ?Env) ![]const Output {
+        if (self.status() != .idle or self.pump != null) return error.Busy;
+        var arena = Arena.init(self.gpa);
+        errdefer arena.deinit();
+        const env = if (next) |e| try e.clone(arena.allocator()) else null;
+        const catalog = try environment.catalogFor(self, arena.allocator(), env, self.catalog.code_prompt != null, self.catalog.external);
+        var candidate: environment.Candidate = .{ .arena = arena, .env = env, .catalog = catalog, .ticket = undefined };
+        if (env == null) {
+            environment.install(self, &candidate, .{}) catch |err| {
+                arena = candidate.arena;
+                return err;
+            };
+            return &.{};
+        }
+        candidate.ticket = .{ .id = try self.sequence.take(ids.CallId) };
+        self.candidate = candidate;
+        self.outputs[0] = .{ .effect = .{ .discover = .{
+            .ticket = candidate.ticket,
+            .binding = catalog.binding.?,
+            .query = .initial,
+            .retained_paths = window.paths(self.context.items, env.?.fs.id, &self.retained_paths),
+        } } };
+        return self.outputs[0..1];
+    }
+
+    pub fn cancelEnvChange(self: *Thread, ticket: Ticket) void {
+        const pending = if (self.candidate) |*c| c else return;
+        if (!std.meta.eql(ticket, pending.ticket)) return;
+        pending.arena.deinit();
+        self.candidate = null;
     }
 
     pub fn deinit(self: *Thread) void {
+        if (self.candidate) |*c| c.arena.deinit();
+        self.environment_arena.deinit();
         if (self.lookup) |*query| query.arena.deinit();
         self.vm.reset(self.gpa);
         if (self.registry) |*owner| owner.deinit();
@@ -251,7 +277,7 @@ pub const Thread = struct {
     /// executions keep their own discovery snapshot. No host I/O runs here.
     pub fn replaceExternalTools(self: *Thread, defs: []const tools.ToolDefinition) !void {
         if (self.catalog.code_prompt == null) return error.CodeModeDisabled;
-        if (self.pending != null or self.loading != null or self.pump != null) return error.Busy;
+        if (self.candidate != null or self.pending != null or self.loading != null or self.pump != null) return error.Busy;
         var arena = Arena.init(self.gpa);
         errdefer arena.deinit();
         var next: tools.Catalog = .{ .definitions = self.catalog.definitions[0 .. self.catalog.definitions.len - 1] };
@@ -264,9 +290,15 @@ pub const Thread = struct {
     }
 
     pub fn status(self: *const Thread) ThreadStatus {
-        if (self.preparation_ticket != null or self.lookup != null or self.initial != null or self.pending != null or self.loading != null) return .waiting;
+        if (self.lookup != null or self.pending != null or self.loading != null) return .waiting;
+        if (self.candidate != null or self.preparation_ticket != null or self.initial != null) return .running;
         if (self.active) |active| {
-            if (active.tool) |f| if (f.stage != .running) return .waiting;
+            if (active.tool) |f| {
+                if (f.stage == .before or f.stage == .after) return .waiting;
+                if (f.script) |script| for (script.slots) |slot| {
+                    if (slot.frame.stage == .before or slot.frame.stage == .after) return .waiting;
+                };
+            }
             if (active.reads) |reads| for (reads.slots) |slot| {
                 if (slot == .open and (slot.open.stage == .before or slot.open.stage == .after)) return .waiting;
             };
@@ -285,7 +317,7 @@ pub const Thread = struct {
     /// Begin a restore on a fresh durable instance. The driver must hold the
     /// writer lease before reading state or processing any returned action.
     pub fn restore(self: *Thread, timestamp: u64) ![]const Output {
-        if (self.initial != null or !self.durable or self.position.revision != 0 or self.loading != null or self.pending != null) return error.Busy;
+        if (self.candidate != null or self.initial != null or !self.durable or self.position.revision != 0 or self.loading != null or self.pending != null) return error.Busy;
         self.loading = timestamp;
         self.outputs[0] = .{ .effect = .{ .load = .{ .id = self.id, .ticket = restore_ticket } } };
         return self.outputs[0..1];
@@ -436,6 +468,16 @@ pub const Thread = struct {
     }
 
     fn stepOnce(self: *Thread, input: Input) ![]const Output {
+        if (self.candidate) |*c| {
+            if (input != .discovered) return error.Busy;
+            const reply = input.discovered;
+            if (!std.meta.eql(reply.ticket, c.ticket) or !projection.same(reply.binding, c.catalog.binding)) return &.{};
+            errdefer self.cancelEnvChange(c.ticket);
+            if (reply.result == .failed) return error.DiscoveryFailed;
+            try environment.install(self, c, reply.result.found);
+            self.candidate = null;
+            return &.{};
+        }
         if (self.pending != null) return self.storageInput(input);
         if (self.loading != null) return self.restoreInput(input);
         if (self.lookup) |*query| {
@@ -903,22 +945,22 @@ pub const Thread = struct {
             return self.outputs[0..1];
         }
 
-        const system = if (found) |data| try projection.System.initial(a, self.env.?, self.catalog, data) else self.system;
+        const system = if (found) |data| try projection.System.initial(a, self.env.?, self.catalog, data) else if (self.ready_system) |ready| try environment.copySystem(a, ready) else if (self.refresh and self.env == null) projection.System{} else self.system;
         var entries: [2]Entry = undefined;
         entries[0] = user;
         const first = !self.baseline;
-        const sections = try system.delta(a, self.system, first);
-        if (first or sections.len != 0) entries[1] = .{
+        const declaration = try environment.declaration(self, a, system, first);
+        if (declaration) |message| entries[1] = .{
             .id = try seq.take(ids.EntryId),
             .timestamp = p.timestamp,
             .turn = null,
-            .data = .{ .message = .{ .system = .{ .content = if (first) self.instructions else null, .sections = sections, .tools_added = if (first) self.catalog.definitions else &.{} } } },
+            .data = .{ .message = message },
         };
         const ticket: Ticket = .{ .id = try seq.take(ids.CallId) };
         return self.submit(&arena, seq, .{
             .timestamp = p.timestamp,
-            .system = if (first or found != null) system else null,
-            .entries = entries[0..if (first or sections.len != 0) @as(usize, 2) else 1],
+            .system = if (first or self.refresh or self.ready_system != null or declaration != null) system else null,
+            .entries = entries[0..if (declaration != null) @as(usize, 2) else 1],
             .items = &.{user.data.message},
             .next = ticket,
         }) catch |err| switch (err) {
@@ -1190,6 +1232,10 @@ pub const Thread = struct {
             .committed => |receipt| return if (pending.verifying) &.{} else self.confirm(receipt),
             .commit_failed => |failure| {
                 if (pending.verifying or !std.meta.eql(failure.ticket, candidate.ticket)) return &.{};
+                if (failure.kind == .output_unavailable) {
+                    try changes.dropTranscript(self, pending);
+                    return self.sendCommit();
+                }
                 if (failure.kind == .unpublished) {
                     if (failure.retry) return self.retryCommit();
                     if (!pending.change.begin_turn and pending.change.steer == null and (self.summary != null or self.currentTurn() != null or pending.change.summary != null or pending.change.fork)) return error.StorageUnavailable;
@@ -1218,10 +1264,10 @@ pub const Thread = struct {
     fn applyReads(self: *Thread, change: changes.Change, start: usize) []const Output {
         self.active.?.response.deinit(self.gpa);
         self.active.?.reads = change.reads;
-        return self.launchFrames(change.launch, start);
+        return self.launchFrames(change.launch, start, null);
     }
 
-    fn launchFrames(self: *Thread, frames: []const tools.Frame, start: usize) []const Output {
+    fn launchFrames(self: *Thread, frames: []const tools.Frame, start: usize, parent: ?ids.CallId) []const Output {
         var i = start;
         for (frames, 0..) |child, n| {
             if (child.cancelling) {
@@ -1233,7 +1279,7 @@ pub const Thread = struct {
                 self.outputs[i] = .{ .event = .{ .tool_start = child.ticket } };
                 i += 1;
                 self.outputs[i] = .{ .effect = .{ .tool = child.invocation() } };
-            } else self.outputs[i] = .{ .effect = .{ .hook = .{ .call = child.invocation(), .result = child.result, .structured_output = child.structured_output } } };
+            } else self.outputs[i] = .{ .effect = .{ .hook = child.hook(parent) } };
             i += 1;
         }
         return self.outputs[0..i];
@@ -1256,6 +1302,7 @@ pub const Thread = struct {
             self.entries.appendSliceAssumeCapacity(retained);
             self.context.clearRetainingCapacity();
             self.system = .{};
+            self.declared = .{};
             self.baseline = false;
             self.refresh = true;
             self.history_bytes = 0;
@@ -1269,6 +1316,10 @@ pub const Thread = struct {
         self.context.appendSliceAssumeCapacity(change.items);
         if (change.system) |system| {
             self.system = system;
+            self.ready_system = null;
+            for (change.entries) |row| {
+                if (row.data == .message and row.data.message == .system) self.declared.apply(row.data.message.system);
+            }
             self.baseline = true;
             self.refresh = false;
         }
@@ -1376,7 +1427,7 @@ pub const Thread = struct {
             self.active.?.tool = f;
             if (f.script) |script| {
                 if (script.ready) self.pump = change.timestamp;
-                return self.launchFrames(change.launch, i);
+                return self.launchFrames(change.launch, i, f.ticket.id);
             }
             if (f.cancelling) {
                 self.outputs[i] = .{ .effect = .{ .cancel = f.ticket } };
@@ -1387,7 +1438,7 @@ pub const Thread = struct {
                 self.outputs[i] = .{ .event = .{ .tool_start = f.ticket } };
                 i += 1;
                 self.outputs[i] = .{ .effect = .{ .tool = f.invocation() } };
-            } else self.outputs[i] = .{ .effect = .{ .hook = .{ .call = f.invocation(), .result = f.result, .structured_output = f.structured_output } } };
+            } else self.outputs[i] = .{ .effect = .{ .hook = f.hook(null) } };
             return self.outputs[0 .. i + 1];
         }
         const turn = self.currentTurn() orelse change.entries[0].id;

@@ -1714,3 +1714,295 @@ test "restart retires a new execution log when the script was never published" {
     try t.expectError(error.FileNotFound, disk.dir.statFile(t.io, filename, .{}));
     try t.expectEqualStrings("{}", th.code_store);
 }
+
+test "native hooks repair arguments and transform or withhold a recovered read" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    const Host = struct {
+        fail: bool,
+        before_count: usize = 0,
+        after_count: usize = 0,
+        fn before(ctx: *anyopaque, _: std.Io, a: std.mem.Allocator, h: octoii.Hook) !octoii.HookAction {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.before_count += 1;
+            if (h.phase != .before or h.parent != null or h.result != null) return error.WrongHook;
+            return .{ .proceed = try std.json.parseFromSliceLeaky(std.json.Value, a,
+                \\{"path":"actual"}
+            , .{}) };
+        }
+        fn after(ctx: *anyopaque, _: std.Io, _: std.mem.Allocator, h: octoii.Hook) !octoii.ToolResultPatch {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.after_count += 1;
+            if (h.phase != .after or h.parent != null or h.result == null or h.structured_output == null) return error.WrongHook;
+            if (!std.mem.eql(u8, h.result.?.content[0].text.text, "original")) return error.WrongContent;
+            if (self.fail) return error.TransformFailed;
+            return .{ .output = &.{.{ .text = .{ .text = "edited" } }} };
+        }
+        fn answer(ctx: *anyopaque, _: std.mem.Allocator, req: octoii.ModelRequest, _: ?octoii.TextObserver) !octoii.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const result = req.items[2].tool_result;
+            try t.expectEqual(.completed, result.status);
+            if (self.fail) {
+                try t.expectEqual(0, result.content.len);
+                try t.expectEqualStrings("hook_failed", result.diagnostics[0].code.?);
+            } else try t.expectEqualStrings("edited", result.content[0].text.text);
+            return .{ .content = &.{.{ .text = .{ .text = "done" } }} };
+        }
+    };
+    for ([_]bool{ false, true }) |fail| {
+        var owner = std.heap.ArenaAllocator.init(t.allocator);
+        defer owner.deinit();
+        const a = owner.allocator();
+        var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
+        defer fs.deinit();
+        const env = octoii.ExecutionEnv{ .fs = fs.interface("test"), .cwd = "/" };
+        try env.fs.write.?(env.fs.context, t.io, "/actual", "original");
+        var fixture: FixtureStore = .{ .owner = a };
+        var host: Host = .{ .fail = fail };
+        var driver: octoii.NativeDriver = .{ .io = t.io, .gpa = t.allocator, .store = octoii.Store.init(&fixture), .model = .{ .id = "demo", .context = &host, .generate_fn = Host.answer } };
+        const options = octoii.ThreadOptions{ .id = octoii.ThreadId.init(1, 41), .model = try octoii.ModelRef.parse("demo/test"), .env = env, .durable = true, .hooks = .{ .before_tool_call = true, .after_tool_call = true } };
+        {
+            var th = try octoii.Thread.init(t.allocator, options);
+            defer th.deinit();
+            const req = (try publish(&th, driver.store, a, try driveDiscovery(&th, try th.step(start_input))))[4].effect.model;
+            const out = try sendCalls(&th, req.ticket, &.{try callBlock(a, "read", "{}")});
+            try t.expectError(error.MissingHookHandler, driver.drive(&th, out, null));
+            try t.expectEqual(.waiting, th.status());
+        }
+        var fresh = try octoii.Thread.init(t.allocator, options);
+        defer fresh.deinit();
+        driver.hooks = .{ .context = &host, .before = Host.before, .after = Host.after };
+        try driver.drive(&fresh, try fresh.restore(3), null);
+        try t.expectEqual(.idle, fresh.status());
+        try t.expectEqual(1, host.before_count);
+        try t.expectEqual(1, host.after_count);
+    }
+}
+
+test "environment replacement validates before swapping and publishes only the next declaration" {
+    const t = std.testing;
+    var owner = std.heap.ArenaAllocator.init(t.allocator);
+    defer owner.deinit();
+    const a = owner.allocator();
+    var fixture: FixtureStore = .{ .owner = a };
+    var driver: octoii.NativeDriver = .{ .io = t.io, .gpa = t.allocator, .store = octoii.Store.init(&fixture) };
+    var left: octoii.MemoryFS = .{ .gpa = t.allocator };
+    defer left.deinit();
+    var right: octoii.MemoryFS = .{ .gpa = t.allocator };
+    defer right.deinit();
+    const original: octoii.ExecutionEnv = .{ .fs = left.interface("left"), .cwd = "/left" };
+    var next: octoii.ExecutionEnv = .{ .fs = right.interface("right"), .cwd = "/right" };
+    try original.fs.write.?(original.fs.context, t.io, "/left/AGENTS.md", "Left guidance");
+    try next.fs.write.?(next.fs.context, t.io, "/right/AGENTS.md", "Right guidance");
+    next.fs.write = null;
+    const options = octoii.ThreadOptions{ .id = octoii.ThreadId.init(1, 37), .model = try octoii.ModelRef.parse("demo/test"), .env = original, .durable = true, .code_mode = true, .disabled_tools = &.{"grep"} };
+    var th = try octoii.Thread.init(t.allocator, options);
+    defer th.deinit();
+    const initial = try th.step(start_input);
+    try t.expectEqual(.running, th.status());
+    try t.expectError(error.Busy, th.replaceEnv(next));
+    const first = (try publish(&th, driver.store, a, try driveDiscovery(&th, initial)))[4].effect.model;
+    try t.expect(std.mem.find(u8, first.instructions, "Left guidance") != null);
+    try t.expectError(error.Busy, th.replaceEnv(next));
+    _ = try publish(&th, driver.store, a, try sendCalls(&th, first.ticket, &.{.{ .text = .{ .text = "ok" } }}));
+    const pos = th.position;
+    var missing = next;
+    missing.cwd = "/missing";
+    try t.expectError(error.FileNotFound, driver.replaceEnv(&th, missing));
+    try t.expectEqualStrings("/left", th.env.?.cwd);
+    const old = (try th.replaceEnv(next))[0].effect.discover;
+    const binding = try a.dupe(u8, old.binding);
+    try t.expectError(error.Busy, th.step(start_input));
+    th.cancelEnvChange(old.ticket);
+    const current = (try th.replaceEnv(next))[0].effect.discover;
+    const late = try th.step(.{ .discovered = .{ .ticket = old.ticket, .binding = binding, .timestamp = 5, .result = .failed } });
+    try t.expectEqual(0, late.len);
+    try t.expectError(error.DiscoveryFailed, th.step(.{ .discovered = .{ .ticket = current.ticket, .binding = current.binding, .timestamp = 5, .result = .failed } }));
+    try t.expectEqualStrings("/left", th.env.?.cwd);
+    try driver.replaceEnv(&th, next);
+    try t.expectEqual(pos, th.position);
+    try t.expectEqual(0, th.config.revision);
+    try t.expect(th.catalog.find("write") == null and th.catalog.find("grep") == null);
+    try t.expect(std.mem.find(u8, th.catalog.directory, "\"write\"") == null);
+    const start = try publish(&th, driver.store, a, try th.step(start_input));
+    const second = start[start.len - 1].effect.model;
+    try t.expect(std.mem.find(u8, second.instructions, "Right guidance") != null);
+    try t.expect(std.mem.find(u8, second.instructions, "Left guidance") == null);
+    const delta = th.history()[th.history().len - 1].data.message.system;
+    try t.expectEqual(2, delta.tools_removed.len);
+    try t.expectEqual(0, delta.tools_added.len);
+    _ = try publish(&th, driver.store, a, try sendCalls(&th, second.ticket, &.{.{ .text = .{ .text = "ok" } }}));
+    try driver.replaceEnv(&th, null);
+    const third = (try publish(&th, driver.store, a, try th.step(start_input)))[4].effect.model;
+    try t.expectEqual(1, third.tools.len);
+    try t.expectEqualStrings("execute", third.tools[0].name);
+    try t.expect(std.mem.find(u8, third.instructions, "Right guidance") == null);
+    _ = try publish(&th, driver.store, a, try sendCalls(&th, third.ticket, &.{.{ .text = .{ .text = "ok" } }}));
+    for (th.history()) |row| if (row.data == .message) {
+        _ = try row.data.message.encode(a);
+    };
+    var restored = try octoii.Thread.init(t.allocator, options);
+    defer restored.deinit();
+    _ = try recover(&restored, driver.store, a);
+    _ = try publish(&restored, driver.store, a, try driveDiscovery(&restored, try restored.step(start_input)));
+    try t.expectEqual(4, restored.history()[restored.history().len - 1].data.message.system.tools_added.len);
+}
+
+test "blocked shell progress does not delay capture or affect the exit status" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    const Slow = struct {
+        seen: bool = false,
+        stalled: bool = false,
+        released: std.Io.Event = .unset,
+        fn emit(ctx: *anyopaque, _: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.seen = true;
+            self.released.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(4) } }) catch |err| {
+                if (err != error.Canceled) self.stalled = true;
+            };
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var base = std.process.Environ.Map.init(a);
+    var host = try octoii.NativeShell.init(t.io, &base, tmp.dir, "local", "/bin/sh");
+    var slow: Slow = .{};
+    const result = try host.interface().exec(t.io, a, .{ .shell = "printf 'start\\n'; /bin/sleep 0.1; /usr/bin/yes abc | /usr/bin/head -n 60000; printf 'tail\\n'; exit 7" }, .{ .cwd = dir, .timeout_ms = 2500, .max_output_lines = 1 }, .{ .context = &slow, .emit = Slow.emit });
+    try t.expect(slow.seen and !slow.stalled);
+    try t.expectEqual(.exited, result.termination);
+    try t.expectEqual(7, result.exit_code.?);
+    try t.expectEqual(240011, result.total_bytes);
+    try t.expectEqualStrings("tail\n", result.output);
+    const all = try std.Io.Dir.cwd().readFileAlloc(t.io, result.full_output_path.?, a, .limited(300000));
+    try t.expectEqual(result.total_bytes, all.len);
+    const failed = try host.interface().exec(t.io, a, .{ .shell = "printf 'first\\nlast\\n'" }, .{ .cwd = dir, .max_output_lines = 1, .max_file_bytes = 3 }, null);
+    try t.expectEqualStrings("last\n", failed.output);
+    try t.expectEqualStrings("OutputFileLimit", failed.output_error.?);
+    try t.expect(failed.saved == null and failed.full_output_path == null and failed.exit_code == 0);
+}
+
+test "a failed script transcript preserves the preview, images and Store without replay" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    for ([_]bool{ false, true }) |hook| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const id = octoii.ThreadId.init(95, 1);
+        var disk = try octoii.DiskStore.open(t.io, tmp.dir, id);
+        defer disk.deinit();
+        const store = octoii.Store.init(&disk);
+        const opts: octoii.ThreadOptions = .{ .id = id, .model = try octoii.ModelRef.parse("demo/one"), .durable = true, .code_mode = true, .hooks = .{ .after_tool_call = hook }, .output_directory = try disk.outputDirectory(a) };
+        var th = try octoii.Thread.init(t.allocator, opts);
+        defer th.deinit();
+        const req = (try flushScript(&th, store, a, try th.step(start_input)))[4].effect.model;
+        const begin = try sendCalls(&th, req.ticket, &.{try scriptBlock(a, "store('count',(load('count')||0)+1); image('data:image/png;base64," ++ tiny_png ++ "'); text('HEAD'+'x'.repeat(80000)+'TAIL')")});
+        const parent = try th.step(.{ .committed = try store.commit(a, begin[0].effect.commit) });
+        const original = parent[parent.len - 1].effect.commit;
+        try t.expectEqual(2, original.attachments.len);
+        try disk.dir.deleteDir(t.io, "outputs");
+        try disk.dir.writeFile(t.io, .{ .sub_path = "outputs", .data = "unavailable" });
+        try t.expectError(error.OutputUnavailable, store.commit(a, original));
+        const retry = (try th.step(.{ .commit_failed = .{ .ticket = original.ticket, .kind = .output_unavailable } }))[0].effect.commit;
+        try t.expectEqual(try original.ticket.retry(), retry.ticket);
+        try t.expectEqual(1, retry.attachments.len);
+        try t.expectEqual(.image, retry.attachments[0].kind);
+        try t.expectEqual(0, (try th.step(.{ .committed = original.receipt() })).len);
+        disk.interrupt = .after_rename;
+        try t.expectError(error.OutcomeUnknown, store.commit(a, retry));
+        const verify = (try th.step(.{ .commit_failed = .{ .ticket = retry.ticket, .kind = .unknown } }))[0].effect.load;
+        var done = try th.step(.{ .loaded = try store.load(a, verify) });
+        if (hook) {
+            const h = done[done.len - 1].effect.hook;
+            try t.expect(!h.result.?.details.?.object.contains("blob"));
+            done = try flushScript(&th, store, a, try th.step(.{ .transformed = .{ .timestamp = 42, .ticket = h.call.ticket, .patch = .{} } }));
+        }
+        const result = done[done.len - 1].effect.model.items[2].tool_result;
+        try t.expectEqual(.completed, result.status);
+        try t.expectEqualStrings("output_unavailable", result.diagnostics[0].code.?);
+        try t.expectEqualStrings("{\"count\":1}", th.code_store);
+        try t.expect(!result.details.?.object.contains("fullOutputPath"));
+        try t.expect(std.mem.startsWith(u8, result.content[1].text.text, "HEAD"));
+        try t.expect(std.mem.find(u8, result.content[2].text.text, "Could not save") != null);
+        try t.expect(std.mem.endsWith(u8, result.content[3].text.text, "TAIL"));
+        try t.expectEqual(68, (try disk.readAttachment(a, .image, result.content[0].image.blob)).len);
+        var fresh = try octoii.Thread.init(t.allocator, opts);
+        defer fresh.deinit();
+        const replay = try flushScript(&fresh, store, a, try recover(&fresh, store, a));
+        try t.expectEqualStrings("output_unavailable", replay[replay.len - 1].effect.model.items[2].tool_result.diagnostics[0].code.?);
+    }
+}
+
+test "native script hooks pair the parent and child and deliver the patched program value" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    const Host = struct {
+        parent: ?octoii.Ticket = null,
+        child: ?octoii.Ticket = null,
+        calls: usize = 0,
+        phases: usize = 0,
+
+        fn before(ctx: *anyopaque, _: std.Io, _: std.mem.Allocator, h: octoii.Hook) !octoii.HookAction {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (h.parent) |parent| {
+                if (self.parent == null or parent != self.parent.?.id) return error.InvalidParent;
+                self.child = h.call.ticket;
+            } else self.parent = h.call.ticket;
+            self.phases += 1;
+            return .{ .proceed = null };
+        }
+
+        fn call(ctx: *anyopaque, _: std.Io, _: std.mem.Allocator, invocation: octoii.Invocation, _: u64) !octoii.ToolResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try t.expectEqual(self.child.?, invocation.ticket);
+            self.calls += 1;
+            return childReply(invocation.ticket, 41).tool_result;
+        }
+
+        fn after(ctx: *anyopaque, _: std.Io, _: std.mem.Allocator, h: octoii.Hook) !octoii.ToolResultPatch {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.phases += 1;
+            if (h.parent) |parent| {
+                if (parent != self.parent.?.id or !std.meta.eql(h.call.ticket, self.child.?)) return error.InvalidChild;
+                return .{ .structured_output = .{ .integer = 42 } };
+            }
+            if (!std.meta.eql(h.call.ticket, self.parent.?)) return error.InvalidParent;
+            if (!std.mem.eql(u8, h.result.?.content[0].text.text, "42")) return error.InvalidValue;
+            return .{ .output = &.{.{ .text = .{ .text = "complete" } }} };
+        }
+
+        fn answer(_: *anyopaque, _: std.mem.Allocator, req: octoii.ModelRequest, _: ?octoii.TextObserver) !octoii.ModelResponse {
+            try t.expectEqualStrings("complete", req.items[2].tool_result.content[0].text.text);
+            return .{ .content = &.{.{ .text = .{ .text = "done" } }} };
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: FixtureStore = .{ .owner = a };
+    var host: Host = .{};
+    var driver: octoii.NativeDriver = .{
+        .io = t.io,
+        .gpa = t.allocator,
+        .store = octoii.Store.init(&fixture),
+        .external = .{ .context = &host, .call = Host.call },
+        .hooks = .{ .context = &host, .before = Host.before, .after = Host.after },
+        .model = .{ .id = "demo", .context = &host, .generate_fn = Host.answer },
+    };
+    var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(11, 22), .model = try octoii.ModelRef.parse("demo/test"), .external_tools = &.{api}, .hooks = .{ .before_tool_call = true, .after_tool_call = true } });
+    defer th.deinit();
+    const req = (try th.step(start_input))[4].effect.model;
+    try driver.drive(&th, try sendCalls(&th, req.ticket, &.{try scriptBlock(a,
+        \\return await tools["my-api"]["issue.get"]({})
+    )}), null);
+    try t.expectEqual(1, host.calls);
+    try t.expectEqual(4, host.phases);
+    try t.expectEqual(.idle, th.status());
+}

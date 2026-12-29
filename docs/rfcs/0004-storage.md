@@ -192,6 +192,8 @@ Position.offset 包含末尾 LF。换段后偏移从新文件起点计算。Posi
 
 原生 JSON 实现中，并行只读批次使用 execution.reads，不能同时存在单项 tool 或 retryAt。slots 只保存已接纳的声明前缀，最多 32 项，open 保存未完成调用的阶段与 Ticket，done 只保存最终消息投影。未接纳的参数直接取自 AssistantMessage。恢复时核对槽位顺序、调用身份、绑定、取消标志和最多 8 个未完成项。已提交结果不重读，等待钩子的请求保持原身份。整个批次完成时按声明顺序一次写入结果并清空槽位。
 
+仅在确认尚未发布且可选的 execute 全文附件保存失败时，宿主可回送 `commit_failed.kind = output_unavailable`。保留首尾预览、真实状态、必要图片和脚本 Store，移除未保存的路径与摘要引用，追加同名警告。按新字节重新计算偏移并用新 Ticket 提交，不重跑脚本。未知结果先核实，数据损坏、必需附件失败不得按此降级。
+
 模型退避复用 model Execution，不增加 Entry 类型。决定重试时提交下一次 attempt、已扣减的剩余次数和 retryAt（宿主注入时间计算的 Unix 毫秒时间戳）。提交确认后才发布 retry_start 和 timer。对话与轮内摘要恢复时有 retryAt 表示仍在等待，只等剩余时间，到期直接继续，不重复扣减。收到匹配的 Input.wake 后先提交清除 retryAt 的请求快照，再派发 model。迟到、重复或取消后的唤醒不得触发请求。
 
 进行中的摘要在 execution.summary 保存模型、来源、选项、contextWindow、images、retryPolicy、retryAt 和 invalidated。即使首块因超限缩小，firstId 仍关联第一次请求。恢复有效的轮内压缩时按原绑定校验来源和能力，沿用已确认的分块与退避预算。恢复时提供的新偏好用于后续请求。

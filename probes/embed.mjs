@@ -151,7 +151,7 @@ async function run(host, mode, durable, change, expected) {
   const trace = [], calls = [];
   let file = original, now = 1, request = prompt, hooks = 0, recovered, model = 0, ended = 0;
   let state, position = null, history = "", log, store;
-  let restoring, restoreMs, uncertain;
+  let restoring, restoreMs, uncertain, parent;
   const loseReceipt = durable && change.startsWith("size=");
   let verified = false;
   for (let round = 0; round < 100; round++) {
@@ -227,6 +227,12 @@ async function run(host, mode, durable, change, expected) {
       }
       case "hook": {
         const { name, ticket: t } = action.call;
+        assert.equal(action.phase, action.result ? "after" : "before");
+        if (name === "execute") {
+          if (!action.result) parent = t.id;
+          assert.equal(parent, t.id);
+        }
+        assert.equal(action.parent, mode === "script" && name !== "execute" ? parent : undefined);
         if (action.result) {
           request = { type: "transformed", ticket: t, timestamp, patch: {} };
           break;
@@ -274,6 +280,41 @@ async function run(host, mode, durable, change, expected) {
   return { trace, file, calls, restoreMs };
 }
 
+async function environment(host) {
+  await host.send(encode({ options: { id, model: "demo/one" } }));
+  const step = input => host.send(encode({ input }));
+  const change = { type: "replace_env", env: { id: "mem", cwd: "/new", writable: true } };
+  const begin = async () => (await step(change)).outputs[0].effect;
+  const found = ({ ticket, binding }) => step({ type: "discovered", timestamp: 2, ticket, binding,
+    result: { type: "found", instructions: [{ path: "/new/AGENTS.md", content: "New guidance" }] } });
+  const stale = await begin();
+  assert.equal(stale.type, "discover");
+  assert.deepEqual(await step(prompt), { error: 4 });
+  await step({ type: "cancel_env_change", ticket: stale.ticket });
+  const active = await begin();
+  assert.notDeepEqual(stale.ticket, active.ticket);
+  assert.deepEqual((await found(stale)).outputs, []);
+  assert.deepEqual(await step(prompt), { error: 4 });
+  assert.deepEqual((await found(active)).outputs, []);
+  const first = await step(prompt);
+  const request = first.outputs.at(-1).effect;
+  assert.equal(request.type, "model");
+  assert(request.instructions.includes("New guidance"));
+  assert(request.tools.some(tool => tool.name === "write"));
+  const remove = { type: "replace_env", env: null };
+  assert.deepEqual(await step(remove), { error: 4 });
+  await step({ type: "model_event", timestamp: 3, ticket: request.ticket,
+    data: { type: "finished", content: [text("Done.")] } });
+  assert.deepEqual((await step(remove)).outputs, []);
+  const second = await step({ ...prompt, requestId: "two", timestamp: 4 });
+  const next = second.outputs.at(-1).effect;
+  assert.equal(next.type, "model");
+  assert(!next.instructions.includes("New guidance"));
+  assert.equal(next.tools?.length ?? 0, 0);
+  await host.send("");
+  return [first, second];
+}
+
 async function bounds(host) {
   await host.send(encode({ options: { id, model: "demo/one", codeMode: true } }));
   assert.deepEqual(await host.send(encode({ storage: 9, input: prompt })), { error: 2 });
@@ -302,6 +343,7 @@ const [native, c, wasm] = process.argv.slice(2);
 const hosts = [subprocess(native, true), subprocess(c, false), await reactor(wasm)];
 try {
   assert.deepEqual(await bounds(hosts[1]), await bounds(hosts[2]));
+  assert.deepEqual(await environment(hosts[1]), await environment(hosts[2]));
   const times = [];
   const tasks = [["chat", false, original, original]];
   for (const mode of ["direct", "script"]) {

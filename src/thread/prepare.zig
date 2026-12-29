@@ -2,6 +2,7 @@
 //! Build the entire transition before releasing the old window.
 const std = @import("std");
 const ids = @import("../ids.zig");
+const environment = @import("environment.zig");
 const storage = @import("../storage.zig");
 const projection = @import("../context.zig");
 const discovery = @import("../env/discovery.zig");
@@ -46,13 +47,7 @@ pub fn advance(th: anytype, a: Allocator, seq: *ids.IdSequence, change: *Change,
     } else {
         const first = replacing or !th.baseline;
         const system = if (action == .discovered) try projection.System.initial(a, th.env.?, th.catalog, action.discovered) else if (first) projection.System{ .codemode = th.catalog.code_prompt } else th.system;
-        const sections = try system.delta(a, th.system, first);
-        if (first or sections.len != 0) {
-            const declaration: msg.Message = .{ .system = .{
-                .content = if (first) th.instructions else null,
-                .sections = sections,
-                .tools_added = if (first) th.catalog.definitions else &.{},
-            } };
+        if (try environment.declaration(th, a, system, first)) |declaration| {
             _ = try wire.encodedSize(declaration);
             try entries.append(a, .{ .id = try seq.take(ids.EntryId), .timestamp = change.timestamp, .turn = null, .data = .{ .message = declaration } });
             change.system = system;

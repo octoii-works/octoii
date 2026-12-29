@@ -186,3 +186,23 @@ pub fn marker(a: A, path: ?Text, unavailable: Text) !Text {
     if (path) |p| return std.fmt.allocPrint(a, "\n[Output omitted. Full output: {s}]\n", .{p});
     return std.fmt.allocPrint(a, "\n[Output omitted. {s}]\n", .{unavailable});
 }
+
+/// The host definitively failed to publish the optional Code Mode transcript.
+/// Replace only its generated marker. Preserve user text and nested shell logs.
+pub fn withoutTranscript(a: A, original: msg.ToolResultMessage, digest: [32]u8) !?msg.ToolResultMessage {
+    const ref = try managed(original) orelse return null;
+    if (ref.file.kind != .output or !std.meta.eql(ref.file.digest, digest)) return null;
+    var result = original;
+    var details = try @import("../tools.zig").cloneJson(a, original.details.?);
+    const index = try number(details.object.get("markerIndex") orelse return error.InvalidOutput);
+    const content = try a.dupe(msg.Content, original.content);
+    if (index >= content.len or content[@intCast(index)] != .text) return error.InvalidOutput;
+    const block = &content[@intCast(index)].text;
+    if (!eq(u8, block.text, try marker(a, ref.path, "No file path available."))) return error.InvalidOutput;
+    block.text = try marker(a, null, "Could not save full output.");
+    for ([_]Text{ "fullOutputPath", "blob", "expiresAt", "markerIndex" }) |key| _ = details.object.orderedRemove(key);
+    result.content = content;
+    result.details = details;
+    result.diagnostics = try std.mem.concat(a, msg.Diagnostic, &.{ original.diagnostics, &.{.{ .severity = .warn, .code = "output_unavailable", .message = "Could not save full output." }} });
+    return result;
+}

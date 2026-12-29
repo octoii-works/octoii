@@ -6,6 +6,17 @@ const sh = @import("../env/shell.zig");
 const Capture = @import("../env/output.zig").Capture;
 const os = @import("builtin").os.tag;
 
+// Best-effort progress is independent of capture. Never wait for queue
+// space while the child may be blocked writing to either pipe.
+fn forward(queue: *Io.Queue(u8), stop: *const Io.Event, io: Io, sink: sh.Progress) void {
+    var buffer: [4096]u8 = undefined;
+    while (true) {
+        const n = queue.get(io, &buffer, 1) catch return;
+        if (stop.isSet()) return;
+        sink.emit(sink.context, buffer[0..n]);
+    }
+}
+
 pub const NativeShell = struct {
     base: *const std.process.Environ.Map,
     log_dir: Io.Dir,
@@ -73,6 +84,15 @@ pub const NativeShell = struct {
         capture.keep_inline = false;
         capture.byte_limit = @min(options.max_output_bytes, 50 * 1024);
         capture.line_limit = @min(options.max_output_lines, 2000);
+        var bytes_pending: [8192]u8 = undefined;
+        var updates = Io.Queue(u8).init(&bytes_pending);
+        var stop_updates: Io.Event = .unset;
+        var reporter = if (progress) |sink| io.concurrent(forward, .{ &updates, &stop_updates, io, sink }) catch null else null;
+        defer if (reporter) |*future| {
+            stop_updates.set(io);
+            updates.close(io);
+            future.cancel(io);
+        };
         const start = Io.Clock.Timestamp.now(io, .awake);
         var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = &env, .cwd = .{ .path = options.cwd }, .pgid = 0, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
         const pid = child.id.?;
@@ -138,7 +158,9 @@ pub const NativeShell = struct {
                 const pipe = reader.reader(i);
                 const bytes = pipe.buffered();
                 try capture.push(io, bytes);
-                if (progress) |sink| if (bytes.len > 0) sink.emit(sink.context, bytes);
+                if (reporter != null and bytes.len > 0) {
+                    _ = updates.putUncancelable(io, bytes, 0) catch 0;
+                }
                 pipe.tossBuffered();
             }
         }

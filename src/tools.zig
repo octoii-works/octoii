@@ -115,15 +115,20 @@ fn structured(a: Allocator, data: anytype) !Json {
 
 /// Run outside Thread.step. All result buffers belong to the operation arena.
 pub fn execute(e: env.ExecutionEnv, io: Io, a: Allocator, call: Invocation, timestamp: u64) !ToolResult {
+    return executeWithProgress(e, io, a, call, timestamp, null);
+}
+
+const ProgressSink = @import("env/shell.zig").Progress;
+pub fn executeWithProgress(e: env.ExecutionEnv, io: Io, a: Allocator, call: Invocation, timestamp: u64, sink: ?ProgressSink) !ToolResult {
     var result = ToolResult{ .ticket = call.ticket, .timestamp = timestamp, .status = .completed, .output = &.{} };
-    run(e, io, a, call, &result) catch |err| switch (err) {
+    run(e, io, a, call, &result, sink) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => return err,
         else => try failure(a, &result, @errorName(err)),
     };
     return result;
 }
 
-fn run(e: env.ExecutionEnv, io: Io, a: Allocator, call: Invocation, r: *ToolResult) !void {
+fn run(e: env.ExecutionEnv, io: Io, a: Allocator, call: Invocation, r: *ToolResult, sink: ?ProgressSink) !void {
     const args = try decode(a, call.name, call.arguments);
     const kind = std.meta.activeTag(args);
     if (!kind.available(e)) return error.Unavailable;
@@ -179,25 +184,26 @@ fn run(e: env.ExecutionEnv, io: Io, a: Allocator, call: Invocation, r: *ToolResu
             r.structured_output = try std.json.parseFromSliceLeaky(Json, a, data, .{});
         },
         .shell => |cmd| {
-            const result = try e.shell.?.exec(io, a, .{ .shell = cmd.command }, .{ .cwd = try e.resolve(a, cmd.cwd orelse "."), .timeout_ms = cmd.timeout }, null);
+            const result = try e.shell.?.exec(io, a, .{ .shell = cmd.command }, .{ .cwd = try e.resolve(a, cmd.cwd orelse "."), .timeout_ms = cmd.timeout }, sink);
             r.status = switch (result.termination) {
                 .exited => if (result.exit_code == 0) .completed else .failed,
                 .cancelled => .cancelled,
                 else => .failed,
             };
-            const status = try std.fmt.allocPrint(a, "{s}\n[{s}, exit={?d}]{s}{s}", .{ result.output, @tagName(result.termination), result.exit_code, if (result.full_output_path != null) " " else "", result.full_output_path orelse "" });
+            const path = if (result.output_error == null) result.full_output_path else null;
+            const status = try std.fmt.allocPrint(a, "{s}\n[{s}, exit={?d}]{s}{s}", .{ result.output, @tagName(result.termination), result.exit_code, if (path != null) " " else if (result.output_error != null) " Full output unavailable." else "", path orelse "" });
             r.output = try content(a, status);
-            var value = try structured(a, .{ .output = result.output, .truncated = result.truncated, .fullOutputPath = result.full_output_path });
+            var value = try structured(a, .{ .output = result.output, .truncated = result.truncated, .fullOutputPath = path });
             try value.object.put(a, "exitCode", if (result.exit_code) |n| .{ .integer = n } else .null);
             r.structured_output = value;
             r.details = try structured(a, .{ .durationMs = result.duration_ms, .totalBytes = result.total_bytes, .totalLines = result.total_lines, .signal = result.signal, .termination = result.termination });
-            if (result.saved) |file| {
+            if (result.output_error == null) if (result.saved) |file| {
                 const details = &r.details.?.object;
                 try details.put(a, "shellId", .{ .string = try a.dupe(u8, &std.fmt.bytesToHex(file.id, .lower)) });
                 try details.put(a, "blob", .{ .string = try a.dupe(u8, &std.fmt.bytesToHex(file.digest, .lower)) });
                 try details.put(a, "fullOutputPath", .{ .string = result.full_output_path orelse return error.InvalidOutput });
-            }
-            if (result.output_error) |err| r.diagnostics = try a.dupe(msg.Diagnostic, &.{.{ .severity = .warn, .message = err }});
+            };
+            if (result.output_error) |err| r.diagnostics = try a.dupe(msg.Diagnostic, &.{.{ .severity = .warn, .code = "output_unavailable", .message = err }});
         },
     }
 }
@@ -214,7 +220,13 @@ pub const ToolResultPatch = struct {
 };
 /// An empty patch approves the result. Null reports a failed transformation.
 pub const Transformed = struct { ticket: ids.Ticket, timestamp: u64, patch: ?ToolResultPatch };
-pub const Hook = struct { call: Invocation, result: ?msg.ToolResultMessage = null, structured_output: ?Json = null };
+pub const Hook = struct {
+    phase: enum { before, after },
+    parent: ?ids.CallId = null,
+    call: Invocation,
+    result: ?msg.ToolResultMessage = null,
+    structured_output: ?Json = null,
+};
 /// Only the admitted prefix occupies slots. Finished slots hold the final
 /// projection instead of a second copy of the invocation and host result.
 pub const Reads = struct {
@@ -246,6 +258,20 @@ pub const Frame = struct {
     replay: Replay,
     result: ?msg.ToolResultMessage = null,
     structured_output: ?Json = null,
+
+    pub fn hook(self: Frame, parent: ?ids.CallId) Hook {
+        return .{
+            .phase = switch (self.stage) {
+                .before => .before,
+                .after => .after,
+                else => unreachable,
+            },
+            .parent = parent,
+            .call = self.invocation(),
+            .result = self.result,
+            .structured_output = self.structured_output,
+        };
+    }
 
     pub fn invocation(self: Frame) Invocation {
         return .{ .ticket = self.ticket, .name = self.name, .arguments = self.arguments };

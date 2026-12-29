@@ -21,7 +21,7 @@ pub fn now(io: Io) u64 {
 
 const Job = struct {
     arena: Arena,
-    action: union(enum) { tool: tools.Invocation, discover: discovery.Request },
+    action: union(enum) { tool: tools.Invocation, discover: discovery.Request, hook: tools.Hook },
     cancelled: bool = false,
 
     fn init(gpa: A, effect: @import("../effect.zig").Effect) !Job {
@@ -29,6 +29,10 @@ const Job = struct {
         errdefer arena.deinit();
         const a = arena.allocator();
         switch (effect) {
+            .hook => |hook| {
+                const owned = try snapshot(a, hook);
+                return .{ .arena = arena, .action = .{ .hook = owned } };
+            },
             .tool => |call| {
                 const owned = tools.Invocation{ .name = try a.dupe(u8, call.name), .ticket = call.ticket, .arguments = try tools.cloneJson(a, call.arguments) };
                 return .{ .arena = arena, .action = .{ .tool = owned } };
@@ -55,6 +59,36 @@ pub const Observer = struct {
     event: *const fn (*anyopaque, Event) anyerror!void,
 };
 
+/// Handlers run outside Thread.step. Borrow arguments only during the call.
+/// Use the supplied arena for any replacement fields.
+pub const HookHandlers = struct {
+    context: *anyopaque,
+    before: ?*const fn (*anyopaque, Io, A, tools.Hook) anyerror!tools.HookAction = null,
+    after: ?*const fn (*anyopaque, Io, A, tools.Hook) anyerror!tools.ToolResultPatch = null,
+
+    fn resolve(self: HookHandlers, io: Io, a: A, hook: tools.Hook) !Input {
+        const ticket = hook.call.ticket;
+        switch (hook.phase) {
+            .before => {
+                const handler = self.before orelse return error.MissingHookHandler;
+                const action = handler(self.context, io, a, hook) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => tools.HookAction{ .failed = "Before-tool handler failed." },
+                };
+                return .{ .hook_resolved = .{ .ticket = ticket, .timestamp = now(io), .action = action } };
+            },
+            .after => {
+                const handler = self.after orelse return error.MissingHookHandler;
+                const patch = handler(self.context, io, a, hook) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => null,
+                };
+                return .{ .transformed = .{ .ticket = ticket, .timestamp = now(io), .patch = patch } };
+            },
+        }
+    }
+};
+
 pub const External = struct {
     refresh: ?*const fn (*anyopaque) anyerror!void = null,
     context: *anyopaque,
@@ -74,6 +108,7 @@ pub const Controls = struct {
     context: *anyopaque,
     wait: *const fn (*anyopaque, *const Io.Event) anyerror!?Control,
     notice: *const fn (*anyopaque, Text) anyerror!void,
+    progress: ?*const fn (*anyopaque, Io, tools.Progress) void = null,
 };
 
 const Request = @import("../model/stream.zig").Request;
@@ -105,8 +140,30 @@ fn snapshot(a: A, value: anytype) !@TypeOf(value) {
     }
 }
 
+const ShellUpdates = struct {
+    ui: Controls,
+    io: Io,
+    ticket: ids.Ticket,
+
+    fn emit(ctx: *anyopaque, bytes: Text) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        // Only display a short printable line. Shell bytes may contain
+        // arbitrary control sequences and incomplete UTF-8 at either edge.
+        var buf: [128]u8 = undefined;
+        var n: usize = 0;
+        for (bytes[bytes.len -| buf.len..]) |c| {
+            if (c >= 32 and c < 127) {
+                buf[n] = c;
+                n += 1;
+            }
+        }
+        if (n != 0) self.ui.progress.?(self.ui.context, self.io, .{ .ticket = self.ticket, .output = buf[0..n] });
+    }
+};
+
 const Task = union(enum) {
     model: Request,
+    hook: tools.Hook,
     timer: @FieldType(@import("../effect.zig").Effect, "timer"),
     tool: struct { call: tools.Invocation, env: ?Env, builtin: bool },
 
@@ -114,6 +171,7 @@ const Task = union(enum) {
         const io = driver.io;
         defer if (done) |signal| signal.set(io);
         switch (task) {
+            .hook => |hook| return (driver.hooks orelse return error.MissingHookHandler).resolve(io, a, hook),
             .model => |req| {
                 const reply = try driver.generate(a, req);
                 return .{ .model_event = .{ .timestamp = now(io), .ticket = req.ticket, .data = .{ .finished = reply } } };
@@ -124,8 +182,13 @@ const Task = union(enum) {
                 return .{ .wake = .{ .timestamp = @max(timer.due_ms, now(io)), .ticket = timer.ticket } };
             },
             .tool => |t| {
+                var updates: ShellUpdates = undefined;
+                const sink: ?@import("../env/shell.zig").Progress = if (driver.controls != null and driver.controls.?.progress != null and std.mem.eql(u8, t.call.name, "shell")) blk: {
+                    updates = .{ .ui = driver.controls.?, .io = io, .ticket = t.call.ticket };
+                    break :blk .{ .context = &updates, .emit = ShellUpdates.emit };
+                } else null;
                 var result = if (t.builtin)
-                    try tools.execute(t.env orelse return error.MissingEnvironment, io, a, t.call, now(io))
+                    try tools.executeWithProgress(t.env orelse return error.MissingEnvironment, io, a, t.call, now(io), sink)
                 else if (driver.external) |ext|
                     try ext.call(ext.context, io, a, t.call, now(io))
                 else
@@ -143,7 +206,7 @@ fn revoke(jobs: *std.ArrayList(Job), ticket: ids.Ticket) void {
             job.cancelled = true;
             return;
         },
-        .discover => |q| if (std.meta.eql(ticket, q.ticket)) {
+        inline .discover, .hook => |q, tag| if (std.meta.eql(ticket, if (tag == .hook) q.call.ticket else q.ticket)) {
             job.arena.deinit();
             _ = jobs.orderedRemove(i);
             return;
@@ -241,6 +304,7 @@ pub const Driver = struct {
     models: ?Models = null,
     store: storage.Store,
     observer: ?Observer = null,
+    hooks: ?HookHandlers = null,
     external: ?External = null,
     disk: ?*@import("store.zig").DiskStore = null,
     last_failure: ?@import("../model.zig").ModelError = null,
@@ -274,6 +338,7 @@ pub const Driver = struct {
         } };
         const c = e.commit;
         return .{ .committed = self.store.commit(a, c) catch |err| switch (err) {
+            error.OutputUnavailable => return .{ .commit_failed = .{ .ticket = c.ticket, .kind = .output_unavailable } },
             error.OutcomeUnknown => return .{ .commit_failed = .{ .ticket = c.ticket, .kind = .unknown } },
             else => return err,
         } };
@@ -291,6 +356,19 @@ pub const Driver = struct {
             out = try th.step(try self.storageInput(arena.allocator(), e));
         }
         return out;
+    }
+
+    pub fn replaceEnv(self: *Driver, th: *kernel.Thread, next: ?Env) !void {
+        const out = try th.replaceEnv(next);
+        if (out.len == 0) return;
+        const q = out[0].effect.discover;
+        errdefer th.cancelEnvChange(q.ticket);
+        const env = next.?;
+        if ((try env.fs.stat(env.fs.context, self.io, env.cwd)).kind != .directory) return error.NotDir;
+        var arena = Arena.init(self.gpa);
+        defer arena.deinit();
+        const reply = try discovery.discover(env, self.io, arena.allocator(), q, now(self.io));
+        _ = try th.step(.{ .discovered = reply });
     }
 
     pub fn selectModel(self: *Driver, th: *kernel.Thread, selection: @FieldType(Input, "select_model")) !void {
@@ -454,7 +532,7 @@ pub const Driver = struct {
                         if (next != null) return error.UnexpectedEffect;
                         next = try self.storageInput(a, e);
                     },
-                    .tool, .discover => {
+                    .tool, .discover, .hook => {
                         if (jobs.items.len >= 16) return error.QueueFull;
                         jobs.appendAssumeCapacity(try Job.init(self.gpa, e));
                     },
@@ -463,7 +541,6 @@ pub const Driver = struct {
                         if (next != null or task != null) return error.UnexpectedEffect;
                         task = if (e == .timer) .{ .timer = e.timer } else .{ .model = if (self.controls != null or extra != null) try snapshot(a, e.model) else e.model };
                     },
-                    .hook => return error.HookUnsupported,
                 },
             };
             if (th.pending == null and th.currentTurn() != null and extra != null) {
@@ -485,6 +562,7 @@ pub const Driver = struct {
                 var job = jobs.orderedRemove(0);
                 defer job.arena.deinit();
                 switch (job.action) {
+                    .hook => |hook| out = try self.perform(th, a, .{ .hook = hook }, &jobs),
                     .discover => |q| out = try th.step(.{ .discovered = try discovery.discover(th.env orelse return error.MissingEnvironment, self.io, a, q, now(self.io)) }),
                     .tool => |call| {
                         if (job.cancelled) {

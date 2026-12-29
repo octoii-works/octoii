@@ -1,5 +1,19 @@
 # Octoii 验收审计
 
+## 第二轮宿主复验
+
+本轮在 `f2163d8f` 之后补齐宿主行为。原始矩阵保留当时的判定，以下证据按场景记录。
+
+| 场景 | 验证结果 |
+|---|---|
+| [直接调用](../probes/kernel.zig#L1718)与[脚本子调用](../probes/kernel.zig#L1943) | NativeDriver 在缺少处理器时保留待决请求，重启后前置改参、实际读取和后置转换各一次。转换报错时不交付原文。嵌套测试覆盖父子四次回调、一次外部派发、程序值与展示文本分别替换 |
+| [切换环境](../probes/kernel.zig#L1782) | 切换期间拒绝新任务，发现失败、取消和迟到结果均不替换原环境。从可写切为只读再移除，下一次模型请求更新指令、工具和脚本目录。恢复后可重新启用，切换本身不提交历史或偏好 |
+| [Shell 进度](../probes/kernel.zig#L1851) | 原生消费者阻塞时保留全部 240011 字节、末行和退出码 7。文件超限仍保留预览与退出状态，不返回路径。进度允许丢弃，宿主回调须配合取消。未覆盖第三方远端 Shell 的实现 |
+| [可选全文保存失败](../probes/kernel.zig#L1889) | 真实磁盘保存失败后，带钩子和不带钩子两条路径均保留首尾、图片和一次 Store 更新。替换提交丢确认后通过核实恢复。文件引用已撤回，未再次运行脚本 |
+| [嵌入协议](../probes/embed.mjs) | C 与 WASI 分别验证候选切换、撤销、旧 Ticket 和环境移除。11 条原生 Zig、C、WASI 轨迹核对阶段和父调用身份。两种 C 构建的 [43 项离线验收](../probes/acceptance.py) 输出一致 |
+
+macOS arm64 上 Debug 和 ReleaseSafe 各通过 216 项，WASI 通过 129 项，跳过 35 项。已验证原生 CLI、MCP 离线服务、81 项配置对照、十万行历史窗口恢复，以及 DeepSeek 的 responses、snapshot、completions、code、compact 五组真实请求。C 和 WASI 的驱动命令见[嵌入指南](EMBEDDING.md#switching-environments)。完整验收仍需补齐通用配置事务、公共模型流事件、跨段历史查询和跨平台实机等证据。
+
 ## 首轮修复复验
 
 原始[验收报告和证据链接](https://github.com/octoii-works/octoii/blob/50fa40861e66ff161828e618f010cd66a31a9f0c/docs/ACCEPTANCE.md)与[逐项矩阵](https://github.com/octoii-works/octoii/blob/50fa40861e66ff161828e618f010cd66a31a9f0c/docs/ACCEPTANCE-MATRIX.md)保留在审计提交中。以下复验覆盖本轮修复，尚未重新核验全部 259 项判据。

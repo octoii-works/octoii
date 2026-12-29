@@ -23,6 +23,8 @@ pub const ExecResult = struct {
     total_lines: u64,
     duration_ms: u64,
 };
+/// Native sinks run on a worker and may miss updates. Copy borrowed
+/// bytes before returning. Any waits must cooperate with std.Io cancellation.
 pub const Progress = struct {
     context: *anyopaque,
     emit: *const fn (*anyopaque, []const u8) void,

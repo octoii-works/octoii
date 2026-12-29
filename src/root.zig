@@ -78,6 +78,7 @@ pub const Shell = @import("env/shell.zig").Shell;
 pub const Invocation = @import("tools.zig").Invocation;
 pub const ToolResult = @import("tools.zig").ToolResult;
 pub const executeTool = @import("tools.zig").execute;
+pub const Hook = @import("tools.zig").Hook;
 pub const Hooks = @import("tools.zig").Hooks;
 pub const HookAction = @import("tools.zig").HookAction;
 pub const ToolResultPatch = @import("tools.zig").ToolResultPatch;

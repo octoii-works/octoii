@@ -114,6 +114,7 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
                         if ((open == null and !truncated) or declared != paired or baseline == (m.system.content != null)) return error.Corrupt;
                         if (!baseline and inherited) first_owned = thread.entries.items.len;
                         if (m.system.content) |instructions| if (!std.mem.eql(u8, instructions, thread.instructions)) return error.BindingMismatch;
+                        thread.declared.apply(m.system);
                         try thread.system.restore(arena.allocator(), thread.instructions, m.system.sections);
                         baseline = true;
                     } else {

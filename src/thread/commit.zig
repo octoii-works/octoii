@@ -138,3 +138,64 @@ pub fn accumulate(prior: model.UsageTotals, entries: []const storage.Entry) !mod
     };
     return total;
 }
+
+/// Only valid before publication. Rebuild the proposal from the completed
+/// result, without entering the VM or repeating any external operation.
+pub fn dropTranscript(th: anytype, pending: *Pending) !void {
+    const a = pending.payload.allocator();
+    const scratch = pending.scratch.allocator();
+    var change = pending.change;
+    var state = pending.state;
+    var files: std.ArrayList(storage.Attachment) = .empty;
+    var digest: ?[32]u8 = null;
+    for (change.attachments) |file| {
+        if (file.kind == .output) {
+            if (digest != null) return error.InvalidOutput;
+            digest = file.digest;
+        } else try files.append(a, file);
+    }
+    const target = digest orelse return error.InvalidOutput;
+    const rows = try a.dupe(storage.Entry, change.entries);
+    const items = try scratch.dupe(msg.Message, change.items);
+    var replaced = false;
+    for (rows) |*row| {
+        if (row.data != .message or row.data.message != .tool_result) continue;
+        const result = try storage.outputs.withoutTranscript(a, row.data.message.tool_result, target) orelse continue;
+        row.data.message.tool_result = result;
+        for (items) |*item| {
+            if (item.* == .tool_result and item.tool_result.call_id == result.call_id) item.tool_result = result;
+        }
+        replaced = true;
+    }
+    if (change.tool) |*frame| if (frame.result) |original| {
+        if (try storage.outputs.withoutTranscript(a, original, target)) |result| {
+            frame.result = result;
+            state.execution.?.tool.?.result = result;
+            replaced = true;
+        }
+    };
+    if (!replaced) return error.InvalidOutput;
+    change.entries = rows;
+    change.items = items;
+    change.attachments = files.items;
+    state.position = try th.position.advance(rows);
+    var offset: u64 = if (state.position.segment == th.position.segment) th.position.offset else 0;
+    for (rows) |*row| {
+        row.location = .{ .segment = state.position.segment, .offset = offset };
+        offset += try row.lineSize();
+    }
+    if (change.summary) |*job| {
+        const schedule = @import("schedule.zig");
+        job.from = try schedule.boundary(th, rows, job.count, th.context.items.len + items.len);
+        state.summary = job.*;
+        change.chunk_items = try schedule.chunkItems(th, a, job.*, items);
+    }
+    var proposal = try encode(scratch, th.position, state, try pending.commit.ticket.retry(), rows);
+    if (proposal.history.len > storage.codec.max_history - th.history_bytes) return error.HistoryLimit;
+    proposal.attachments = files.items;
+    proposal.execution_log = pending.commit.execution_log;
+    proposal.code_store = pending.commit.code_store;
+    pending.commit = proposal;
+    pending.state = state;
+    pending.change = change;
+}

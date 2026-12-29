@@ -20,6 +20,7 @@ class Host:
         self.clock = 0
         self.hold_discovery = False
         self.lose_receipt = False
+        self.reject_output = False
         self.history = ""
         self.state = None
         self.send(options=self.options)
@@ -60,6 +61,10 @@ class Host:
                 item = dict(type="discovered", timestamp=self.clock, binding=action["binding"],
                             ticket=action["ticket"], result={"type": "found"})
             else:
+                if self.reject_output and any(f["kind"] == "output" for f in action["attachments"]):
+                    self.reject_output = False
+                    item = dict(type="commit_failed", ticket=action["ticket"], kind="output_unavailable")
+                    continue
                 assert action["position"]["segment"] == 1
                 assert action.get("expected") == (self.state and json.loads(self.state)["position"])
                 self.history += action["history"]
@@ -410,6 +415,7 @@ def check(program):
     h = Host(program, env=env, hooks={"beforeToolCall": True, "afterToolCall": True})
     try:
         before = find(h.finish(h.start(), content=[call("read", path="a", limit="42")]), "hook")
+        assert before["phase"] == "before" and "parent" not in before
         ticket = before["call"]["ticket"]
         decision = {"ticket": ticket, "action": {"type": "proceed", "value": {"path": "a", "limit": 42}}}
         tool = find(h.step("hook_resolved", **decision), "tool")
@@ -466,6 +472,20 @@ def check(program):
     finally:
         h.close()
 
+    h = Host(program, codeMode=True, outputDirectory="/fixture")
+    try:
+        h.reject_output = True
+        script = "text('HEAD'+'x'.repeat(60000)+'TAIL')"
+        rows = h.finish(h.start(), content=[call("execute", code=script)])
+        result_message = find(rows, "model")["items"][-1]
+        head, marker, tail = result_message["content"]
+        record("failed-output-attachment", not h.reject_output and result_message["status"] == "completed"
+               and head["text"].startswith("HEAD") and tail["text"].endswith("TAIL")
+               and "Could not save" in marker["text"] and "/fixture/" not in h.history
+               and result_message["diagnostics"][0]["code"] == "output_unavailable", marker["text"])
+    finally:
+        h.close()
+
     for action in ("cancel", "fail"):
         h = Host(program, externalTools=external, hooks={"afterToolCall": True})
         try:
@@ -473,7 +493,8 @@ def check(program):
             turn = json.loads(h.state)["execution"]["turn"]
             js = "try {return await tools.demo.find({})} catch(e) {return 'caught'}"
             ticket = find(h.finish(model, content=[call("execute", code=js)]), "tool")["ticket"]
-            find(h.step("tool_result", ticket=ticket, **raw), "hook")
+            child = find(h.step("tool_result", ticket=ticket, **raw), "hook")
+            assert child["phase"] == "after" and child["parent"] != ticket["id"]
             if action == "cancel":
                 rows = h.step("cancel", turn=turn)
                 assert find(rows, "cancel")["id"] == ticket["id"]
@@ -481,6 +502,7 @@ def check(program):
                 record("nested-cancel", "RAW_FIXTURE" not in json.dumps(h.start("next")), ticket)
             else:
                 parent = find(h.step("transformed", ticket=ticket, patch=None), "hook")
+                assert parent["call"]["ticket"]["id"] == child["parent"] and "parent" not in parent
                 rows = h.step("transformed", ticket=parent["call"]["ticket"], patch={})
                 content = find(rows, "model")["items"][-1]["content"]
                 record("nested-failed-transform", content == [text("caught")] and
