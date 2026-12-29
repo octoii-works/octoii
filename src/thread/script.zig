@@ -190,7 +190,16 @@ pub fn advance(th: anytype, a: Allocator, seq: *ids.IdSequence, parent: *Frame, 
     };
     const state = &parent.script.?;
     if (action == .recover and !action.recover) return .{ .result = try dispatch.diagnostic(a, parent.*, .interrupted, "binding_mismatch", "The original script bindings are unavailable.") };
-    if (action == .recover and !parent.cancelling and !state.stopping and state.slots.len != 0 and !try matchesReplay(th, parent.*)) {
+    // Cancellation stops the VM. Only the parent result can report an
+    // unresolved child effect once the execution log is retired.
+    if (action == .recover and parent.cancelling) {
+        for (state.slots) |slot| {
+            if (slot.frame.stage == .running and slot.frame.replay == .unsafe)
+                return .{ .result = try dispatch.diagnostic(a, parent.*, .interrupted, "interrupted", "Script interrupted. A tool may have taken effect.") };
+        }
+        return .{ .result = try dispatch.diagnostic(a, parent.*, .cancelled, "cancelled", "Script cancelled.") };
+    }
+    if (action == .recover and !state.stopping and state.slots.len != 0 and !try matchesReplay(th, parent.*)) {
         return .{ .result = try dispatch.diagnostic(a, parent.*, .interrupted, "replay_conflict", "The pending calls do not match the confirmed script prefix.") };
     }
     const ticket: ?ids.Ticket = switch (action) {

@@ -146,6 +146,13 @@ if len(sys.argv) > 1 and sys.argv[1] == "--mcp":
                 response = json.loads(sys.stdin.readline())
                 assert response == {"jsonrpc": "2.0", "id": "root",
                                     "result": {"roots": [{"uri": Path.cwd().as_uri()}]}}
+        if "--hold-result" in sys.argv and body.get("method") == "tools/call":
+            with Path("effect-count").open("a") as log:
+                print("mcp", file=log)
+            deadline = time.monotonic() + 20
+            while not Path("effect-release").exists():
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
         if "--disconnect" in sys.argv and body.get("method") == "tools/call":
             number = body["params"]["arguments"]["id"]
             with Path("sent").open("a") as log:
@@ -1276,6 +1283,56 @@ def live_input():
         os.close(master)
 
 
+def crash_during_tool():
+    """Kill the real print-mode client after the effect, before its receipt."""
+    marker = workspace / "effect-count"
+    release = workspace / "effect-release"
+    (settings / "mcp.json").write_text(json.dumps({"mcpServers": {
+        "demo": {"command": sys.executable, "args": [str(Path(__file__).resolve()), "--mcp", "--hold-result"]},
+    }}))
+    for name, action in (
+        ("shell", call("shell", command="echo shell >> effect-count; "
+                       "for i in 1 2 3 4 5 6 7 8 9 10; do test -f effect-release && break; sleep 1; done")),
+        ("mcp", call("execute", code="try {return await tools.demo['issue.get']({id:17})} "
+                                    "catch(e) {return e.code}")),
+    ):
+        marker.unlink(missing_ok=True)
+        release.unlink(missing_ok=True)
+        previous = set((settings / "threads").iterdir())
+        before = len(requests)
+        answers.append(action)
+        proc = subprocess.Popen([binary, "-p", "--json", "--shell", "record " + name],
+                                env=env, cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 15
+            while not marker.exists() or not marker.stat().st_size:
+                assert proc.poll() is None and time.monotonic() < deadline, name
+                time.sleep(0.02)
+            proc.kill()
+            proc.wait(timeout=5)
+        finally:
+            release.touch()
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=15)
+        thread, = [p for p in (set((settings / "threads").iterdir()) - previous) if (p / "state.json").exists()]
+        state = json.loads((thread / "state.json").read_text())
+        tool = state["execution"]["tool"]
+        if name == "mcp":
+            tool = tool["script"]["slots"][0]["frame"]
+        assert tool["stage"] == "running" and tool["replay"] == "unsafe"
+        assert not answers and len(requests) == before + 1
+        answers.append("recovered")
+        done = run("-p", "--json", "--shell", "-r", thread.name)
+        assert done["text"] == "recovered" and done["turnId"] == state["execution"]["turn"]
+        assert len(requests) == before + 2 and marker.read_text().splitlines() == [name]
+        last = requests[-1]["input"][-1]
+        assert last["type"] == "function_call_output" and "interrupted" in last["output"].lower(), last
+        history = [json.loads(line) for line in (thread / "history" / "000001.jsonl").read_text().splitlines()]
+        assert sum(entry["type"] == "turn_end" for entry in history) == 1
+        assert sum(entry.get("message", {}).get("role") == "tool_result" for entry in history) == 1
+
+
 with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     home = Path(root) / "home"
@@ -1400,6 +1457,7 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
     assert json.loads(requests[-1]["input"][-1]["output"]) == {"id": 17}
     stateless_mcp.exercise(binary, settings, workspace, env, server, answers, requests, call, run)
     project_mcp()
+    crash_during_tool()
     assert not answers
     server.shutdown()
     print("CLI PASS: terminal, interrupted creation cleanup, independent fork, retention, summary model, steering, cancellation, edit, JSONL, resume, shell, Code Mode, MCP transports, lifecycle, idle notifications, resources, images, session and stateless elicitation, project MCP")

@@ -70,6 +70,8 @@ class Host:
                 self.history += action["history"]
                 assert int(action["position"]["offset"]) == len(self.history.encode())
                 self.state = action["state"]
+                if self.stop_after_publish(action):
+                    return rows
                 receipt = dict(expected=action.get("expected"), position=action["position"], ticket=action["ticket"])
                 item = dict(type="committed", **receipt)
                 if self.lose_receipt:
@@ -82,6 +84,10 @@ class Host:
                     assert not self.send(input=item)["outputs"]
                     item = dict(type="loaded", ticket=load["ticket"], result=dict(type="verified", **receipt))
         raise AssertionError("unexpected commit loop")
+
+    def stop_after_publish(self, commit):
+        """Fault-injection point between durable publication and acknowledgement."""
+        return False
 
     def start(self, key="task"):
         return find(self.step("prompt", content=[text(key)], requestId=key), "model")

@@ -1,10 +1,10 @@
 # Octoii 全量 RFC 验收审计
 
-2026-12-29 · 基准 [8ba50b78](https://github.com/octoii-works/octoii/commit/8ba50b78ecc8a915265ec1d54e23222592cb36dd) · `refactor/kernel` · macOS arm64 · Zig 0.17.1
+2026-12-29 · 基准 [d2ea466d](https://github.com/octoii-works/octoii/commit/d2ea466d99107dcb7ecd7978e95d93fec5af6096) · `refactor/kernel` · macOS arm64 · Zig 0.17.1
 
-**本轮补齐 22 条验收场景，修复一处 Code Mode 声明重复写入。** [逐项矩阵](ACCEPTANCE-MATRIX.md)共 259 条，154 条已验证，105 条部分覆盖。完整验收仍待补证。
+**本轮补齐 28 条验收场景，修复取消恢复时丢失未知副作用诊断的问题。** [逐项矩阵](ACCEPTANCE-MATRIX.md)共 259 条，182 条已验证，77 条部分覆盖。完整验收仍待补证。
 
-[上一轮报告](https://github.com/octoii-works/octoii/blob/8ba50b78ecc8a915265ec1d54e23222592cb36dd/docs/ACCEPTANCE.md)保留七条缺少运行证据的场景及两条提交时序测试的复验记录。
+[上一轮报告](https://github.com/octoii-works/octoii/blob/d2ea466d99107dcb7ecd7978e95d93fec5af6096/docs/ACCEPTANCE.md)保留 Thread 持久化、分叉和压缩复验记录。
 
 ## 验收口径
 
@@ -12,44 +12,44 @@
 
 | RFC | 已验证 | 部分 | 偏差 | 未验证 | 合计 |
 |---|---:|---:|---:|---:|---:|
-| [0000](ACCEPTANCE-MATRIX.md#rfc-0000) | 11 | 3 | 0 | 0 | 14 |
-| [0001](ACCEPTANCE-MATRIX.md#rfc-0001) | 17 | 2 | 0 | 0 | 19 |
+| [0000](ACCEPTANCE-MATRIX.md#rfc-0000) | 13 | 1 | 0 | 0 | 14 |
+| [0001](ACCEPTANCE-MATRIX.md#rfc-0001) | 18 | 1 | 0 | 0 | 19 |
 | [0002](ACCEPTANCE-MATRIX.md#rfc-0002) | 16 | 14 | 0 | 0 | 30 |
-| [0003](ACCEPTANCE-MATRIX.md#rfc-0003) | 45 | 39 | 0 | 0 | 84 |
-| [0004](ACCEPTANCE-MATRIX.md#rfc-0004) | 30 | 13 | 0 | 0 | 43 |
+| [0003](ACCEPTANCE-MATRIX.md#rfc-0003) | 59 | 25 | 0 | 0 | 84 |
+| [0004](ACCEPTANCE-MATRIX.md#rfc-0004) | 37 | 6 | 0 | 0 | 43 |
 | [0005](ACCEPTANCE-MATRIX.md#rfc-0005) | 19 | 12 | 0 | 0 | 31 |
-| [0006](ACCEPTANCE-MATRIX.md#rfc-0006) | 16 | 22 | 0 | 0 | 38 |
-| 全部 | 154 | 105 | 0 | 0 | 259 |
+| [0006](ACCEPTANCE-MATRIX.md#rfc-0006) | 20 | 18 | 0 | 0 | 38 |
+| 全部 | 182 | 77 | 0 | 0 | 259 |
 
 ## 本轮复验
 
-1. **系统声明。** 没有 ExecutionEnv 的 Thread 恢复后，旧实现用空目录计算声明差量，导致目录未变时多写一条清空 Code Mode 的系统记录。[修复](../src/thread.zig#L1060)使第一次刷新也使用当前工具目录。[回归测试](../src/storage/recovery_tests.zig#L170)覆盖多次目录变更、保留区间中的旧声明、压缩后改配置、请求发布但尚未派发时重启，以及独立分叉。再次请求时不追加相同声明。
-2. **指导与消息顺序。** [带图片的指导](../src/storage/recovery_tests.zig#L33)分别在历史写完、状态文件替换后中断。根据已发布状态决定是否仍需注入，重复提交相同 RequestId 返回原回执。[工具结果与指导](../src/storage/recovery_tests.zig#L324)在时间回拨时仍按文件顺序排列。逐行对照父子消息的编码时保留原 ID、时间戳和调用配对，子端去除父端请求键。[未处理的指导](../src/storage/recovery_tests.zig#L113)可在后续轮次完成并压缩后按原 ID 查询。
-3. **轮次与计费。** [第十次读取期间](../src/storage/recovery_tests.zig#L436)插入两条指导和两次压缩请求。工具配对后只启动一次摘要，恢复后可在原轮次继续追加指导。[分块摘要](../src/storage/recovery_tests.zig#L375)丢失最后一块的确认，核实后重复确认不重复计费，子端统计从零开始。
-4. **物理换段。** [工具调用与结果跨段](../src/storage/recovery_tests.zig#L541)时，丢失确认、核实、重复确认和重启不会改写封存段或重复注入指导。[压缩期间接受新任务](../src/storage/recovery_tests.zig#L613)后，新任务位于第二段的摘要标记之前。恢复从第一段末尾继续，保留这条任务。
-5. **脚本持久化。** [两类日志已写入](../src/storage/recovery_tests.zig#L662)但 State 未发布时，重启只接受已确认范围。[连续交付 100 次结果](../src/storage/recovery_tests.zig#L707)只写一次启动记录，逐次核对日志偏移和同一 Store 引用。压缩、分叉并在子端删除键后，重新打开两端检查值互不影响。
+1. **取消中的外部调用。** 原实现重启时把父 execute 一律标为 cancelled，掩盖结果未知的子调用。[修复](../src/thread/script.zig#L193)在恢复已取消的脚本时检查持久化意图。只要有运行中的 unsafe 子调用，就为父项记录一次 interrupted，提示操作可能已生效。仅剩安全读取时记录 cancelled。两种情况下 Turn 都以 cancelled 收尾，不恢复脚本运行。[跨进程测试](../probes/hook_recovery.py#L168)覆盖单独调用、混合并发、迟到回执和第二次重启。
+2. **钩子和交付。** [写入检查与前置改参](../probes/hook_recovery.py#L102)覆盖检查中和运行中的重启。[后置转换](../probes/hook_recovery.py#L132)分别在转换前和发布后重启，核对成功、拒绝和用量。[脚本交付](../probes/hook_recovery.py#L247)复用已保存的值或拒绝，区分省略、显式 null 和超限。脚本的第二次同参调用使用独立身份。
+3. **确认丢失。** [stdio MCP 计数服务](../probes/hook_recovery.py#L200)区分派发前中断和副作用已生效两种情况。两次恢复都不会重发。[真实 CLI 测试](../probes/cli.py#L1286)在 Shell 和 MCP 写入记录后终止打印模式进程，重新打开原 Thread，验证工具执行一次、模型收到中断诊断、最终退出成功。
+4. **宿主一致性。** [NativeDriver 与 step](../probes/kernel.zig#L2715)对照同一脚本在父、子钩子下的事件类型序列、提交版本、输入回执、派发 Ticket、两次模型请求字节和一次外部副作用。[三种进度投递方式](../probes/hook_recovery.py#L354)对照历史、执行日志、状态和后续模型输入。
+5. **执行环境与工具目录。** [待处理工作期间](../probes/hook_recovery.py#L445)拒绝切换执行环境。[只读虚拟工作区](../probes/hook_recovery.py#L468)核对首次指令和技能发现、子目录规则与工具可见性。[目录和策略变更](../probes/hook_recovery.py#L293)验证同名工具按完整名称路由，重放策略放宽不会自动授权重试。
 
 ## 正文边界和待补证据
 
 - **Thread 与持久化。** 丢失终态确认、旧回执排队、取消 Shell 后两次重启、配置连续提交已有新增断言。仍需注入真实 CLI 核实失败、磁盘写满及过期写者延迟提交。恢复测试中的模拟进程退出不等同于物理断电。
 - **Provider 与上下文。** [A→B→A 对照](../probes/rfc_audit.py#L314)保持配对且 B 未收到测试标记。但首次[组装工具调用](../src/model/stream.zig#L222)已经没有签名。不能据此认定兼容目标可取回原始续传材料。实际输出上限在[协议编码](../src/model/provider.zig#L283)按模型能力计算，[Thread 绑定](../src/model.zig#L36)没有独立的模型输出容量。需要用同一请求验证改配置、重启和原样重试的最终 HTTP 字节。
 - **执行环境。** 已验证原生句柄换名后仍读取原对象，悬空链接、跨链接父目录、UTF-8 分页和不同 cwd 共享文件系统的独立取消。仍缺完整的双向异构宿主测试。真实访问必须保留链接后的父目录语义，不能只检查字符串拼接。
-- **宿主与交互。** 高级驱动与裸 step 各有测试，但尚未逐事件对照同一输入下的提交、受理、模型请求及副作用计数。还需补齐断开的 stdout、旧连接迟到目录更新、交互式 URL 导航和跨会话路由。浏览器回放与本地 HTTPS 签发服务没有验证第三方账号登录。
+- **宿主与交互。** 驱动对照使用固定脚本，仍需跨 Zig、C 和 Wasm 核对压缩后多步恢复的事件与窗口。还需补齐断开的 stdout、旧连接迟到目录更新、交互式 URL 导航和跨会话路由。浏览器回放与本地 HTTPS 签发服务没有验证第三方账号登录。
 
 ## 本轮执行记录
 
 | 验证面 | 结果 |
 |---|---|
-| 原生测试 | Debug 和 ReleaseSafe 各 252 项通过，包含 180 项内核、62 项消费端及 10 项 CLI 测试。格式检查和 ReleaseSafe 安装通过 |
-| 嵌入与宿主 | WASI 通过 138 项、跳过 49 项。两种 C 宿主的 22 组 RFC 探针输出相同，独立 C 消费端的 62 项验收及 CLI 回归通过 |
-| 验证范围 | 十个新增测试使用原生磁盘宿主和固定的模型响应。重启通过丢弃运行时并重新装载已发布状态模拟。远端 [CI](https://github.com/octoii-works/octoii/actions/runs/52519831405)对应本轮修复前的基准 |
+| 原生测试 | Debug 和 ReleaseSafe 各 255 项通过，含 180 项内核、65 项消费端、10 项 CLI 测试。格式、工作流检查和 ReleaseSafe 安装通过 |
+| 嵌入与宿主 | WASI 通过 140 项、跳过 50 项。Zig、C、WASI 的 17 条执行轨迹一致。两个 C 宿主的 16 组新增测试、22 组 RFC 探针和 62 项嵌入测试输出相同，CLI 回归通过 |
+| 范围 | 嵌入测试通过替换消费进程和保留已发布字节模拟重启，CLI 使用临时目录和本地测试服务。远端 [CI](https://github.com/octoii-works/octoii/actions/runs/52525128763)对应本轮修复前的基准 |
 
 ## 复现
 
-在仓库根目录运行。磁盘恢复测试随原生测试执行。跨平台嵌入对照和其他宿主测试详见 [CI 工作流](../.github/workflows/ci.yml)。
+在仓库根目录运行。冷启动探针使用本地 stdio MCP 测试服务，无需外部账号。跨平台嵌入对照和其他宿主测试详见 [CI 工作流](../.github/workflows/ci.yml)。
 
 ```sh
-zig fmt --check build.zig src
+zig fmt --check build.zig src probes/kernel.zig
 zig build test --summary all
 zig build test -Doptimize=ReleaseSafe --summary all
 zig build -Doptimize=ReleaseSafe
@@ -60,4 +60,6 @@ cc -std=c11 -Wall -Wextra -Werror -Izig-out/include probes/embed.c zig-out/lib/l
 python3 probes/rfc_audit.py zig-out/bin/c-host
 python3 probes/rfc_audit.py zig-out/bin/octoii-c-probe
 python3 probes/acceptance.py zig-out/bin/c-host
+python3 probes/hook_recovery.py zig-out/bin/c-host
+python3 probes/hook_recovery.py zig-out/bin/octoii-c-probe
 ```

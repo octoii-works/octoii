@@ -2625,3 +2625,204 @@ test "HTTP, host transport and a typed provider share admission and billing" {
         try t.expectEqual(0.25, th.usage.provider_usd.?);
     }
 }
+
+test "shared filesystem and cwd cannot redirect a shell call to another container" {
+    const t = std.testing;
+    const Host = struct {
+        fn exec(_: *anyopaque, _: std.Io, _: std.mem.Allocator, _: octoii.Command, _: octoii.ExecOptions, _: ?octoii.ShellProgress) !octoii.ExecResult {
+            return error.UnexpectedDispatch;
+        }
+    };
+    for ([_]bool{ false, true }) |running| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var fixture: FixtureStore = .{ .owner = a };
+        const store = octoii.Store.init(&fixture);
+        var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
+        defer fs.deinit();
+        var opts: octoii.ThreadOptions = .{
+            .id = .init(15, 7),
+            .model = try octoii.ModelRef.parse("demo/test"),
+            .durable = true,
+            .hooks = .{ .before_tool_call = true },
+            .env = .{ .cwd = "/work", .fs = fs.interface("shared"), .shell = .{ .name = "sh", .binding = "container-a", .context = &fs, .exec_fn = Host.exec } },
+        };
+        var ticket: octoii.Ticket = undefined;
+        {
+            var th = try octoii.Thread.init(t.allocator, opts);
+            defer th.deinit();
+            const req = (try publish(&th, store, a, try driveDiscovery(&th, try th.step(start_input))))[4].effect.model;
+            const before = try flushScript(&th, store, a, try sendCalls(&th, req.ticket, &.{try callBlock(a, "shell",
+                \\{"command":"pwd"}
+            )}));
+            ticket = before[before.len - 1].effect.hook.call.ticket;
+            if (running) {
+                const out = try flushScript(&th, store, a, try th.step(.{ .hook_resolved = .{ .timestamp = 4, .ticket = ticket, .action = .{ .proceed = null } } }));
+                try t.expectEqual(ticket, out[out.len - 1].effect.tool.ticket);
+            }
+        }
+        opts.env.?.shell.?.binding = "container-b";
+        var fresh = try octoii.Thread.init(t.allocator, opts);
+        defer fresh.deinit();
+        if (!running) {
+            try t.expectError(error.BindingMismatch, recover(&fresh, store, a));
+            continue;
+        }
+        const out = try flushScript(&fresh, store, a, try recover(&fresh, store, a));
+        for (out) |item| try t.expect(item == .event);
+        const result = fresh.history()[fresh.history().len - 2].data.message.tool_result;
+        try t.expectEqual(.interrupted, result.status);
+        try t.expectEqual(ticket.id, result.call_id);
+        try t.expectEqual(0, (try fresh.step(childReply(ticket, 7))).len);
+    }
+}
+
+test "published execute result and Store recover before model dispatch without opening a VM" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: FixtureStore = .{ .owner = a };
+    const store = octoii.Store.init(&fixture);
+    const opts: octoii.ThreadOptions = .{ .id = .init(21, 6), .model = try octoii.ModelRef.parse("demo/test"), .durable = true, .code_mode = true };
+    {
+        var th = try octoii.Thread.init(t.allocator, opts);
+        defer th.deinit();
+        const req = (try publish(&th, store, a, try th.step(start_input)))[4].effect.model;
+        var out = try sendCalls(&th, req.ticket, &.{try scriptBlock(a, "store('count',(load('count')||0)+1); return load('count')")});
+        while (true) {
+            const c = out[out.len - 1].effect.commit;
+            const receipt = try store.commit(a, c);
+            if (c.code_store != null) break;
+            out = try th.step(.{ .committed = receipt });
+        }
+    }
+    var fresh = try octoii.Thread.init(t.allocator, opts);
+    defer fresh.deinit();
+    const pending = try recover(&fresh, store, a);
+    try t.expect(fresh.vm.machine == null);
+    const c = pending[0].effect.commit;
+    try t.expect(c.code_store == null and c.execution_log == null);
+    const out = try fresh.step(.{ .committed = try store.commit(a, c) });
+    try t.expect(fresh.vm.machine == null);
+    try t.expectEqualStrings("{\"count\":1}", fresh.code_store);
+    const items = out[out.len - 1].effect.model.items;
+    try t.expectEqual(3, items.len);
+    try t.expectEqualStrings("1", items[2].tool_result.content[0].text.text);
+}
+
+test "native driver and explicit step agree on an external call through both hooks" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    const A = std.mem.Allocator;
+    const Host = struct {
+        owner: A,
+        events: std.ArrayList(std.meta.Tag(octoii.Event)) = .empty,
+        commits: std.ArrayList(u64) = .empty,
+        inputs: std.ArrayList([]const u8) = .empty,
+        receipt: ?octoii.Receipt = null,
+        dispatched: ?octoii.Ticket = null,
+        hooks: usize = 0,
+
+        fn from(ptr: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ptr));
+        }
+        fn observe(ptr: *anyopaque, event: octoii.Event) !void {
+            const self = from(ptr);
+            try self.events.append(self.owner, std.meta.activeTag(event));
+            switch (event) {
+                .input_accepted => |r| {
+                    try t.expect(self.receipt == null);
+                    self.receipt = r;
+                },
+                .committed => |c| try self.commits.append(self.owner, c.position.revision),
+                .turn_end => |end| try t.expectEqual(.completed, end.status),
+                else => {},
+            }
+        }
+        fn answer(ptr: *anyopaque, a: A, req: octoii.ModelRequest, _: ?octoii.TextObserver) !octoii.ModelResponse {
+            const self = from(ptr);
+            const encoded = try octoii.encodeRequest(self.owner, .{ .id = "test", .context_window = 32000 }, .responses, req, false);
+            try self.inputs.append(self.owner, encoded);
+            if (self.inputs.items.len == 1) {
+                const block = try scriptBlock(a, "return await tools['my-api']['issue.get']({n:1})");
+                return .{ .content = try a.dupe(octoii.AssistantContent, &.{block}) };
+            }
+            try t.expectEqualStrings("42", req.items[2].tool_result.content[0].text.text);
+            return .{ .content = &.{.{ .text = .{ .text = "done" } }} };
+        }
+        fn before(ptr: *anyopaque, _: std.Io, a: A, hook: octoii.Hook) !octoii.HookAction {
+            from(ptr).hooks += 1;
+            if (hook.parent == null) return .{ .proceed = null };
+            return .{ .proceed = try std.json.parseFromSliceLeaky(std.json.Value, a,
+                \\{"n":2}
+            , .{}) };
+        }
+        fn after(ptr: *anyopaque, _: std.Io, _: A, hook: octoii.Hook) !octoii.ToolResultPatch {
+            from(ptr).hooks += 1;
+            return if (hook.parent == null) .{} else .{ .structured_output = .{ .integer = 42 } };
+        }
+        fn call(ptr: *anyopaque, _: std.Io, _: A, invocation: octoii.Invocation, _: u64) !octoii.ToolResult {
+            const self = from(ptr);
+            try t.expect(self.dispatched == null);
+            self.dispatched = invocation.ticket;
+            try t.expectEqualStrings("my-api.issue.get", invocation.name);
+            try t.expectEqualStrings("2", invocation.arguments.object.get("n").?.number_string);
+            return childReply(invocation.ticket, 41).tool_result;
+        }
+        fn manual(self: *@This(), th: *octoii.Thread, store: octoii.Store, initial: []const octoii.Output) !void {
+            var out = initial;
+            for (0..32) |_| {
+                var next: ?octoii.Input = null;
+                for (out) |item| switch (item) {
+                    .event => |ev| try observe(self, ev),
+                    .effect => |effect| {
+                        try t.expect(next == null);
+                        next = switch (effect) {
+                            .commit => |c| .{ .committed = try store.commit(self.owner, c) },
+                            .model => |req| .{ .model_event = .{ .ticket = req.ticket, .timestamp = 3, .data = .{ .finished = try answer(self, self.owner, req, null) } } },
+                            .hook => |h| switch (h.phase) {
+                                .before => .{ .hook_resolved = .{ .ticket = h.call.ticket, .timestamp = 4, .action = try before(self, t.io, self.owner, h) } },
+                                .after => .{ .transformed = .{ .ticket = h.call.ticket, .timestamp = 5, .patch = try after(self, t.io, self.owner, h) } },
+                            },
+                            .tool => |invoke| .{ .tool_result = try call(self, t.io, self.owner, invoke, 6) },
+                            else => return error.UnexpectedEffect,
+                        };
+                    },
+                };
+                out = try th.step(next orelse return);
+            }
+            return error.TooManyTransitions;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var hosts = [_]Host{ .{ .owner = a }, .{ .owner = a } };
+    for (&hosts, 0..) |*host, i| {
+        var fixture: FixtureStore = .{ .owner = a };
+        var driver: octoii.NativeDriver = .{
+            .gpa = t.allocator,
+            .io = t.io,
+            .store = octoii.Store.init(&fixture),
+            .model = .{ .id = "demo", .context = host, .generate_fn = Host.answer },
+            .external = .{ .context = host, .call = Host.call },
+            .hooks = .{ .context = host, .before = Host.before, .after = Host.after },
+            .observer = .{ .context = host, .event = Host.observe },
+        };
+        var th = try octoii.Thread.init(t.allocator, .{ .id = .init(17, 5), .durable = true, .model = try octoii.ModelRef.parse("demo/test"), .external_tools = &.{api}, .hooks = .{ .before_tool_call = true, .after_tool_call = true } });
+        defer th.deinit();
+        const initial = try th.step(start_input);
+        if (i == 0) try driver.drive(&th, initial, null) else try host.manual(&th, driver.store, initial);
+        try t.expectEqual(.idle, th.status());
+        try t.expect(host.dispatched != null and host.receipt != null);
+        try t.expectEqual(4, host.hooks);
+        try t.expectEqual(2, host.inputs.items.len);
+    }
+    try t.expectEqual(hosts[0].receipt.?, hosts[1].receipt.?);
+    try t.expectEqual(hosts[0].dispatched.?, hosts[1].dispatched.?);
+    try t.expectEqualSlices(std.meta.Tag(octoii.Event), hosts[0].events.items, hosts[1].events.items);
+    try t.expectEqualSlices(u64, hosts[0].commits.items, hosts[1].commits.items);
+    for (hosts[0].inputs.items, hosts[1].inputs.items) |l, r| try t.expectEqualStrings(l, r);
+}
