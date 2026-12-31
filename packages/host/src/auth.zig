@@ -115,6 +115,14 @@ pub const Store = struct {
         return (try self.resolve(a, target, oauth.Transport{ .client = client })).access;
     }
 
+    /// Read-only check whether usable OAuth credentials exist locally without
+    /// triggering any network refresh or file mutation.
+    pub fn hasValidOAuth(self: Store, a: A, target: oauth.Target) bool {
+        const root = self.read(a, target.mcp) catch return false;
+        const record = Record.from(a, root, target) catch return false;
+        return record.oauth.expires > self.now() or record.oauth.refresh != null;
+    }
+
     fn now(self: Store) u64 {
         return @intCast(@max(0, Io.Clock.real.now(self.io).toMilliseconds()));
     }

@@ -5,6 +5,8 @@ const ext = @import("octoii_extensions");
 const host = @import("octoii_host");
 const mcp = @import("octoii_mcp");
 const acp = @import("octoii_acp");
+const acp_mcp = @import("acp_mcp.zig");
+const acp_client = @import("acp_client.zig");
 const cli = @import("cli.zig");
 const terminal = @import("terminal.zig");
 const oauth_login = @import("login.zig");
@@ -709,6 +711,12 @@ fn runAcp(init: std.process.Init, opts: cli.Options) !void {
     var stdio: acp.StdioTransport = undefined;
     stdio.initStdio(io);
 
+    var mcp_bridge: acp_mcp.Bridge = .{
+        .gpa = init.gpa,
+        .user_dir = user,
+        .environ_map = init.environ_map,
+    };
+
     var agent = acp.Agent.init(.{
         .gpa = init.gpa,
         .io = io,
@@ -723,6 +731,8 @@ fn runAcp(init: std.process.Init, opts: cli.Options) !void {
         .skills = opts.skills,
         .heuristics = opts.heuristics,
         .model_override = opts.model,
+        .permission_mode = if (opts.approval) .prompt else .auto,
+        .mcp_bridge = mcp_bridge.interface(),
     });
     defer agent.deinit();
     try agent.serve();
@@ -741,6 +751,7 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
     if (args.len == 1 and eq(u8, args[0], "--check-config")) return checkConfig(init);
     const opts = try cli.parse(args);
     if (opts.acp) return runAcp(init, opts);
+    if (opts.connect) return acp_client.run(init, opts);
     report.verbose = opts.verbose;
     report.interactive = !opts.print;
     const tty = try Io.File.stdin().isTty(io);

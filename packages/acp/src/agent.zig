@@ -23,6 +23,59 @@ pub const ProviderResolver = struct {
     resolve: *const fn (*anyopaque, Allocator, core.ModelRef) anyerror!core.Provider,
 };
 
+pub const PermissionMode = enum {
+    auto,
+    prompt,
+};
+
+pub const ElicitationQuery = struct {
+    server: Text,
+    tool_call_id: ?Text = null,
+    message: Text,
+    mode: union(enum) {
+        form: V,
+        url: struct {
+            url: Text,
+            elicitation_id: Text,
+        },
+    },
+};
+
+pub const ElicitationAnswer = union(enum) {
+    accept: ?V,
+    decline,
+    cancel,
+};
+
+pub const Elicitor = struct {
+    context: *anyopaque,
+    ask: *const fn (*anyopaque, Io, Allocator, ElicitationQuery) anyerror!ElicitationAnswer,
+    complete_url: *const fn (*anyopaque, Text) void,
+    supports_form: bool = false,
+    supports_url: bool = false,
+};
+
+pub const McpAttachment = struct {
+    context: *anyopaque,
+    definitions: []const core.ToolDefinition,
+    call_fn: *const fn (*anyopaque, Io, Allocator, core.Invocation, u64) anyerror!core.ToolResult,
+    refresh_fn: ?*const fn (*anyopaque) anyerror!void = null,
+    deinit_fn: *const fn (*anyopaque) void,
+};
+
+pub const McpBridge = struct {
+    context: *anyopaque,
+    attach: *const fn (*anyopaque, Io, Allocator, Text, []const protocol.McpServer, Elicitor) anyerror!McpAttachment,
+};
+
+pub const AuthHandler = struct {
+    context: *anyopaque,
+    methods: *const fn (*anyopaque, Allocator) anyerror![]const protocol.AuthMethod,
+    status: ?*const fn (*anyopaque, Allocator) anyerror!protocol.AuthStatusResponse = null,
+    login: *const fn (*anyopaque, Allocator, Text) anyerror!void,
+    logout: *const fn (*anyopaque, Allocator) anyerror!void,
+};
+
 pub const Options = struct {
     gpa: Allocator,
     io: Io,
@@ -38,6 +91,9 @@ pub const Options = struct {
     skills: bool = false,
     heuristics: bool = false,
     model_override: ?Text = null,
+    permission_mode: PermissionMode = .auto,
+    mcp_bridge: ?McpBridge = null,
+    auth_handler: ?AuthHandler = null,
 };
 
 const PromptCommand = struct {
@@ -50,6 +106,7 @@ const ResumeCommand = struct {
     patches: []const core.ConfigPatch = &.{},
     new_model: ?[]u8 = null,
     new_reasoning: ?[]u8 = null,
+    mcp_servers: []const protocol.McpServer = &.{},
     done: *Io.Event,
     err: ?anyerror = null,
 };
@@ -91,6 +148,9 @@ const ManagedSession = struct {
     heuristics_store: ext.heuristics.FileStore,
     heuristics_enabled: bool,
     heuristic_defs: []const core.ToolDefinition = &.{},
+    mcp: ?McpAttachment = null,
+    mcp_servers_arena: std.heap.ArenaAllocator,
+    mcp_servers: []const protocol.McpServer = &.{},
     tools_enabled: bool,
     stale_reasoning_clear: bool = false,
     next_binding: core.ModelBinding,
@@ -109,8 +169,14 @@ const ManagedSession = struct {
     worker: ?Io.Future(void) = null,
     published: std.atomic.Value(bool) = .init(false),
     running: std.atomic.Value(bool) = .init(false),
+    waiting_action: std.atomic.Value(bool) = .init(false),
     cancel_requested: std.atomic.Value(bool) = .init(false),
     closing: std.atomic.Value(bool) = .init(false),
+
+    // Per-session remembered permission decisions (guarded by policy_lock)
+    policy_lock: Io.Mutex = .init,
+    allow_always_tools: std.ArrayList([]u8) = .empty,
+    reject_always_tools: std.ArrayList([]u8) = .empty,
 
     // Per-turn observation scratch (owned by worker)
     emitted_running: bool = false,
@@ -130,6 +196,7 @@ const ManagedSession = struct {
         resuming: bool,
         initial_model: ?Text,
         initial_reasoning: ?Text,
+        mcp_servers: []const protocol.McpServer,
     ) !*ManagedSession {
         const gpa = agent.opts.gpa;
         const io = agent.opts.io;
@@ -142,6 +209,9 @@ const ManagedSession = struct {
 
         var images_arena = std.heap.ArenaAllocator.init(gpa);
         errdefer images_arena.deinit();
+
+        var mcp_servers_arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer mcp_servers_arena.deinit();
 
         const owned_cwd = try gpa.dupe(u8, cwd);
         errdefer gpa.free(owned_cwd);
@@ -204,6 +274,24 @@ const ManagedSession = struct {
         var visible: std.ArrayList(core.ToolDefinition) = .empty;
         for (heuristic_defs) |tool| if (config.enabled(tool.name)) try visible.append(a, tool);
 
+        // Pre-initialize identity fields so Elicitor callbacks bound to `self` are valid during MCP attach.
+        self.agent = agent;
+        self.id = id;
+        self.id_hex = id.hex();
+        self.cancel_requested = .init(false);
+
+        var mcp_att: ?McpAttachment = null;
+        errdefer if (mcp_att) |m| m.deinit_fn(m.context);
+        var cloned_mcp_servers: []const protocol.McpServer = &.{};
+        if (mcp_servers.len != 0) {
+            if (!choice.def.tools or !config.enabled("execute")) return error.CodeModeDisabled;
+            const bridge = agent.opts.mcp_bridge orelse return error.McpUnsupported;
+            const attached = try bridge.attach(bridge.context, io, a, owned_cwd, mcp_servers, self.elicitor());
+            mcp_att = attached;
+            cloned_mcp_servers = try cloneMcpServers(mcp_servers_arena.allocator(), mcp_servers);
+            for (attached.definitions) |tool| if (config.enabled(tool.name)) try visible.append(a, tool);
+        }
+
         const base_instructions = (@as(core.ThreadOptions, .{ .id = id, .model = choice.ref })).instructions;
         const instructions = if (resuming) blk: {
             if (try savedInstructions(a, gpa, &disk, id)) |saved_base| break :blk saved_base;
@@ -255,6 +343,9 @@ const ManagedSession = struct {
             .heuristics_store = heuristics_store,
             .heuristics_enabled = heuristics_enabled,
             .heuristic_defs = heuristic_defs,
+            .mcp = mcp_att,
+            .mcp_servers_arena = mcp_servers_arena,
+            .mcp_servers = cloned_mcp_servers,
             .tools_enabled = choice.def.tools,
             .stale_reasoning_clear = stale_reasoning_clear,
             .next_binding = next_binding,
@@ -282,6 +373,7 @@ const ManagedSession = struct {
             env.shell = self.shell.?.interface();
         }
 
+        const prompt_permissions = agent.opts.permission_mode == .prompt;
         self.thread = try core.Thread.init(gpa, .{
             .id = id,
             .model = choice.ref,
@@ -292,6 +384,7 @@ const ManagedSession = struct {
             .source = conversation_binding.source,
             .images = conversation_binding.images,
             .env = env,
+            .hooks = .{ .before_tool_call = prompt_permissions },
             .durable = true,
             .output_retention_days = config.output_retention_days,
             .output_directory = outputs_path,
@@ -311,9 +404,14 @@ const ManagedSession = struct {
                 .notice = controlsNotice,
                 .guidance_displayed = true,
             },
-            .external = if (heuristics_enabled) .{
+            .hooks = if (prompt_permissions) .{
+                .context = self,
+                .before = beforeToolHook,
+            } else null,
+            .external = if (heuristics_enabled or self.mcp != null) .{
                 .context = self,
                 .call = externalCall,
+                .refresh = if (self.mcp != null and self.mcp.?.refresh_fn != null) externalRefresh else null,
             } else null,
             .io = io,
             .gpa = gpa,
@@ -334,6 +432,16 @@ const ManagedSession = struct {
         return self;
     }
 
+    fn elicitor(self: *ManagedSession) Elicitor {
+        return .{
+            .context = self,
+            .ask = askElicitation,
+            .complete_url = completeElicitationUrl,
+            .supports_form = self.agent.client_caps.elicitation_form,
+            .supports_url = self.agent.client_caps.elicitation_url,
+        };
+    }
+
     fn startWorker(self: *ManagedSession) !void {
         if (self.worker != null) return;
         self.worker = try self.agent.opts.io.concurrent(sessionLoop, .{self});
@@ -349,7 +457,16 @@ const ManagedSession = struct {
             w.await(io);
             self.worker = null;
         }
+        if (self.mcp) |m| {
+            m.deinit_fn(m.context);
+            self.mcp = null;
+        }
+        self.mcp_servers_arena.deinit();
         self.drainMailboxOnStop();
+        for (self.allow_always_tools.items) |name| gpa.free(name);
+        self.allow_always_tools.deinit(gpa);
+        for (self.reject_always_tools.items) |name| gpa.free(name);
+        self.reject_always_tools.deinit(gpa);
         self.clearRememberedCalls();
         self.calls.deinit(gpa);
         self.mailbox.deinit(gpa);
@@ -650,7 +767,77 @@ const ManagedSession = struct {
         else
             null;
 
-        // 2. Apply validated config patches silently (no config_option_update before response).
+        // 2. Replace session-level MCP servers with the complete target set (per ACP v2).
+        // When the requested set matches the already-attached set, reuse the existing
+        // attachment without rejecting active turns (e.g. resume during elicitation/approval).
+        if (!mcpServersEqual(self.mcp_servers, req.mcp_servers)) {
+            if (active_turn and self.mcp != null) {
+                req.err = error.Busy;
+                return;
+            }
+            const config = self.agent.opts.config;
+            // Pre-check Code Mode availability BEFORE spawning any new MCP subprocesses.
+            if (req.mcp_servers.len != 0 and (!self.tools_enabled or !config.enabled("execute") or self.thread.caps.catalog.code_prompt == null)) {
+                req.err = error.CodeModeDisabled;
+                return;
+            }
+            var new_mcp: ?McpAttachment = null;
+            // Unconditional defer (NOT errdefer, since handleResumeSync returns void)
+            // guarantees any newly started MCP subprocess is torn down on every failure path.
+            defer if (new_mcp) |m| m.deinit_fn(m.context);
+
+            var next_servers_arena = std.heap.ArenaAllocator.init(self.agent.opts.gpa);
+            var keep_servers_arena = false;
+            defer if (!keep_servers_arena) next_servers_arena.deinit();
+
+            var next_servers: []const protocol.McpServer = &.{};
+            if (req.mcp_servers.len != 0) {
+                const bridge = self.agent.opts.mcp_bridge orelse {
+                    req.err = error.McpUnsupported;
+                    return;
+                };
+                new_mcp = bridge.attach(bridge.context, io, self.arena.allocator(), self.cwd, req.mcp_servers, self.elicitor()) catch |err| {
+                    req.err = err;
+                    return;
+                };
+                next_servers = cloneMcpServers(next_servers_arena.allocator(), req.mcp_servers) catch |err| {
+                    req.err = err;
+                    return;
+                };
+            }
+            var visible: std.ArrayList(core.ToolDefinition) = .empty;
+            for (self.heuristic_defs) |tool| if (config.enabled(tool.name)) visible.append(a, tool) catch |err| {
+                req.err = err;
+                return;
+            };
+            if (new_mcp) |m| {
+                for (m.definitions) |tool| if (config.enabled(tool.name)) visible.append(a, tool) catch |err| {
+                    req.err = err;
+                    return;
+                };
+            }
+            if (self.tools_enabled and config.enabled("execute") and self.thread.caps.catalog.code_prompt != null) {
+                self.thread.replaceBindings(visible.items, &.{}) catch |err| {
+                    req.err = err;
+                    return;
+                };
+            }
+            const old_mcp = self.mcp;
+            self.mcp = new_mcp;
+            new_mcp = null;
+            self.mcp_servers_arena.deinit();
+            self.mcp_servers_arena = next_servers_arena;
+            self.mcp_servers = next_servers;
+            keep_servers_arena = true;
+            self.driver.external = if (self.heuristics_enabled or self.mcp != null) .{
+                .context = self,
+                .call = externalCall,
+                .refresh = if (self.mcp != null and self.mcp.?.refresh_fn != null) externalRefresh else null,
+            } else null;
+            if (old_mcp) |m| m.deinit_fn(m.context);
+        }
+
+        // 3. Apply validated config patches silently (no config_option_update before response).
         if (req.patches.len != 0) {
             if (!active_turn) {
                 self.flushInitialConfig() catch |err| {
@@ -688,7 +875,7 @@ const ManagedSession = struct {
             self.mailbox_lock.unlock(io);
         }
 
-        // 3. Emit read-only replay history + replay_complete (never mutating self.calls).
+        // 4. Emit read-only replay history + replay_complete (never mutating self.calls).
         if (start_idx) |idx| {
             self.emitReplayFromIndex(a, idx) catch |err| {
                 req.err = err;
@@ -696,8 +883,10 @@ const ManagedSession = struct {
             };
         }
 
-        // 4. Emit current state_update snapshot BEFORE unblocking ResumeSessionResponse.
-        if (active_turn or self.running.load(.acquire)) {
+        // 5. Emit current state_update snapshot BEFORE unblocking ResumeSessionResponse.
+        if (self.waiting_action.load(.acquire)) {
+            self.emitState(.requires_action);
+        } else if (active_turn or self.running.load(.acquire)) {
             self.emitState(.running);
         } else {
             self.emitState(.{ .idle = .{} });
@@ -805,7 +994,179 @@ const ManagedSession = struct {
         if (self.heuristics_enabled and std.mem.startsWith(u8, call.name, ext.heuristics.namespace ++ ".")) {
             return ext.heuristics.call(self.heuristics_store.interface(), io, a, call, timestamp);
         }
+        if (self.mcp) |m| {
+            return m.call_fn(m.context, io, a, call, timestamp);
+        }
         return error.UnknownTool;
+    }
+
+    fn externalRefresh(ctx: *anyopaque) anyerror!void {
+        const self: *ManagedSession = @ptrCast(@alignCast(ctx));
+        if (self.mcp) |m| if (m.refresh_fn) |rf| try rf(m.context);
+    }
+
+    fn requiresPermission(name: Text) bool {
+        if (eql(u8, name, "read") or eql(u8, name, "grep") or eql(u8, name, "glob")) return false;
+        return true;
+    }
+
+    fn hasPolicyTool(list: []const []u8, name: Text) bool {
+        for (list) |item| if (eql(u8, item, name)) return true;
+        return false;
+    }
+
+    fn recordPolicyTool(self: *ManagedSession, list: *std.ArrayList([]u8), name: Text) void {
+        const io = self.agent.opts.io;
+        const gpa = self.agent.opts.gpa;
+        self.policy_lock.lockUncancelable(io);
+        defer self.policy_lock.unlock(io);
+        if (hasPolicyTool(list.items, name)) return;
+        const owned = gpa.dupe(u8, name) catch return;
+        list.append(gpa, owned) catch gpa.free(owned);
+    }
+
+    fn beforeToolHook(ctx: *anyopaque, io: Io, a: Allocator, hook: core.Hook) anyerror!core.HookAction {
+        const self: *ManagedSession = @ptrCast(@alignCast(ctx));
+        if (!requiresPermission(hook.call.name)) return .{ .proceed = null };
+
+        // Check remembered per-session decisions first.
+        {
+            self.policy_lock.lockUncancelable(io);
+            defer self.policy_lock.unlock(io);
+            if (hasPolicyTool(self.allow_always_tools.items, hook.call.name)) return .{ .proceed = null };
+            if (hasPolicyTool(self.reject_always_tools.items, hook.call.name)) {
+                return .{ .skip = "Permission denied by session policy." };
+            }
+        }
+
+        if (self.cancel_requested.load(.acquire)) return error.Canceled;
+
+        const tid = try std.fmt.allocPrint(a, "{d}", .{@backingInt(hook.call.ticket.id)});
+        const title = try std.fmt.allocPrint(a, "Allow {s}?", .{hook.call.name});
+        const args_raw = std.json.Stringify.valueAlloc(a, hook.call.arguments, .{}) catch "";
+        const description = if (args_raw.len <= 512) args_raw else truncateUtf8(a, args_raw, 512) catch "";
+
+        const options = [_]protocol.PermissionOption{
+            .{ .option_id = "allow_once", .name = "Allow once", .kind = "allow_once" },
+            .{ .option_id = "allow_always", .name = "Always allow", .kind = "allow_always" },
+            .{ .option_id = "reject_once", .name = "Reject once", .kind = "reject_once" },
+            .{ .option_id = "reject_always", .name = "Always reject", .kind = "reject_always" },
+        };
+        const req: protocol.RequestPermissionRequest = .{
+            .session_id = &self.id_hex,
+            .title = title,
+            .description = if (description.len != 0) description else null,
+            .subject = .{ .tool_call = .{
+                .tool_call_id = tid,
+                .name = .{ .set = hook.call.name },
+                .title = .{ .set = hook.call.name },
+                .kind = .{ .set = classifyToolKind(hook.call.name) },
+                .status = .{ .set = .pending },
+                .raw_input = .{ .set = hook.call.arguments },
+            } },
+            .options = &options,
+        };
+
+        self.waiting_action.store(true, .release);
+        defer self.waiting_action.store(false, .release);
+        self.emitState(.requires_action);
+        const result = self.agent.callClient(
+            a,
+            protocol.methods.session_request_permission,
+            try req.toJson(a),
+            &self.cancel_requested,
+        ) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => {
+                if (!self.cancel_requested.load(.acquire)) self.emitState(.running);
+                return .{ .skip = "Permission request failed." };
+            },
+        };
+        if (self.cancel_requested.load(.acquire)) return error.Canceled;
+        self.emitState(.running);
+
+        const resp = protocol.RequestPermissionResponse.fromJson(result) catch {
+            return .{ .skip = "Invalid permission response." };
+        };
+        switch (resp.outcome) {
+            .selected => |option_id| {
+                if (eql(u8, option_id, "allow_once")) return .{ .proceed = null };
+                if (eql(u8, option_id, "allow_always")) {
+                    self.recordPolicyTool(&self.allow_always_tools, hook.call.name);
+                    return .{ .proceed = null };
+                }
+                if (eql(u8, option_id, "reject_once")) return .{ .skip = "Permission denied by user." };
+                if (eql(u8, option_id, "reject_always")) {
+                    self.recordPolicyTool(&self.reject_always_tools, hook.call.name);
+                    return .{ .skip = "Permission denied by user." };
+                }
+                return .{ .skip = "Unknown permission option." };
+            },
+            .cancelled => return .{ .skip = "Permission request cancelled." },
+            .other => return .{ .skip = "Unsupported permission outcome." },
+        }
+    }
+
+    fn askElicitation(ctx: *anyopaque, _: Io, a: Allocator, query: ElicitationQuery) anyerror!ElicitationAnswer {
+        const self: *ManagedSession = @ptrCast(@alignCast(ctx));
+        switch (query.mode) {
+            .form => if (!self.agent.client_caps.elicitation_form) return .decline,
+            .url => if (!self.agent.client_caps.elicitation_url) return .decline,
+        }
+        if (self.cancel_requested.load(.acquire)) return error.Canceled;
+
+        const req: protocol.CreateElicitationRequest = switch (query.mode) {
+            .form => |schema| .{
+                .mode = "form",
+                .message = query.message,
+                .session_id = &self.id_hex,
+                .tool_call_id = query.tool_call_id,
+                .requested_schema = schema,
+            },
+            .url => |u| .{
+                .mode = "url",
+                .message = query.message,
+                .session_id = &self.id_hex,
+                .tool_call_id = query.tool_call_id,
+                .url = u.url,
+                .elicitation_id = u.elicitation_id,
+            },
+        };
+        self.waiting_action.store(true, .release);
+        defer self.waiting_action.store(false, .release);
+        self.emitState(.requires_action);
+        const result = self.agent.callClient(
+            a,
+            protocol.methods.elicitation_create,
+            try req.toJson(a),
+            &self.cancel_requested,
+        ) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => {
+                if (!self.cancel_requested.load(.acquire)) self.emitState(.running);
+                return .decline;
+            },
+        };
+        if (self.cancel_requested.load(.acquire)) return error.Canceled;
+        self.emitState(.running);
+
+        const resp = protocol.CreateElicitationResponse.fromJson(result) catch return .cancel;
+        return switch (resp) {
+            .accept => |content| .{ .accept = content },
+            .decline => .decline,
+            .cancel, .other => .cancel,
+        };
+    }
+
+    fn completeElicitationUrl(ctx: *anyopaque, elicitation_id: Text) void {
+        const self: *ManagedSession = @ptrCast(@alignCast(ctx));
+        var scratch = std.heap.ArenaAllocator.init(self.agent.opts.gpa);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        const note: protocol.CompleteElicitationNotification = .{ .elicitation_id = elicitation_id };
+        const params = note.toJson(sa) catch return;
+        const wire = protocol.encodeNotification(sa, protocol.methods.elicitation_complete, params) catch return;
+        self.agent.opts.transport.writeFrame(wire) catch {};
     }
 
     fn resolveProvider(ctx: *anyopaque, a: Allocator, ref: core.ModelRef) anyerror!core.Provider {
@@ -1086,13 +1447,49 @@ const ManagedSession = struct {
     }
 };
 
+const PendingOutbound = struct {
+    id: i64,
+    done: Io.Event = .unset,
+    response_bytes: ?[]u8 = null,
+    err_code: ?i32 = null,
+    err_message: ?[]u8 = null,
+    closed: bool = false,
+};
+
 pub const Agent = struct {
     opts: Options,
     initialized: bool = false,
+    client_caps: protocol.ClientCapabilities = .{},
     sessions: std.ArrayList(*ManagedSession) = .empty,
+    outbound_lock: Io.Mutex = .init,
+    outbound_closed: bool = false,
+    next_outbound_id: i64 = 1,
+    pending_outbound: std.ArrayList(*PendingOutbound) = .empty,
 
     pub fn init(opts: Options) Agent {
         return .{ .opts = opts };
+    }
+
+    fn closePendingOutbound(self: *Agent, send_cancels: bool) void {
+        const io = self.opts.io;
+        var cancel_ids: std.ArrayList(i64) = .empty;
+        defer cancel_ids.deinit(self.opts.gpa);
+
+        self.outbound_lock.lockUncancelable(io);
+        self.outbound_closed = true;
+        for (self.pending_outbound.items) |slot| {
+            // Preserve any response or error already delivered before EOF.
+            if (slot.response_bytes == null and slot.err_code == null) {
+                if (send_cancels) cancel_ids.append(self.opts.gpa, slot.id) catch {};
+                slot.closed = true;
+                slot.done.set(io);
+            }
+        }
+        self.outbound_lock.unlock(io);
+
+        if (send_cancels) {
+            for (cancel_ids.items) |rid| self.sendClientCancel(rid);
+        }
     }
 
     fn stopAllSessions(self: *Agent) void {
@@ -1101,13 +1498,18 @@ pub const Agent = struct {
     }
 
     pub fn deinit(self: *Agent) void {
+        self.closePendingOutbound(false);
         self.stopAllSessions();
         self.sessions.deinit(self.opts.gpa);
+        self.pending_outbound.deinit(self.opts.gpa);
     }
 
     /// Runs the JSON-RPC 2.0 request/notification loop until transport EOF.
     pub fn serve(self: *Agent) !void {
         defer {
+            // Notify the peer of cancelled in-flight reverse requests before closing stdout,
+            // and wake blocked reverse RPC callers before joining session workers.
+            self.closePendingOutbound(true);
             self.stopAllSessions();
             self.opts.transport.close();
         }
@@ -1139,9 +1541,151 @@ pub const Agent = struct {
                     // Notifications NEVER receive a response.
                     self.handleNotification(note.method, note.params);
                 },
-                .response, .err => {},
+                .response => |resp| {
+                    if (resp.id == .integer) self.deliverOutboundResponse(resp.id.integer, resp.result);
+                },
+                .err => |err_msg| {
+                    if (err_msg.id) |rid| if (rid == .integer) {
+                        self.deliverOutboundError(rid.integer, err_msg.@"error");
+                    };
+                },
             }
         }
+    }
+
+    fn deliverOutboundResponse(self: *Agent, id: i64, result: V) void {
+        const io = self.opts.io;
+        const gpa = self.opts.gpa;
+        const encoded: ?[]u8 = std.json.Stringify.valueAlloc(gpa, result, .{}) catch null;
+        self.outbound_lock.lockUncancelable(io);
+        defer self.outbound_lock.unlock(io);
+        for (self.pending_outbound.items) |slot| {
+            if (slot.id == id) {
+                if (encoded) |bytes| {
+                    if (slot.response_bytes) |old| gpa.free(old);
+                    slot.response_bytes = bytes;
+                } else {
+                    slot.err_code = protocol.ErrorCode.internal_error;
+                }
+                slot.done.set(io);
+                return;
+            }
+        }
+        if (encoded) |bytes| gpa.free(bytes);
+    }
+
+    fn deliverOutboundError(self: *Agent, id: i64, err_obj: protocol.RpcError) void {
+        const io = self.opts.io;
+        const gpa = self.opts.gpa;
+        const owned_msg = gpa.dupe(u8, err_obj.message) catch null;
+        self.outbound_lock.lockUncancelable(io);
+        defer self.outbound_lock.unlock(io);
+        for (self.pending_outbound.items) |slot| {
+            if (slot.id == id) {
+                slot.err_code = err_obj.code;
+                if (slot.err_message) |old| gpa.free(old);
+                slot.err_message = owned_msg;
+                slot.done.set(io);
+                return;
+            }
+        }
+        if (owned_msg) |m| gpa.free(m);
+    }
+
+    fn removeOutboundLocked(self: *Agent, slot: *PendingOutbound) void {
+        for (self.pending_outbound.items, 0..) |item, i| {
+            if (item == slot) {
+                _ = self.pending_outbound.swapRemove(i);
+                return;
+            }
+        }
+    }
+
+    pub fn sendClientCancel(self: *Agent, req_id: i64) void {
+        const io = self.opts.io;
+        const prev = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(prev);
+        var scratch = std.heap.ArenaAllocator.init(self.opts.gpa);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        const note: protocol.CancelRequestNotification = .{ .request_id = .{ .integer = req_id } };
+        const params = note.toJson(sa) catch return;
+        const wire = protocol.encodeNotification(sa, protocol.methods.cancel_request, params) catch return;
+        self.opts.transport.writeFrame(wire) catch {};
+    }
+
+    /// Sends a reverse JSON-RPC request from Agent to Client and waits for a
+    /// response, cancellation, or transport disconnect.
+    pub fn callClient(
+        self: *Agent,
+        a: Allocator,
+        method: Text,
+        params: V,
+        cancel_flag: ?*const std.atomic.Value(bool),
+    ) !V {
+        const io = self.opts.io;
+        const gpa = self.opts.gpa;
+        var slot: PendingOutbound = .{ .id = 0 };
+        {
+            self.outbound_lock.lockUncancelable(io);
+            defer self.outbound_lock.unlock(io);
+            if (self.outbound_closed) return error.Disconnected;
+            slot.id = self.next_outbound_id;
+            self.next_outbound_id += 1;
+            try self.pending_outbound.append(gpa, &slot);
+        }
+        defer {
+            self.outbound_lock.lockUncancelable(io);
+            self.removeOutboundLocked(&slot);
+            const resp_bytes = slot.response_bytes;
+            const err_msg = slot.err_message;
+            slot.response_bytes = null;
+            slot.err_message = null;
+            self.outbound_lock.unlock(io);
+            if (resp_bytes) |b| gpa.free(b);
+            if (err_msg) |m| gpa.free(m);
+        }
+
+        {
+            var scratch = std.heap.ArenaAllocator.init(gpa);
+            defer scratch.deinit();
+            const wire = try protocol.encodeRequest(scratch.allocator(), .{ .integer = slot.id }, method, params);
+            try self.opts.transport.writeFrame(wire);
+        }
+
+        while (!slot.done.isSet()) {
+            if (cancel_flag) |cf| if (cf.load(.acquire)) {
+                self.sendClientCancel(slot.id);
+                return error.Canceled;
+            };
+            slot.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(15) } }) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => {
+                    self.sendClientCancel(slot.id);
+                    return error.Canceled;
+                },
+            };
+        }
+
+        // Snapshot result safely under lock; prioritize delivered reply/error over EOF.
+        var err_code: ?i32 = null;
+        var resp_copy: ?[]u8 = null;
+        var closed = false;
+        {
+            self.outbound_lock.lockUncancelable(io);
+            defer self.outbound_lock.unlock(io);
+            err_code = slot.err_code;
+            closed = slot.closed;
+            if (slot.response_bytes) |b| {
+                resp_copy = try a.dupe(u8, b);
+            }
+        }
+        if (err_code != null) return error.ClientRpcError;
+        if (resp_copy) |bytes| {
+            return std.json.parseFromSliceLeaky(V, a, bytes, .{ .allocate = .alloc_always });
+        }
+        if (closed) return error.Disconnected;
+        return error.Disconnected;
     }
 
     fn handleNotification(self: *Agent, method: Text, params: ?V) void {
@@ -1168,6 +1712,8 @@ pub const Agent = struct {
                 return self.sendError(a, id, try protocol.RpcError.unsupportedVersion(a, req.protocol_version));
             }
             self.initialized = true;
+            self.client_caps = req.capabilities;
+            const auth_methods = try self.collectAuthMethods(a);
             const resp: protocol.InitializeResponse = .{
                 .protocol_version = protocol.protocol_version,
                 .info = .{ .name = "octoii", .version = "0.1.0-dev", .title = "Octoii" },
@@ -1177,8 +1723,11 @@ pub const Agent = struct {
                         .delete = true,
                         .options = true,
                         .title = true,
+                        .mcp = if (self.opts.mcp_bridge != null) .{ .stdio = true, .http = true } else null,
                     },
+                    .auth = .{ .status = true },
                 },
+                .auth_methods = auth_methods,
             };
             return self.sendResponse(a, id, try resp.toJson(a));
         }
@@ -1197,6 +1746,9 @@ pub const Agent = struct {
         if (eql(u8, method, protocol.methods.session_set_title)) return self.handleSetTitle(a, id, params);
         if (eql(u8, method, protocol.methods.session_prompt)) return self.handlePrompt(a, id, params);
         if (eql(u8, method, protocol.methods.tool_call_cancel)) return self.handleToolCallCancel(a, id, params);
+        if (eql(u8, method, protocol.methods.auth_status)) return self.handleAuthStatus(a, id, params);
+        if (eql(u8, method, protocol.methods.auth_login)) return self.handleAuthLogin(a, id, params);
+        if (eql(u8, method, protocol.methods.auth_logout)) return self.handleAuthLogout(a, id, params);
 
         return self.sendError(a, id, .{ .code = protocol.ErrorCode.method_not_found, .message = "Method not found" });
     }
@@ -1328,6 +1880,9 @@ pub const Agent = struct {
         const resolved_cwd = self.validateDirectory(a, req.cwd) catch {
             return self.sendError(a, id, .{ .code = protocol.ErrorCode.invalid_params, .message = "cwd must be an existing absolute directory" });
         };
+        if (req.mcp_servers.len != 0 and self.opts.mcp_bridge == null) {
+            return self.sendError(a, id, .{ .code = protocol.ErrorCode.invalid_params, .message = "MCP servers are not supported" });
+        }
         const initial = try self.resolveInitialConfig(a, req.config_options, null, null, null);
         defer {
             if (initial.new_model) |m| self.opts.gpa.free(m);
@@ -1335,7 +1890,10 @@ pub const Agent = struct {
         }
 
         const tid = newThreadId(self.opts.io);
-        const session = try ManagedSession.create(self, tid, resolved_cwd, false, initial.model, initial.reasoning);
+        const session = ManagedSession.create(self, tid, resolved_cwd, false, initial.model, initial.reasoning, req.mcp_servers) catch |err| switch (err) {
+            error.InvalidMcpConfig, error.McpUnsupported => return self.sendError(a, id, .{ .code = protocol.ErrorCode.invalid_params, .message = @errorName(err) }),
+            else => return err,
+        };
         errdefer session.stopAndDestroy();
         try session.startWorker();
 
@@ -1379,6 +1937,9 @@ pub const Agent = struct {
         const resolved_cwd = self.validateDirectory(a, req.cwd) catch {
             return self.sendError(a, id, .{ .code = protocol.ErrorCode.invalid_params, .message = "cwd must be an existing absolute directory" });
         };
+        if (req.mcp_servers.len != 0 and self.opts.mcp_bridge == null) {
+            return self.sendError(a, id, .{ .code = protocol.ErrorCode.invalid_params, .message = "MCP servers are not supported" });
+        }
         const tid = core.ThreadId.parse(req.session_id) catch {
             return self.sendError(a, id, try protocol.RpcError.sessionNotFound(a, req.session_id));
         };
@@ -1401,6 +1962,7 @@ pub const Agent = struct {
                 .patches = cfg.patches,
                 .new_model = cfg.new_model,
                 .new_reasoning = cfg.new_reasoning,
+                .mcp_servers = req.mcp_servers,
                 .done = &done,
             };
             cfg.new_model = null;
@@ -1412,8 +1974,12 @@ pub const Agent = struct {
             try s.pushCommand(.{ .resume_sync = &cmd });
             done.waitUncancelable(self.opts.io);
             if (cmd.err) |err| {
-                const code = if (err == error.InvalidParams) protocol.ErrorCode.invalid_params else protocol.ErrorCode.internal_error;
-                return self.sendError(a, id, .{ .code = code, .message = if (err == error.InvalidParams) "Invalid replayFrom cursor" else @errorName(err) });
+                const code = if (err == error.InvalidParams or err == error.InvalidMcpConfig or err == error.McpUnsupported)
+                    protocol.ErrorCode.invalid_params
+                else
+                    protocol.ErrorCode.internal_error;
+                const msg = if (err == error.InvalidParams) "Invalid replayFrom cursor" else @errorName(err);
+                return self.sendError(a, id, .{ .code = code, .message = msg });
             }
             const resp: protocol.ResumeSessionResponse = .{
                 .config_options = try s.buildConfigOptions(a),
@@ -1429,9 +1995,10 @@ pub const Agent = struct {
             .ready => {},
         }
 
-        const opened = ManagedSession.create(self, tid, resolved_cwd, true, null, null) catch |err| switch (err) {
+        const opened = ManagedSession.create(self, tid, resolved_cwd, true, null, null, req.mcp_servers) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => return self.sendError(a, id, try protocol.RpcError.sessionNotFound(a, req.session_id)),
             error.WriterBusy => return self.sendError(a, id, .{ .code = protocol.ErrorCode.internal_error, .message = "Session is currently active in another process" }),
+            error.InvalidMcpConfig, error.McpUnsupported => return self.sendError(a, id, .{ .code = protocol.ErrorCode.invalid_params, .message = @errorName(err) }),
             else => return err,
         };
         var keep_opened = false;
@@ -1963,6 +2530,170 @@ pub const Agent = struct {
         });
     }
 
+    fn collectAuthMethods(self: *Agent, a: Allocator) ![]const protocol.AuthMethod {
+        // Per ACP v2, only advertise `authMethods` when a live `auth/login` & `auth/logout`
+        // handler is actually configured on this Agent.
+        if (self.opts.auth_handler) |h| {
+            return h.methods(h.context, a);
+        }
+        return &.{};
+    }
+
+    fn computeAuthStatus(self: *Agent, a: Allocator) !protocol.AuthStatusResponse {
+        if (self.opts.auth_handler) |h| {
+            if (h.status) |status_fn| return status_fn(h.context, a);
+        }
+        const active_choice: ?host.config.Choice = lookupModel(self.opts.config, self.opts.model_override) catch null;
+        const store: host.auth.Store = .{ .io = self.opts.io, .dir = self.opts.user_dir };
+
+        var accounts: std.ArrayList(protocol.AuthAccount) = .empty;
+        var seen_providers: std.ArrayList(Text) = .empty;
+        var active_state: ?protocol.AuthState = null;
+        var any_auth = false;
+        var any_unauth = false;
+        var any_anon = false;
+
+        for (self.opts.config.choices) |choice| {
+            var dup = false;
+            for (seen_providers.items) |pid| if (eql(u8, pid, choice.provider.id)) {
+                dup = true;
+                break;
+            };
+            if (dup) continue;
+            try seen_providers.append(a, choice.provider.id);
+
+            const is_active = if (active_choice) |ac| eql(u8, ac.provider.id, choice.provider.id) else false;
+            var state: protocol.AuthState = .unauthenticated;
+            var desc: Text = "Credentials missing";
+
+            if (choice.anonymous) {
+                state = .not_required;
+                desc = "No authentication required";
+                any_anon = true;
+            } else if (choice.oauth != null) {
+                if (store.hasValidOAuth(a, choice.target())) {
+                    state = .authenticated;
+                    desc = "OAuth session";
+                    any_auth = true;
+                } else {
+                    state = .unauthenticated;
+                    desc = "OAuth login required";
+                    any_unauth = true;
+                }
+            } else {
+                const stored_key = store.apiKey(a, choice.provider.id, choice.provider.base_url) catch null;
+                if (stored_key != null and stored_key.?.len != 0) {
+                    state = .authenticated;
+                    desc = "Stored API key";
+                    any_auth = true;
+                } else if (choice.environmentKey()) |env_name| {
+                    if (self.opts.environ_map.get(env_name)) |val| {
+                        if (val.len != 0) {
+                            state = .authenticated;
+                            desc = "Environment API key";
+                            any_auth = true;
+                        } else {
+                            any_unauth = true;
+                        }
+                    } else {
+                        any_unauth = true;
+                    }
+                } else {
+                    any_unauth = true;
+                }
+            }
+
+            if (is_active) active_state = state;
+            try accounts.append(a, .{
+                .label = choice.provider.id,
+                .description = desc,
+                .active = is_active,
+            });
+        }
+
+        const overall: protocol.AuthState = if (active_state) |st|
+            st
+        else if (seen_providers.items.len == 0)
+            .unknown
+        else if (any_auth)
+            .authenticated
+        else if (any_anon and !any_unauth)
+            .not_required
+        else
+            .unauthenticated;
+
+        return .{
+            .state = overall,
+            .accounts = accounts.items,
+        };
+    }
+
+    fn emitAuthStatusUpdate(self: *Agent, a: Allocator) void {
+        const status = self.computeAuthStatus(a) catch return;
+        const params = status.toJson(a) catch return;
+        const wire = protocol.encodeNotification(a, protocol.methods.auth_status_update, params) catch return;
+        self.opts.transport.writeFrame(wire) catch {};
+    }
+
+    fn handleAuthStatus(self: *Agent, a: Allocator, id: protocol.RequestId, params: ?V) !void {
+        if (params) |p| if (p != .object) {
+            return self.sendError(a, id, .{ .code = protocol.ErrorCode.invalid_params, .message = "Invalid auth/status params" });
+        };
+        const status = try self.computeAuthStatus(a);
+        return self.sendResponse(a, id, try status.toJson(a));
+    }
+
+    fn handleAuthLogin(self: *Agent, a: Allocator, id: protocol.RequestId, params: ?V) !void {
+        const methods = try self.collectAuthMethods(a);
+        if (methods.len == 0) {
+            return self.sendError(a, id, .{ .code = protocol.ErrorCode.method_not_found, .message = "Authentication login is not available" });
+        }
+        const p = params orelse return self.sendError(a, id, .{ .code = protocol.ErrorCode.invalid_params, .message = "Missing auth/login params" });
+        const req = protocol.LoginAuthRequest.fromJson(p) catch {
+            return self.sendError(a, id, .{ .code = protocol.ErrorCode.invalid_params, .message = "Invalid auth/login params" });
+        };
+        var found = false;
+        for (methods) |m| {
+            if (m.kind == .agent and eql(u8, m.method_id, req.method_id)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return self.sendError(a, id, .{ .code = protocol.ErrorCode.invalid_params, .message = "Unknown auth methodId" });
+        }
+        if (self.opts.auth_handler) |h| {
+            h.login(h.context, a, req.method_id) catch |err| {
+                return self.sendError(a, id, .{ .code = protocol.ErrorCode.internal_error, .message = @errorName(err) });
+            };
+            self.emitAuthStatusUpdate(a);
+            return self.sendResponse(a, id, .{ .object = .empty });
+        }
+        return self.sendError(a, id, .{ .code = protocol.ErrorCode.internal_error, .message = "Interactive OAuth login requires terminal CLI; run `octoii login`" });
+    }
+
+    fn handleAuthLogout(self: *Agent, a: Allocator, id: protocol.RequestId, params: ?V) !void {
+        const methods = try self.collectAuthMethods(a);
+        if (methods.len == 0) {
+            return self.sendError(a, id, .{ .code = protocol.ErrorCode.method_not_found, .message = "Authentication logout is not available" });
+        }
+        if (params) |p| if (p != .object) {
+            return self.sendError(a, id, .{ .code = protocol.ErrorCode.invalid_params, .message = "Invalid auth/logout params" });
+        };
+        if (self.opts.auth_handler) |h| {
+            h.logout(h.context, a) catch |err| {
+                return self.sendError(a, id, .{ .code = protocol.ErrorCode.internal_error, .message = @errorName(err) });
+            };
+        } else {
+            const store: host.auth.Store = .{ .io = self.opts.io, .dir = self.opts.user_dir };
+            for (methods) |m| if (m.kind == .agent) {
+                store.logout(a, m.method_id, false) catch {};
+            };
+        }
+        self.emitAuthStatusUpdate(a);
+        return self.sendResponse(a, id, .{ .object = .empty });
+    }
+
     fn buildConfigOptions(self: *Agent, a: Allocator, current_model: Text, current_reasoning: Text, required_tools: ?bool) ![]const protocol.SessionConfigOption {
         var model_opts: std.ArrayList(protocol.SessionConfigSelectOption) = .empty;
         for (self.opts.config.choices) |choice| {
@@ -2153,6 +2884,134 @@ fn newThreadId(io: Io) core.ThreadId {
 
 fn nowMs(io: Io) u64 {
     return host.driver.now(io);
+}
+
+fn cloneMcpServers(a: Allocator, servers: []const protocol.McpServer) ![]const protocol.McpServer {
+    if (servers.len == 0) return &.{};
+    const out = try a.alloc(protocol.McpServer, servers.len);
+    for (servers, 0..) |srv, i| {
+        out[i] = switch (srv) {
+            .stdio => |s| blk: {
+                const args = try a.alloc(Text, s.args.len);
+                for (s.args, 0..) |arg, j| args[j] = try a.dupe(u8, arg);
+                const env = try a.alloc(protocol.EnvVariable, s.env.len);
+                for (s.env, 0..) |ev, j| env[j] = .{
+                    .name = try a.dupe(u8, ev.name),
+                    .value = try a.dupe(u8, ev.value),
+                };
+                break :blk .{ .stdio = .{
+                    .name = try a.dupe(u8, s.name),
+                    .command = try a.dupe(u8, s.command),
+                    .args = args,
+                    .env = env,
+                } };
+            },
+            .http => |h| blk: {
+                const headers = try a.alloc(protocol.HttpHeader, h.headers.len);
+                for (h.headers, 0..) |hdr, j| headers[j] = .{
+                    .name = try a.dupe(u8, hdr.name),
+                    .value = try a.dupe(u8, hdr.value),
+                };
+                break :blk .{ .http = .{
+                    .name = try a.dupe(u8, h.name),
+                    .url = try a.dupe(u8, h.url),
+                    .headers = headers,
+                } };
+            },
+        };
+    }
+    return out;
+}
+
+fn effectiveEnvValue(env: []const protocol.EnvVariable, name: Text) ?Text {
+    var i = env.len;
+    while (i > 0) {
+        i -= 1;
+        if (eql(u8, env[i].name, name)) return env[i].value;
+    }
+    return null;
+}
+
+fn envMapsEqual(left: []const protocol.EnvVariable, right: []const protocol.EnvVariable) bool {
+    for (left) |e| {
+        const rv = effectiveEnvValue(right, e.name) orelse return false;
+        const lv = effectiveEnvValue(left, e.name).?;
+        if (!eql(u8, lv, rv)) return false;
+    }
+    for (right) |e| {
+        if (effectiveEnvValue(left, e.name) == null) return false;
+    }
+    return true;
+}
+
+fn effectiveHeaderValue(headers: []const protocol.HttpHeader, name: Text) ?Text {
+    var i = headers.len;
+    while (i > 0) {
+        i -= 1;
+        if (eql(u8, headers[i].name, name)) return headers[i].value;
+    }
+    return null;
+}
+
+fn headerMapsEqual(left: []const protocol.HttpHeader, right: []const protocol.HttpHeader) bool {
+    for (left) |h| {
+        const rv = effectiveHeaderValue(right, h.name) orelse return false;
+        const lv = effectiveHeaderValue(left, h.name).?;
+        if (!eql(u8, lv, rv)) return false;
+    }
+    for (right) |h| {
+        if (effectiveHeaderValue(left, h.name) == null) return false;
+    }
+    return true;
+}
+
+fn mcpServerName(srv: protocol.McpServer) Text {
+    return switch (srv) {
+        .stdio => |s| s.name,
+        .http => |h| h.name,
+    };
+}
+
+fn mcpServerEqual(l: protocol.McpServer, r: protocol.McpServer) bool {
+    if (std.meta.activeTag(l) != std.meta.activeTag(r)) return false;
+    return switch (l) {
+        .stdio => |ls| blk: {
+            const rs = r.stdio;
+            if (!eql(u8, ls.name, rs.name) or !eql(u8, ls.command, rs.command)) break :blk false;
+            if (ls.args.len != rs.args.len) break :blk false;
+            for (ls.args, rs.args) |la, ra| if (!eql(u8, la, ra)) break :blk false;
+            break :blk envMapsEqual(ls.env, rs.env);
+        },
+        .http => |lh| blk: {
+            const rh = r.http;
+            if (!eql(u8, lh.name, rh.name) or !eql(u8, lh.url, rh.url)) break :blk false;
+            break :blk headerMapsEqual(lh.headers, rh.headers);
+        },
+    };
+}
+
+fn mcpServersEqual(left: []const protocol.McpServer, right: []const protocol.McpServer) bool {
+    if (left.len != right.len) return false;
+    for (left) |l| {
+        const name = mcpServerName(l);
+        var matched = false;
+        for (right) |r| {
+            if (eql(u8, mcpServerName(r), name)) {
+                if (!mcpServerEqual(l, r)) return false;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) return false;
+    }
+    return true;
+}
+
+fn truncateUtf8(a: Allocator, s: Text, limit: usize) !Text {
+    if (s.len <= limit) return s;
+    var end = limit;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) end -= 1;
+    return std.fmt.allocPrint(a, "{s}...", .{s[0..end]});
 }
 
 fn findRoot(io: Io, cwd: Text, home: Text, gpa: Allocator) ![]u8 {

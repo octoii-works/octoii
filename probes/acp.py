@@ -156,9 +156,10 @@ class SchemaChecker:
             sess = caps.get("session", {})
             assert sess.get("prompt", {}).get("image") == {}
             assert sess.get("delete") == {} and sess.get("options") == {} and sess.get("title") == {}
-            for unadvertised in ("mcp", "additionalDirectories", "systemPrompt"):
+            for unadvertised in ("additionalDirectories", "systemPrompt"):
                 assert unadvertised not in sess, (unadvertised, sess)
-            assert "auth" not in caps, caps
+            assert sess.get("mcp") == {"stdio": {}, "http": {}}, sess
+            assert caps.get("auth") == {"status": {}}, caps
         elif def_name == "Error":
             assert isinstance(payload["code"], int) and isinstance(payload["message"], str)
             if payload["code"] == -32022:

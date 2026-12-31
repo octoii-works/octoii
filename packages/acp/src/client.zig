@@ -22,9 +22,13 @@ pub const UpdateCallback = struct {
 
 pub const ReverseHandlers = struct {
     context: *anyopaque,
-    request_permission: ?*const fn (*anyopaque, Allocator, protocol.RequestPermissionRequest) anyerror!protocol.RequestPermissionResponse = null,
-    elicitation_create: ?*const fn (*anyopaque, Allocator, protocol.CreateElicitationRequest) anyerror!protocol.CreateElicitationResponse = null,
+    request_permission: ?*const fn (*anyopaque, Allocator, u64, protocol.RequestId, protocol.RequestPermissionRequest) anyerror!protocol.RequestPermissionResponse = null,
+    elicitation_create: ?*const fn (*anyopaque, Allocator, u64, protocol.RequestId, protocol.CreateElicitationRequest) anyerror!protocol.CreateElicitationResponse = null,
     elicitation_complete: ?*const fn (*anyopaque, Text) void = null,
+    auth_status_update: ?*const fn (*anyopaque, protocol.AuthStatusUpdateNotification) void = null,
+    cancel_request: ?*const fn (*anyopaque, protocol.RequestId) void = null,
+    on_reverse_done: ?*const fn (*anyopaque, u64) void = null,
+    on_disconnect: ?*const fn (*anyopaque) void = null,
 };
 
 pub const RpcCallError = error{
@@ -74,6 +78,7 @@ pub const Client = struct {
     handlers: ?ReverseHandlers = null,
     lock: Io.Mutex = .init,
     next_id: i64 = 1,
+    next_reverse_seq: u64 = 1,
     pending: std.ArrayList(*PendingCall) = .empty,
     sessions: std.ArrayList(*TrackedSession) = .empty,
     state_changed: Io.Event = .unset,
@@ -128,7 +133,7 @@ pub const Client = struct {
         req: protocol.InitializeRequest,
     ) !protocol.InitializeResponse {
         const result = try self.call(a, protocol.methods.initialize, try req.toJson(a));
-        const resp = try protocol.InitializeResponse.fromJson(result);
+        const resp = try protocol.InitializeResponse.fromJson(a, result);
         if (resp.protocol_version != protocol.protocol_version) return error.UnsupportedProtocolVersion;
         return resp;
     }
@@ -215,6 +220,20 @@ pub const Client = struct {
     pub fn cancelToolCall(self: *Client, a: Allocator, session_id: Text, tool_call_id: Text) !void {
         const req: protocol.CancelToolCallRequest = .{ .session_id = session_id, .tool_call_id = tool_call_id };
         _ = try self.call(a, protocol.methods.tool_call_cancel, try req.toJson(a));
+    }
+
+    pub fn authStatus(self: *Client, a: Allocator) !protocol.AuthStatusResponse {
+        const result = try self.call(a, protocol.methods.auth_status, .{ .object = .empty });
+        return protocol.AuthStatusResponse.fromJson(a, result);
+    }
+
+    pub fn authLogin(self: *Client, a: Allocator, method_id: Text) !void {
+        const req: protocol.LoginAuthRequest = .{ .method_id = method_id };
+        _ = try self.call(a, protocol.methods.auth_login, try req.toJson(a));
+    }
+
+    pub fn authLogout(self: *Client, a: Allocator) !void {
+        _ = try self.call(a, protocol.methods.auth_logout, .{ .object = .empty });
     }
 
     pub fn cancelRequest(self: *Client, a: Allocator, request_id: protocol.RequestId) !void {
@@ -355,6 +374,10 @@ pub const Client = struct {
     }
 
     fn readerLoop(self: *Client) void {
+        var reverse_group: Io.Group = .init;
+        defer reverse_group.cancel(self.io);
+        // LIFO defer order: notify disconnect & wake pending calls/handlers BEFORE
+        // `reverse_group.cancel` joins any in-flight reverse request tasks.
         defer {
             self.reader_stopped.store(true, .release);
             self.lock.lockUncancelable(self.io);
@@ -366,6 +389,7 @@ pub const Client = struct {
             }
             self.state_changed.set(self.io);
             self.lock.unlock(self.io);
+            if (self.handlers) |h| if (h.on_disconnect) |cb| cb(h.context);
             self.reader_done.set(self.io);
         }
         var arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -434,21 +458,68 @@ pub const Client = struct {
                         const params = note.params orelse continue;
                         const parsed = protocol.CompleteElicitationNotification.fromJson(params) catch continue;
                         if (self.handlers) |h| if (h.elicitation_complete) |cb| cb(h.context, parsed.elicitation_id);
+                    } else if (eql(u8, note.method, protocol.methods.auth_status_update)) {
+                        const params = note.params orelse continue;
+                        const parsed = protocol.AuthStatusUpdateNotification.fromJson(a, params) catch continue;
+                        if (self.handlers) |h| if (h.auth_status_update) |cb| cb(h.context, parsed);
+                    } else if (eql(u8, note.method, protocol.methods.cancel_request)) {
+                        const params = note.params orelse continue;
+                        const parsed = protocol.CancelRequestNotification.fromJson(params) catch continue;
+                        if (self.handlers) |h| if (h.cancel_request) |cb| cb(h.context, parsed.request_id);
                     }
                 },
                 .request => |req| {
-                    self.handleReverseRequest(a, req.id, req.method, req.params);
+                    // Stamp arrival order serially on readerLoop before spawning the async
+                    // reverse-request task so interactive UIs can preserve strict wire FIFO.
+                    const is_interactive = eql(u8, req.method, protocol.methods.session_request_permission) or
+                        eql(u8, req.method, protocol.methods.elicitation_create);
+                    const seq: u64 = if (is_interactive) blk: {
+                        const s = self.next_reverse_seq;
+                        self.next_reverse_seq += 1;
+                        break :blk s;
+                    } else 0;
+                    const owned_frame = self.gpa.dupe(u8, frame) catch {
+                        if (seq != 0) if (self.handlers) |h| if (h.on_reverse_done) |cb| cb(h.context, seq);
+                        continue;
+                    };
+                    reverse_group.concurrent(self.io, reverseRequestTask, .{ self, seq, owned_frame }) catch {
+                        self.gpa.free(owned_frame);
+                        if (seq != 0) if (self.handlers) |h| if (h.on_reverse_done) |cb| cb(h.context, seq);
+                        continue;
+                    };
                 },
             }
         }
     }
 
-    fn handleReverseRequest(self: *Client, a: Allocator, id: protocol.RequestId, method: Text, params: ?V) void {
+    fn reverseRequestTask(self: *Client, seq: u64, owned_frame: []u8) void {
+        defer self.gpa.free(owned_frame);
+        defer if (seq != 0) if (self.handlers) |h| if (h.on_reverse_done) |cb| cb(h.context, seq);
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const msg = protocol.decodeMessage(a, owned_frame) catch return;
+        if (msg == .request) {
+            self.handleReverseRequest(a, seq, msg.request.id, msg.request.method, msg.request.params);
+        }
+    }
+
+    fn handleReverseRequest(self: *Client, a: Allocator, seq: u64, id: protocol.RequestId, method: Text, params: ?V) void {
         if (eql(u8, method, protocol.methods.session_request_permission)) {
             const p = params orelse return self.replyErr(a, id, protocol.ErrorCode.invalid_params, "Missing params");
             const parsed = protocol.RequestPermissionRequest.fromJson(a, p) catch return self.replyErr(a, id, protocol.ErrorCode.invalid_params, "Invalid permission request");
+            // Per ACP v2 x-state, upsert subject.toolCall into stored session state before showing prompt.
+            if (parsed.subject) |sub| {
+                if (sub == .tool_call) {
+                    self.lock.lock(self.io) catch return;
+                    if (self.ensureSessionLocked(parsed.session_id)) |s| {
+                        s.state.apply(.{ .tool_call_update = sub.tool_call }) catch {};
+                    } else |_| {}
+                    self.lock.unlock(self.io);
+                }
+            }
             if (self.handlers) |h| if (h.request_permission) |cb| {
-                const resp = cb(h.context, a, parsed) catch return self.replyErr(a, id, protocol.ErrorCode.internal_error, "Permission handler failed");
+                const resp = cb(h.context, a, seq, id, parsed) catch return self.replyErr(a, id, protocol.ErrorCode.internal_error, "Permission handler failed");
                 const wire = protocol.encodeResponse(a, id, resp.toJson(a) catch return) catch return;
                 self.transport.writeFrame(wire) catch {};
                 return;
@@ -462,7 +533,7 @@ pub const Client = struct {
             const p = params orelse return self.replyErr(a, id, protocol.ErrorCode.invalid_params, "Missing params");
             const parsed = protocol.CreateElicitationRequest.fromJson(p) catch return self.replyErr(a, id, protocol.ErrorCode.invalid_params, "Invalid elicitation request");
             if (self.handlers) |h| if (h.elicitation_create) |cb| {
-                const resp = cb(h.context, a, parsed) catch return self.replyErr(a, id, protocol.ErrorCode.internal_error, "Elicitation handler failed");
+                const resp = cb(h.context, a, seq, id, parsed) catch return self.replyErr(a, id, protocol.ErrorCode.internal_error, "Elicitation handler failed");
                 const wire = protocol.encodeResponse(a, id, resp.toJson(a) catch return) catch return;
                 self.transport.writeFrame(wire) catch {};
                 return;

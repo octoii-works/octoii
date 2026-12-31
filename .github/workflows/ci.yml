@@ -74,7 +74,9 @@ jobs:
       - name: Check native CLI, recovery and MCP against offline fixtures
         run: python3 probes/cli.py
       - name: Check bidirectional ACP v2 stdio agent against offline fixtures
-        run: python3 probes/acp.py zig-out/bin/octoii
+        run: |
+          python3 probes/acp.py zig-out/bin/octoii
+          python3 probes/acp_2b.py zig-out/bin/octoii
       - name: Compare installed schemas with offline CLI validation
         if: runner.os == 'Linux'
         run: |

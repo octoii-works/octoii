@@ -59,10 +59,10 @@ octoii/
 │       ├── schemas/                  # acp-v2.schema.json、meta.json（官方 ACP v2 规范快照）
 │       └── src/                      # wire.zig (@import("octoii_acp_wire"))、root.zig (@import("octoii_acp"))、protocol、framing、session_state、transport、client、agent、tests
 ├── apps/
-│   └── cli/                          # 【终端 TUI 前端 + `octoii --acp` 入口，装配 core + extensions + host + mcp + acp】
-│       └── src/                      # main.zig、cli.zig、interaction.zig、login.zig、terminal.zig、tool_report.zig
+│   └── cli/                          # 【终端 TUI 前端 + `octoii --acp` / `octoii --connect`，装配 core + extensions + host + mcp + acp】
+│       └── src/                      # main.zig、cli.zig、acp_mcp.zig、acp_client.zig、interaction.zig、login.zig、terminal.zig、tool_report.zig
 ├── docs/                             # 架构、规范、嵌入参考与路线图
-└── probes/                           # 跨宿主与端到端验证套件（含 probes/acp.py）
+└── probes/                           # 跨宿主与端到端验证套件（含 probes/acp.py 与 probes/acp_2b.py）
 ```
 
 依赖方向由 Zig 模块 `.imports` 强制无环：

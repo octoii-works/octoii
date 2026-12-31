@@ -339,8 +339,29 @@ pub const PromptCapabilities = struct {
     }
 };
 
+pub const McpCapabilities = struct {
+    stdio: bool = false,
+    http: bool = false,
+
+    pub fn toJson(self: McpCapabilities, a: Allocator) !V {
+        var obj: std.json.ObjectMap = .empty;
+        if (self.stdio) try obj.put(a, "stdio", .{ .object = .empty });
+        if (self.http) try obj.put(a, "http", .{ .object = .empty });
+        return .{ .object = obj };
+    }
+
+    pub fn fromJson(val: V) !McpCapabilities {
+        if (val != .object) return error.InvalidParams;
+        return .{
+            .stdio = hasObject(val.object, "stdio"),
+            .http = hasObject(val.object, "http"),
+        };
+    }
+};
+
 pub const SessionCapabilities = struct {
     prompt: ?PromptCapabilities = null,
+    mcp: ?McpCapabilities = null,
     delete: bool = false,
     options: bool = false,
     title: bool = false,
@@ -348,6 +369,9 @@ pub const SessionCapabilities = struct {
     pub fn toJson(self: SessionCapabilities, a: Allocator) !V {
         var obj: std.json.ObjectMap = .empty;
         if (self.prompt) |p| try obj.put(a, "prompt", try p.toJson(a));
+        if (self.mcp) |m| {
+            if (m.stdio or m.http) try obj.put(a, "mcp", try m.toJson(a));
+        }
         if (self.delete) try obj.put(a, "delete", .{ .object = .empty });
         if (self.options) try obj.put(a, "options", .{ .object = .empty });
         if (self.title) try obj.put(a, "title", .{ .object = .empty });
@@ -360,8 +384,13 @@ pub const SessionCapabilities = struct {
             (if (pv == .null) null else try PromptCapabilities.fromJson(pv))
         else
             null;
+        const mcp: ?McpCapabilities = if (val.object.get("mcp")) |mv|
+            (if (mv == .null) null else try McpCapabilities.fromJson(mv))
+        else
+            null;
         return .{
             .prompt = prompt,
+            .mcp = mcp,
             .delete = hasObject(val.object, "delete"),
             .options = hasObject(val.object, "options"),
             .title = hasObject(val.object, "title"),
@@ -369,12 +398,31 @@ pub const SessionCapabilities = struct {
     }
 };
 
+pub const AgentAuthCapabilities = struct {
+    status: bool = false,
+
+    pub fn toJson(self: AgentAuthCapabilities, a: Allocator) !V {
+        var obj: std.json.ObjectMap = .empty;
+        if (self.status) try obj.put(a, "status", .{ .object = .empty });
+        return .{ .object = obj };
+    }
+
+    pub fn fromJson(val: V) !AgentAuthCapabilities {
+        if (val != .object) return error.InvalidParams;
+        return .{ .status = hasObject(val.object, "status") };
+    }
+};
+
 pub const AgentCapabilities = struct {
     session: ?SessionCapabilities = null,
+    auth: ?AgentAuthCapabilities = null,
 
     pub fn toJson(self: AgentCapabilities, a: Allocator) !V {
         var obj: std.json.ObjectMap = .empty;
         if (self.session) |s| try obj.put(a, "session", try s.toJson(a));
+        if (self.auth) |au| {
+            if (au.status) try obj.put(a, "auth", try au.toJson(a));
+        }
         return .{ .object = obj };
     }
 
@@ -384,16 +432,26 @@ pub const AgentCapabilities = struct {
             (if (sv == .null) null else try SessionCapabilities.fromJson(sv))
         else
             null;
-        return .{ .session = session };
+        const auth: ?AgentAuthCapabilities = if (val.object.get("auth")) |av|
+            (if (av == .null) null else try AgentAuthCapabilities.fromJson(av))
+        else
+            null;
+        return .{ .session = session, .auth = auth };
     }
 };
 
 pub const ClientCapabilities = struct {
+    auth_terminal: bool = false,
     elicitation_form: bool = false,
     elicitation_url: bool = false,
 
     pub fn toJson(self: ClientCapabilities, a: Allocator) !V {
         var obj: std.json.ObjectMap = .empty;
+        if (self.auth_terminal) {
+            var au: std.json.ObjectMap = .empty;
+            try au.put(a, "terminal", .{ .object = .empty });
+            try obj.put(a, "auth", .{ .object = au });
+        }
         if (self.elicitation_form or self.elicitation_url) {
             var el: std.json.ObjectMap = .empty;
             if (self.elicitation_form) try el.put(a, "form", .{ .object = .empty });
@@ -405,15 +463,67 @@ pub const ClientCapabilities = struct {
 
     pub fn fromJson(val: V) !ClientCapabilities {
         if (val != .object) return error.InvalidParams;
+        var out: ClientCapabilities = .{};
+        if (val.object.get("auth")) |av| {
+            if (av == .object) out.auth_terminal = hasObject(av.object, "terminal");
+        }
         if (val.object.get("elicitation")) |ev| {
             if (ev == .object) {
-                return .{
-                    .elicitation_form = hasObject(ev.object, "form"),
-                    .elicitation_url = hasObject(ev.object, "url"),
-                };
+                out.elicitation_form = hasObject(ev.object, "form");
+                out.elicitation_url = hasObject(ev.object, "url");
             }
         }
-        return .{};
+        return out;
+    }
+};
+
+pub const AuthMethod = struct {
+    pub const Kind = enum { agent, terminal, other };
+
+    kind: Kind = .agent,
+    method_id: Text,
+    name: Text,
+    description: ?Text = null,
+    other_type: ?Text = null,
+    raw_object: ?V = null,
+
+    pub fn toJson(self: AuthMethod, a: Allocator) !V {
+        if (self.kind == .other) {
+            if (self.raw_object) |raw| {
+                if (raw == .object) {
+                    var copy: std.json.ObjectMap = .empty;
+                    var it = raw.object.iterator();
+                    while (it.next()) |e| try copy.put(a, e.key_ptr.*, e.value_ptr.*);
+                    return .{ .object = copy };
+                }
+            }
+        }
+        var obj: std.json.ObjectMap = .empty;
+        const kind_str: Text = switch (self.kind) {
+            .agent => "agent",
+            .terminal => "terminal",
+            .other => self.other_type orelse "_unknown",
+        };
+        try obj.put(a, "type", .{ .string = kind_str });
+        try obj.put(a, "methodId", .{ .string = self.method_id });
+        try obj.put(a, "name", .{ .string = self.name });
+        if (self.description) |d| try obj.put(a, "description", .{ .string = d });
+        return .{ .object = obj };
+    }
+
+    pub fn fromJson(val: V) !AuthMethod {
+        if (val != .object) return error.InvalidParams;
+        const kind_str = try reqStr(val.object, "type");
+        const mid = try reqStr(val.object, "methodId");
+        const name = try reqStr(val.object, "name");
+        const desc = try optStr(val.object, "description");
+        if (eql(u8, kind_str, "agent")) {
+            return .{ .kind = .agent, .method_id = mid, .name = name, .description = desc };
+        }
+        if (eql(u8, kind_str, "terminal")) {
+            return .{ .kind = .terminal, .method_id = mid, .name = name, .description = desc };
+        }
+        return .{ .kind = .other, .method_id = mid, .name = name, .description = desc, .other_type = kind_str, .raw_object = val };
     }
 };
 
@@ -452,16 +562,22 @@ pub const InitializeResponse = struct {
     protocol_version: u16 = protocol_version,
     info: Implementation,
     capabilities: AgentCapabilities = .{},
+    auth_methods: []const AuthMethod = &.{},
 
     pub fn toJson(self: InitializeResponse, a: Allocator) !V {
         var obj: std.json.ObjectMap = .empty;
         try obj.put(a, "protocolVersion", .{ .integer = self.protocol_version });
         try obj.put(a, "info", try self.info.toJson(a));
         try obj.put(a, "capabilities", try self.capabilities.toJson(a));
+        if (self.auth_methods.len != 0) {
+            var arr = std.json.Array.init(a);
+            for (self.auth_methods) |m| try arr.append(try m.toJson(a));
+            try obj.put(a, "authMethods", .{ .array = arr });
+        }
         return .{ .object = obj };
     }
 
-    pub fn fromJson(val: V) !InitializeResponse {
+    pub fn fromJson(a: Allocator, val: V) !InitializeResponse {
         if (val != .object) return error.InvalidParams;
         const pv = val.object.get("protocolVersion") orelse return error.InvalidParams;
         if (pv != .integer) return error.InvalidParams;
@@ -471,10 +587,20 @@ pub const InitializeResponse = struct {
             (if (cv == .object) try AgentCapabilities.fromJson(cv) else .{})
         else
             .{};
+        var methods_list: std.ArrayList(AuthMethod) = .empty;
+        if (val.object.get("authMethods")) |mv| {
+            if (mv == .array) {
+                for (mv.array.items) |item| {
+                    const parsed = AuthMethod.fromJson(item) catch continue;
+                    try methods_list.append(a, parsed);
+                }
+            }
+        }
         return .{
             .protocol_version = version,
             .info = try Implementation.fromJson(info_v),
             .capabilities = caps,
+            .auth_methods = methods_list.items,
         };
     }
 };
@@ -746,9 +872,210 @@ fn decodeInitialConfigOptions(a: Allocator, val: V) ![]const InitialConfigOption
     return list.items;
 }
 
+pub const EnvVariable = struct {
+    name: Text,
+    value: Text,
+
+    pub fn toJson(self: EnvVariable, a: Allocator) !V {
+        var obj: std.json.ObjectMap = .empty;
+        try obj.put(a, "name", .{ .string = self.name });
+        try obj.put(a, "value", .{ .string = self.value });
+        return .{ .object = obj };
+    }
+
+    pub fn fromJson(val: V) !EnvVariable {
+        if (val != .object) return error.InvalidParams;
+        const name = try reqStr(val.object, "name");
+        const value = try reqStr(val.object, "value");
+        if (name.len == 0 or std.mem.findAny(u8, name, "=:\r\n\x00") != null or std.mem.findScalar(u8, value, 0) != null) {
+            return error.InvalidParams;
+        }
+        return .{ .name = name, .value = value };
+    }
+};
+
+pub const HttpHeader = struct {
+    name: Text,
+    value: Text,
+
+    pub fn toJson(self: HttpHeader, a: Allocator) !V {
+        var obj: std.json.ObjectMap = .empty;
+        try obj.put(a, "name", .{ .string = self.name });
+        try obj.put(a, "value", .{ .string = self.value });
+        return .{ .object = obj };
+    }
+
+    pub fn fromJson(val: V) !HttpHeader {
+        if (val != .object) return error.InvalidParams;
+        const name = try reqStr(val.object, "name");
+        const value = try reqStr(val.object, "value");
+        if (name.len == 0 or name.len > 128) return error.InvalidParams;
+        for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-') return error.InvalidParams;
+        if (std.ascii.startsWithIgnoreCase(name, "Mcp-Param-")) return error.InvalidParams;
+        for ([_]Text{
+            "Host",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Connection",
+            "Content-Type",
+            "Accept",
+            "Mcp-Session-Id",
+            "MCP-Protocol-Version",
+            "Mcp-Method",
+            "Mcp-Name",
+            "Last-Event-ID",
+        }) |reserved| {
+            if (std.ascii.eqlIgnoreCase(name, reserved)) return error.InvalidParams;
+        }
+        if (std.mem.findAny(u8, value, "\r\n\x00") != null) return error.InvalidParams;
+        return .{ .name = name, .value = value };
+    }
+};
+
+pub const McpServer = union(enum) {
+    stdio: struct {
+        name: Text,
+        command: Text,
+        args: []const Text = &.{},
+        env: []const EnvVariable = &.{},
+    },
+    http: struct {
+        name: Text,
+        url: Text,
+        headers: []const HttpHeader = &.{},
+    },
+
+    pub fn serverName(self: McpServer) Text {
+        return switch (self) {
+            .stdio => |s| s.name,
+            .http => |h| h.name,
+        };
+    }
+
+    pub fn toJson(self: McpServer, a: Allocator) !V {
+        var obj: std.json.ObjectMap = .empty;
+        switch (self) {
+            .stdio => |s| {
+                try obj.put(a, "type", .{ .string = "stdio" });
+                try obj.put(a, "name", .{ .string = s.name });
+                try obj.put(a, "command", .{ .string = s.command });
+                if (s.args.len != 0) {
+                    var arr = std.json.Array.init(a);
+                    for (s.args) |arg| try arr.append(.{ .string = arg });
+                    try obj.put(a, "args", .{ .array = arr });
+                }
+                if (s.env.len != 0) {
+                    var arr = std.json.Array.init(a);
+                    for (s.env) |ev| try arr.append(try ev.toJson(a));
+                    try obj.put(a, "env", .{ .array = arr });
+                }
+            },
+            .http => |h| {
+                try obj.put(a, "type", .{ .string = "http" });
+                try obj.put(a, "name", .{ .string = h.name });
+                try obj.put(a, "url", .{ .string = h.url });
+                if (h.headers.len != 0) {
+                    var arr = std.json.Array.init(a);
+                    for (h.headers) |hdr| try arr.append(try hdr.toJson(a));
+                    try obj.put(a, "headers", .{ .array = arr });
+                }
+            },
+        }
+        return .{ .object = obj };
+    }
+
+    pub fn fromJson(a: Allocator, val: V) !McpServer {
+        if (val != .object) return error.InvalidParams;
+        const kind = try reqStr(val.object, "type");
+        const name = try reqStr(val.object, "name");
+        if (name.len == 0 or name.len > 128 or std.mem.findScalar(u8, name, '.') != null or
+            eql(u8, name, "mcp") or eql(u8, name, "execute"))
+        {
+            return error.InvalidParams;
+        }
+        for (name) |ch| if (ch < 33 or ch == 127) return error.InvalidParams;
+
+        if (eql(u8, kind, "stdio")) {
+            const command = try reqStr(val.object, "command");
+            if (command.len == 0 or !std.fs.path.isAbsolute(command) or std.mem.findScalar(u8, command, 0) != null) {
+                return error.InvalidParams;
+            }
+            var args_list: std.ArrayList(Text) = .empty;
+            if (val.object.get("args")) |av| {
+                if (av != .null) {
+                    if (av != .array or av.array.items.len > 256) return error.InvalidParams;
+                    for (av.array.items) |it| {
+                        if (it != .string or std.mem.findScalar(u8, it.string, 0) != null) return error.InvalidParams;
+                        try args_list.append(a, it.string);
+                    }
+                }
+            }
+            var env_list: std.ArrayList(EnvVariable) = .empty;
+            if (val.object.get("env")) |ev| {
+                if (ev != .null) {
+                    if (ev != .array or ev.array.items.len > 64) return error.InvalidParams;
+                    for (ev.array.items) |it| {
+                        try env_list.append(a, try EnvVariable.fromJson(it));
+                    }
+                }
+            }
+            return .{ .stdio = .{
+                .name = name,
+                .command = command,
+                .args = args_list.items,
+                .env = env_list.items,
+            } };
+        }
+
+        if (eql(u8, kind, "http")) {
+            const url = try reqStr(val.object, "url");
+            if (url.len == 0 or url.len > 4096) return error.InvalidParams;
+            for (url) |ch| if (ch <= 32 or ch == 127 or ch == '\\') return error.InvalidParams;
+            const uri = std.Uri.parse(url) catch return error.InvalidParams;
+            if (uri.host == null or uri.user != null or uri.password != null or uri.fragment != null or
+                (!eql(u8, uri.scheme, "http") and !eql(u8, uri.scheme, "https")))
+            {
+                return error.InvalidParams;
+            }
+            var hdr_list: std.ArrayList(HttpHeader) = .empty;
+            if (val.object.get("headers")) |hv| {
+                if (hv != .null) {
+                    if (hv != .array or hv.array.items.len > 64) return error.InvalidParams;
+                    for (hv.array.items) |it| {
+                        const h = try HttpHeader.fromJson(it);
+                        try hdr_list.append(a, h);
+                    }
+                }
+            }
+            return .{ .http = .{
+                .name = name,
+                .url = url,
+                .headers = hdr_list.items,
+            } };
+        }
+
+        return error.InvalidParams;
+    }
+};
+
+fn decodeMcpServers(a: Allocator, val: V) ![]const McpServer {
+    if (val == .null) return &.{};
+    if (val != .array or val.array.items.len > 16) return error.InvalidParams;
+    var list: std.ArrayList(McpServer) = .empty;
+    for (val.array.items) |item| {
+        const parsed = try McpServer.fromJson(a, item);
+        for (list.items) |prev| {
+            if (eql(u8, prev.serverName(), parsed.serverName())) return error.InvalidParams;
+        }
+        try list.append(a, parsed);
+    }
+    return list.items;
+}
+
 pub const NewSessionRequest = struct {
     cwd: Text,
     config_options: []const InitialConfigOption = &.{},
+    mcp_servers: []const McpServer = &.{},
 
     pub fn toJson(self: NewSessionRequest, a: Allocator) !V {
         var obj: std.json.ObjectMap = .empty;
@@ -758,6 +1085,11 @@ pub const NewSessionRequest = struct {
             for (self.config_options) |opt| try arr.append(try opt.toJson(a));
             try obj.put(a, "configOptions", .{ .array = arr });
         }
+        if (self.mcp_servers.len != 0) {
+            var arr = std.json.Array.init(a);
+            for (self.mcp_servers) |srv| try arr.append(try srv.toJson(a));
+            try obj.put(a, "mcpServers", .{ .array = arr });
+        }
         return .{ .object = obj };
     }
 
@@ -766,7 +1098,8 @@ pub const NewSessionRequest = struct {
         const cwd = try reqStr(val.object, "cwd");
         if (cwd.len == 0) return error.InvalidParams;
         const opts = if (val.object.get("configOptions")) |cv| try decodeInitialConfigOptions(a, cv) else &.{};
-        return .{ .cwd = cwd, .config_options = opts };
+        const servers = if (val.object.get("mcpServers")) |mv| try decodeMcpServers(a, mv) else &.{};
+        return .{ .cwd = cwd, .config_options = opts, .mcp_servers = servers };
     }
 };
 
@@ -826,6 +1159,7 @@ pub const ResumeSessionRequest = struct {
     cwd: Text,
     replay_from: ?ReplayFrom = null,
     config_options: []const InitialConfigOption = &.{},
+    mcp_servers: []const McpServer = &.{},
 
     pub fn toJson(self: ResumeSessionRequest, a: Allocator) !V {
         var obj: std.json.ObjectMap = .empty;
@@ -836,6 +1170,11 @@ pub const ResumeSessionRequest = struct {
             var arr = std.json.Array.init(a);
             for (self.config_options) |opt| try arr.append(try opt.toJson(a));
             try obj.put(a, "configOptions", .{ .array = arr });
+        }
+        if (self.mcp_servers.len != 0) {
+            var arr = std.json.Array.init(a);
+            for (self.mcp_servers) |srv| try arr.append(try srv.toJson(a));
+            try obj.put(a, "mcpServers", .{ .array = arr });
         }
         return .{ .object = obj };
     }
@@ -850,7 +1189,8 @@ pub const ResumeSessionRequest = struct {
         else
             null;
         const opts = if (val.object.get("configOptions")) |cv| try decodeInitialConfigOptions(a, cv) else &.{};
-        return .{ .session_id = sid, .cwd = cwd, .replay_from = rf, .config_options = opts };
+        const servers = if (val.object.get("mcpServers")) |mv| try decodeMcpServers(a, mv) else &.{};
+        return .{ .session_id = sid, .cwd = cwd, .replay_from = rf, .config_options = opts, .mcp_servers = servers };
     }
 };
 
@@ -1864,10 +2204,68 @@ pub const PermissionOption = struct {
     }
 };
 
+pub const PermissionSubject = union(enum) {
+    tool_call: ToolCallUpdate,
+    command: struct {
+        command: Text,
+        cwd: Text,
+        tool_call_id: ?Text = null,
+        terminal_id: ?Text = null,
+    },
+    other: struct {
+        kind: Text,
+        raw: V,
+    },
+
+    pub fn toJson(self: PermissionSubject, a: Allocator) !V {
+        var obj: std.json.ObjectMap = .empty;
+        switch (self) {
+            .tool_call => |tc| {
+                try obj.put(a, "type", .{ .string = "tool_call" });
+                var tc_obj: std.json.ObjectMap = .empty;
+                try tc.putFields(a, &tc_obj);
+                try obj.put(a, "toolCall", .{ .object = tc_obj });
+            },
+            .command => |cmd| {
+                try obj.put(a, "type", .{ .string = "command" });
+                try obj.put(a, "command", .{ .string = cmd.command });
+                try obj.put(a, "cwd", .{ .string = cmd.cwd });
+                if (cmd.tool_call_id) |tid| try obj.put(a, "toolCallId", .{ .string = tid });
+                if (cmd.terminal_id) |term| try obj.put(a, "terminalId", .{ .string = term });
+            },
+            .other => |o| {
+                if (o.raw == .object) return o.raw;
+                try obj.put(a, "type", .{ .string = o.kind });
+            },
+        }
+        return .{ .object = obj };
+    }
+
+    pub fn fromJson(a: Allocator, val: V) !PermissionSubject {
+        if (val != .object) return error.InvalidParams;
+        const kind = try reqStr(val.object, "type");
+        if (eql(u8, kind, "tool_call")) {
+            const tv = val.object.get("toolCall") orelse return error.InvalidParams;
+            if (tv != .object) return error.InvalidParams;
+            return .{ .tool_call = try ToolCallUpdate.fromObject(a, tv.object) };
+        }
+        if (eql(u8, kind, "command")) {
+            return .{ .command = .{
+                .command = try reqStr(val.object, "command"),
+                .cwd = try reqStr(val.object, "cwd"),
+                .tool_call_id = try optStr(val.object, "toolCallId"),
+                .terminal_id = try optStr(val.object, "terminalId"),
+            } };
+        }
+        return .{ .other = .{ .kind = kind, .raw = val } };
+    }
+};
+
 pub const RequestPermissionRequest = struct {
     session_id: Text,
     title: Text,
     description: ?Text = null,
+    subject: ?PermissionSubject = null,
     options: []const PermissionOption,
 
     pub fn toJson(self: RequestPermissionRequest, a: Allocator) !V {
@@ -1875,6 +2273,7 @@ pub const RequestPermissionRequest = struct {
         try obj.put(a, "sessionId", .{ .string = self.session_id });
         try obj.put(a, "title", .{ .string = self.title });
         if (self.description) |d| try obj.put(a, "description", .{ .string = d });
+        if (self.subject) |sub| try obj.put(a, "subject", try sub.toJson(a));
         var arr = std.json.Array.init(a);
         for (self.options) |opt| try arr.append(try opt.toJson(a));
         try obj.put(a, "options", .{ .array = arr });
@@ -1884,13 +2283,18 @@ pub const RequestPermissionRequest = struct {
     pub fn fromJson(a: Allocator, val: V) !RequestPermissionRequest {
         if (val != .object) return error.InvalidParams;
         const ov = val.object.get("options") orelse return error.InvalidParams;
-        if (ov != .array) return error.InvalidParams;
+        if (ov != .array or ov.array.items.len == 0) return error.InvalidParams;
         var list: std.ArrayList(PermissionOption) = .empty;
         for (ov.array.items) |it| try list.append(a, try PermissionOption.fromJson(it));
+        const subject: ?PermissionSubject = if (val.object.get("subject")) |sv|
+            (if (sv == .null) null else try PermissionSubject.fromJson(a, sv))
+        else
+            null;
         return .{
             .session_id = try reqStr(val.object, "sessionId"),
             .title = try reqStr(val.object, "title"),
             .description = try optStr(val.object, "description"),
+            .subject = subject,
             .options = list.items,
         };
     }
@@ -1899,6 +2303,7 @@ pub const RequestPermissionRequest = struct {
 pub const RequestPermissionOutcome = union(enum) {
     cancelled,
     selected: Text,
+    other: Text,
 
     pub fn toJson(self: RequestPermissionOutcome, a: Allocator) !V {
         var obj: std.json.ObjectMap = .empty;
@@ -1908,6 +2313,7 @@ pub const RequestPermissionOutcome = union(enum) {
                 try obj.put(a, "outcome", .{ .string = "selected" });
                 try obj.put(a, "optionId", .{ .string = oid });
             },
+            .other => |tag| try obj.put(a, "outcome", .{ .string = tag }),
         }
         return .{ .object = obj };
     }
@@ -1917,7 +2323,7 @@ pub const RequestPermissionOutcome = union(enum) {
         const tag = try reqStr(val.object, "outcome");
         if (eql(u8, tag, "cancelled")) return .cancelled;
         if (eql(u8, tag, "selected")) return .{ .selected = try reqStr(val.object, "optionId") };
-        return error.InvalidParams;
+        return .{ .other = tag };
     }
 };
 
@@ -1942,6 +2348,7 @@ pub const CreateElicitationRequest = struct {
     message: Text,
     session_id: ?Text = null,
     tool_call_id: ?Text = null,
+    request_id: ?RequestId = null,
     elicitation_id: ?Text = null,
     url: ?Text = null,
     requested_schema: ?V = null,
@@ -1950,8 +2357,12 @@ pub const CreateElicitationRequest = struct {
         var obj: std.json.ObjectMap = .empty;
         try obj.put(a, "mode", .{ .string = self.mode });
         try obj.put(a, "message", .{ .string = self.message });
-        if (self.session_id) |s| try obj.put(a, "sessionId", .{ .string = s });
-        if (self.tool_call_id) |tc| try obj.put(a, "toolCallId", .{ .string = tc });
+        if (self.request_id) |rid| {
+            try obj.put(a, "requestId", rid.toJson());
+        } else {
+            if (self.session_id) |s| try obj.put(a, "sessionId", .{ .string = s });
+            if (self.tool_call_id) |tc| try obj.put(a, "toolCallId", .{ .string = tc });
+        }
         if (self.elicitation_id) |eid| try obj.put(a, "elicitationId", .{ .string = eid });
         if (self.url) |u| try obj.put(a, "url", .{ .string = u });
         if (self.requested_schema) |rs| try obj.put(a, "requestedSchema", rs);
@@ -1960,11 +2371,16 @@ pub const CreateElicitationRequest = struct {
 
     pub fn fromJson(val: V) !CreateElicitationRequest {
         if (val != .object) return error.InvalidParams;
+        const req_id: ?RequestId = if (val.object.get("requestId")) |rv|
+            (if (rv == .null) null else RequestId.fromJson(rv) catch return error.InvalidParams)
+        else
+            null;
         return .{
             .mode = try reqStr(val.object, "mode"),
             .message = try reqStr(val.object, "message"),
             .session_id = try optStr(val.object, "sessionId"),
             .tool_call_id = try optStr(val.object, "toolCallId"),
+            .request_id = req_id,
             .elicitation_id = try optStr(val.object, "elicitationId"),
             .url = try optStr(val.object, "url"),
             .requested_schema = val.object.get("requestedSchema"),
@@ -1976,6 +2392,7 @@ pub const CreateElicitationResponse = union(enum) {
     accept: ?V,
     decline,
     cancel,
+    other: Text,
 
     pub fn toJson(self: CreateElicitationResponse, a: Allocator) !V {
         var obj: std.json.ObjectMap = .empty;
@@ -1986,6 +2403,7 @@ pub const CreateElicitationResponse = union(enum) {
             },
             .decline => try obj.put(a, "action", .{ .string = "decline" }),
             .cancel => try obj.put(a, "action", .{ .string = "cancel" }),
+            .other => |tag| try obj.put(a, "action", .{ .string = tag }),
         }
         return .{ .object = obj };
     }
@@ -1999,7 +2417,7 @@ pub const CreateElicitationResponse = union(enum) {
         }
         if (eql(u8, action, "decline")) return .decline;
         if (eql(u8, action, "cancel")) return .cancel;
-        return error.InvalidParams;
+        return .{ .other = action };
     }
 };
 
@@ -2033,20 +2451,75 @@ pub const AuthState = enum {
     }
 };
 
+pub const AuthAccount = struct {
+    label: Text,
+    description: ?Text = null,
+    active: ?bool = null,
+    name: ?Text = null,
+    email: ?Text = null,
+    organization: ?Text = null,
+
+    pub fn toJson(self: AuthAccount, a: Allocator) !V {
+        var obj: std.json.ObjectMap = .empty;
+        try obj.put(a, "label", .{ .string = self.label });
+        if (self.description) |d| try obj.put(a, "description", .{ .string = d });
+        if (self.active) |ac| try obj.put(a, "active", .{ .bool = ac });
+        if (self.name) |n| try obj.put(a, "name", .{ .string = n });
+        if (self.email) |e| try obj.put(a, "email", .{ .string = e });
+        if (self.organization) |o| try obj.put(a, "organization", .{ .string = o });
+        return .{ .object = obj };
+    }
+
+    pub fn fromJson(val: V) !AuthAccount {
+        if (val != .object) return error.InvalidParams;
+        const active: ?bool = if (val.object.get("active")) |av| switch (av) {
+            .null => null,
+            .bool => |b| b,
+            else => null,
+        } else null;
+        return .{
+            .label = try reqStr(val.object, "label"),
+            .description = try optStr(val.object, "description"),
+            .active = active,
+            .name = try optStr(val.object, "name"),
+            .email = try optStr(val.object, "email"),
+            .organization = try optStr(val.object, "organization"),
+        };
+    }
+};
+
 pub const AuthStatusResponse = struct {
     state: AuthState,
+    accounts: []const AuthAccount = &.{},
 
     pub fn toJson(self: AuthStatusResponse, a: Allocator) !V {
         var obj: std.json.ObjectMap = .empty;
         try obj.put(a, "state", .{ .string = self.state.str() });
+        if (self.accounts.len != 0) {
+            var arr = std.json.Array.init(a);
+            for (self.accounts) |acct| try arr.append(try acct.toJson(a));
+            try obj.put(a, "accounts", .{ .array = arr });
+        }
         return .{ .object = obj };
     }
 
-    pub fn fromJson(val: V) !AuthStatusResponse {
+    pub fn fromJson(a: Allocator, val: V) !AuthStatusResponse {
         if (val != .object) return error.InvalidParams;
-        return .{ .state = AuthState.parse(try reqStr(val.object, "state")) };
+        const state = AuthState.parse(try reqStr(val.object, "state"));
+        var list: std.ArrayList(AuthAccount) = .empty;
+        if (val.object.get("accounts")) |av| {
+            if (av == .array) {
+                for (av.array.items) |it| {
+                    const acct = AuthAccount.fromJson(it) catch continue;
+                    try list.append(a, acct);
+                }
+            }
+        }
+        return .{ .state = state, .accounts = list.items };
     }
 };
+
+pub const AuthStatusUpdateNotification = AuthStatusResponse;
 
 pub const LoginAuthRequest = struct {
     method_id: Text,
@@ -2174,7 +2647,7 @@ test "ACP v2 wire golden round trips and error code envelopes" {
     try t.expect(std.mem.find(u8, encoded_init, "\"options\":{}") != null);
     try t.expect(std.mem.find(u8, encoded_init, "\"title\":{}") != null);
     const decoded_msg = try decodeMessage(a, encoded_init);
-    const parsed_init = try InitializeResponse.fromJson(decoded_msg.response.result);
+    const parsed_init = try InitializeResponse.fromJson(a, decoded_msg.response.result);
     try t.expectEqual(protocol_version, parsed_init.protocol_version);
     try t.expect(parsed_init.capabilities.session.?.prompt.?.image);
     try t.expect(parsed_init.capabilities.session.?.delete);
@@ -2244,6 +2717,54 @@ test "ACP v2 wire golden round trips and error code envelopes" {
     try t.expectEqual(@as(i64, 42), slider_obj.get("currentValue").?.integer);
     try t.expectEqual(@as(i64, 0), slider_obj.get("min").?.integer);
     try t.expectEqual(@as(i64, 100), slider_obj.get("max").?.integer);
+    // Test Stage 2B wire types: McpServer (stdio/http + validation), PermissionSubject, AuthStatus, AuthMethod.
+    const mcp_json = try std.json.parseFromSliceLeaky(V, a,
+        \\{"cwd":"/work","mcpServers":[{"type":"stdio","name":"fs","command":"/usr/bin/env","args":["echo"],"env":[{"name":"FOO","value":"1"}]},{"type":"http","name":"api","url":"https://example.invalid/mcp","headers":[{"name":"X-Custom","value":"ok"}]}]}
+    , .{});
+    const new_with_mcp = try NewSessionRequest.fromJson(a, mcp_json);
+    try t.expectEqual(@as(usize, 2), new_with_mcp.mcp_servers.len);
+    try t.expectEqualStrings("fs", new_with_mcp.mcp_servers[0].serverName());
+    try t.expectEqualStrings("api", new_with_mcp.mcp_servers[1].serverName());
+
+    // Relative stdio command, duplicate names, and reserved Host / Mcp-Param-* headers are rejected.
+    const bad_mcp_rel = try std.json.parseFromSliceLeaky(V, a,
+        \\{"cwd":"/work","mcpServers":[{"type":"stdio","name":"bad","command":"relative/bin"}]}
+    , .{});
+    try t.expectError(error.InvalidParams, NewSessionRequest.fromJson(a, bad_mcp_rel));
+    const bad_mcp_hdr = try std.json.parseFromSliceLeaky(V, a,
+        \\{"cwd":"/work","mcpServers":[{"type":"http","name":"bad","url":"https://example.invalid","headers":[{"name":"Host","value":"evil"}]}]}
+    , .{});
+    try t.expectError(error.InvalidParams, NewSessionRequest.fromJson(a, bad_mcp_hdr));
+    const bad_mcp_param = try std.json.parseFromSliceLeaky(V, a,
+        \\{"cwd":"/work","mcpServers":[{"type":"http","name":"bad","url":"https://example.invalid","headers":[{"name":"Mcp-Param-X","value":"1"}]}]}
+    , .{});
+    try t.expectError(error.InvalidParams, NewSessionRequest.fromJson(a, bad_mcp_param));
+
+    // RequestPermissionRequest with tool_call subject round-trip.
+    const perm_req: RequestPermissionRequest = .{
+        .session_id = "s1",
+        .title = "Allow write?",
+        .description = "Write note.txt",
+        .subject = .{ .tool_call = .{
+            .tool_call_id = "9",
+            .name = .{ .set = "write" },
+            .kind = .{ .set = .edit },
+            .status = .{ .set = .pending },
+        } },
+        .options = &.{.{ .option_id = "allow_once", .name = "Allow once", .kind = "allow_once" }},
+    };
+    const perm_parsed = try RequestPermissionRequest.fromJson(a, try perm_req.toJson(a));
+    try t.expectEqualStrings("9", perm_parsed.subject.?.tool_call.tool_call_id);
+
+    // AuthStatusResponse with accounts round-trip.
+    const auth_resp: AuthStatusResponse = .{
+        .state = .authenticated,
+        .accounts = &.{.{ .label = "OpenAI API key", .description = "Environment variable", .active = true }},
+    };
+    const auth_parsed = try AuthStatusResponse.fromJson(a, try auth_resp.toJson(a));
+    try t.expectEqual(AuthState.authenticated, auth_parsed.state);
+    try t.expectEqual(@as(usize, 1), auth_parsed.accounts.len);
+    try t.expectEqualStrings("OpenAI API key", auth_parsed.accounts[0].label);
 }
 
 test "fuzz ACP v2 JSON-RPC and SessionUpdate decoders" {
@@ -2263,14 +2784,22 @@ test "fuzz ACP v2 JSON-RPC and SessionUpdate decoders" {
                     _ = PromptRequest.fromJson(a, p) catch {};
                     _ = SetSessionConfigOptionRequest.fromJson(p) catch {};
                     _ = SetSessionTitleRequest.fromJson(p) catch {};
+                    _ = RequestPermissionRequest.fromJson(a, p) catch {};
+                    _ = CreateElicitationRequest.fromJson(p) catch {};
+                    _ = LoginAuthRequest.fromJson(p) catch {};
                 },
                 .notification => |n| if (n.params) |p| {
                     _ = UpdateSessionNotification.fromJson(a, p) catch {};
                     _ = CancelRequestNotification.fromJson(p) catch {};
+                    _ = AuthStatusUpdateNotification.fromJson(a, p) catch {};
+                    _ = CompleteElicitationNotification.fromJson(p) catch {};
                 },
                 .response => |r| {
-                    _ = InitializeResponse.fromJson(r.result) catch {};
+                    _ = InitializeResponse.fromJson(a, r.result) catch {};
                     _ = ListSessionsResponse.fromJson(a, r.result) catch {};
+                    _ = AuthStatusResponse.fromJson(a, r.result) catch {};
+                    _ = RequestPermissionResponse.fromJson(r.result) catch {};
+                    _ = CreateElicitationResponse.fromJson(r.result) catch {};
                 },
                 .err => {},
             }

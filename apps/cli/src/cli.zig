@@ -9,10 +9,13 @@ pub const help =
     \\Octoii — coding agent
     \\
     \\Usage: octoii [-p [--json]] [-m provider/model] [-c | -r [id]] [--shell] [--project-mcp] [--skills] [--heuristics] [prompt]
-    \\       octoii --acp [-m provider/model] [--shell] [--skills] [--heuristics]
+    \\       octoii --acp [--approval] [-m provider/model] [--shell] [--skills] [--heuristics]
+    \\       octoii --connect [-p [prompt]] [-r session-id] [--] <agent-cmd> [agent-args...]
     \\       octoii --list-providers | --check-config | --help | --version
     \\
     \\  --acp        Run as a stdio ACP v2 agent (NDJSON on stdin/stdout).
+    \\  --approval   Require ACP permission approval before write/exec tools (with --acp).
+    \\  --connect    Connect as a terminal ACP v2 client to an external agent subprocess.
     \\  --list-providers  List built-in connection presets offline.
     \\  --check-config  Validate user and project JSON files offline, including MCP.
     \\
@@ -20,7 +23,7 @@ pub const help =
     \\  --json       Emit JSONL with -p.
     \\  -m MODEL     Select a configured model for this invocation.
     \\  -c           Continue the latest thread in this working directory.
-    \\  -r [ID]      Resume an exact thread or select one interactively.
+    \\  -r [ID]      Resume an exact thread/session or select one interactively.
     \\  --shell      Allow shell commands with your environment and permissions.
     \\  --project-mcp  Use the current project's trusted .octoii/mcp.json for this run.
     \\  --skills     Enable the optional SKILL.md discovery extension for this run.
@@ -34,6 +37,10 @@ pub const help =
 
 pub const Options = struct {
     acp: bool = false,
+    approval: bool = false,
+    connect: bool = false,
+    connect_argv: []const Text = &.{},
+    connect_session: ?Text = null,
     print: bool = false,
     json: bool = false,
     verbose: bool = false,
@@ -53,10 +60,53 @@ pub fn parse(args: []const Text) !Options {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (opts.connect) {
+            if (eq(u8, arg, "--")) {
+                opts.connect_argv = args[i + 1 ..];
+                break;
+            }
+            if (!std.mem.startsWith(u8, arg, "-")) {
+                // If a `--` separator appears later, this positional is the `-p` prompt;
+                // otherwise it starts the shorthand `<agent-cmd> [agent-args...]`.
+                var has_sep = false;
+                for (args[i + 1 ..]) |later| {
+                    if (eq(u8, later, "--")) {
+                        has_sep = true;
+                        break;
+                    }
+                }
+                if (has_sep) {
+                    if (opts.task != null) return error.MultiplePrompts;
+                    opts.task = arg;
+                    continue;
+                }
+                opts.connect_argv = args[i..];
+                break;
+            }
+            if (eq(u8, arg, "-p")) {
+                opts.print = true;
+                continue;
+            }
+            if (eq(u8, arg, "-r")) {
+                if (opts.connect_session != null) return error.ConflictingResume;
+                if (i + 1 >= args.len or eq(u8, args[i + 1], "--") or std.mem.startsWith(u8, args[i + 1], "-")) return error.MissingThreadId;
+                i += 1;
+                opts.connect_session = args[i];
+                continue;
+            }
+            if (eq(u8, arg, "--verbose")) {
+                opts.verbose = true;
+                continue;
+            }
+            if (eq(u8, arg, "--acp") or eq(u8, arg, "--approval") or eq(u8, arg, "-c") or eq(u8, arg, "--json") or eq(u8, arg, "--shell") or eq(u8, arg, "--project-mcp") or eq(u8, arg, "--skills") or eq(u8, arg, "--heuristics") or eq(u8, arg, "-m")) {
+                return error.ConflictingConnectMode;
+            }
+            return error.UnknownArgument;
+        }
         if (literal or !std.mem.startsWith(u8, arg, "-")) {
             if (opts.task != null) return error.MultiplePrompts;
             opts.task = arg;
-        } else if (eq(u8, arg, "--")) literal = true else if (eq(u8, arg, "--acp")) opts.acp = true else if (eq(u8, arg, "-p")) opts.print = true else if (eq(u8, arg, "--json")) opts.json = true else if (eq(u8, arg, "--verbose")) opts.verbose = true else if (eq(u8, arg, "--project-mcp")) opts.project_mcp = true else if (eq(u8, arg, "--skills")) opts.skills = true else if (eq(u8, arg, "--heuristics")) opts.heuristics = true else if (eq(u8, arg, "--shell")) opts.shell = true else if (eq(u8, arg, "-c")) opts.latest = true else if (eq(u8, arg, "-r")) {
+        } else if (eq(u8, arg, "--")) literal = true else if (eq(u8, arg, "--acp")) opts.acp = true else if (eq(u8, arg, "--approval")) opts.approval = true else if (eq(u8, arg, "--connect")) opts.connect = true else if (eq(u8, arg, "-p")) opts.print = true else if (eq(u8, arg, "--json")) opts.json = true else if (eq(u8, arg, "--verbose")) opts.verbose = true else if (eq(u8, arg, "--project-mcp")) opts.project_mcp = true else if (eq(u8, arg, "--skills")) opts.skills = true else if (eq(u8, arg, "--heuristics")) opts.heuristics = true else if (eq(u8, arg, "--shell")) opts.shell = true else if (eq(u8, arg, "-c")) opts.latest = true else if (eq(u8, arg, "-r")) {
             if (opts.pick or opts.id != null) return error.ConflictingResume;
             if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "-")) {
                 i += 1;
@@ -69,6 +119,15 @@ pub fn parse(args: []const Text) !Options {
             opts.model = args[i];
         } else return error.UnknownArgument;
     }
+    if (opts.connect) {
+        if (opts.acp or opts.approval or opts.json or opts.latest or opts.pick or opts.id != null or opts.shell or opts.project_mcp or opts.skills or opts.heuristics or opts.model != null) {
+            return error.ConflictingConnectMode;
+        }
+        if (opts.connect_argv.len == 0) return error.MissingConnectCommand;
+        if (opts.task != null and !opts.print) return error.ConflictingConnectMode;
+        return opts;
+    }
+    if (opts.approval and !opts.acp) return error.ApprovalRequiresAcp;
     if (opts.acp and (opts.print or opts.json or opts.latest or opts.pick or opts.id != null or opts.task != null)) return error.ConflictingAcpMode;
     if (opts.json and !opts.print) return error.JsonRequiresPrint;
     if (opts.latest and (opts.pick or opts.id != null)) return error.ConflictingResume;
@@ -282,10 +341,35 @@ test "argument conflicts, literal prompts and scoped overrides" {
     try t.expectError(error.ConflictingResume, parse(&.{ "-r", "-c" }));
     try t.expectError(error.MissingThreadId, parse(&.{ "-r", "-p" }));
     try t.expectError(error.JsonRequiresPrint, parse(&.{"--json"}));
-    try t.expect((try parse(&.{ "--acp", "--shell", "--skills", "--heuristics", "-m", "demo/a" })).acp);
+    try t.expect((try parse(&.{ "--acp", "--approval", "--shell", "--skills", "--heuristics", "-m", "demo/a" })).approval);
+    try t.expectError(error.ApprovalRequiresAcp, parse(&.{"--approval"}));
     try t.expectError(error.ConflictingAcpMode, parse(&.{ "--acp", "-p", "task" }));
     try t.expectError(error.ConflictingAcpMode, parse(&.{ "--acp", "-c" }));
     try t.expectError(error.ConflictingAcpMode, parse(&.{ "--acp", "task" }));
+
+    // --connect mode (explicit `--` and shorthand)
+    const conn_single = try parse(&.{ "--connect", "-p", "say hi", "--", "/usr/bin/agent", "--acp" });
+    try t.expect(conn_single.connect and conn_single.print);
+    try t.expectEqualStrings("say hi", conn_single.task.?);
+    try t.expectEqual(@as(usize, 2), conn_single.connect_argv.len);
+    try t.expectEqualStrings("/usr/bin/agent", conn_single.connect_argv[0]);
+    try t.expectEqualStrings("--acp", conn_single.connect_argv[1]);
+
+    const conn_short = try parse(&.{ "--connect", "-r", "sess-123", "/usr/bin/agent", "--acp", "--approval" });
+    try t.expect(conn_short.connect and !conn_short.print);
+    try t.expectEqualStrings("sess-123", conn_short.connect_session.?);
+    try t.expectEqual(@as(usize, 3), conn_short.connect_argv.len);
+    try t.expectEqualStrings("--approval", conn_short.connect_argv[2]);
+
+    const conn_stdin = try parse(&.{ "--connect", "-p", "--", "/usr/bin/agent" });
+    try t.expect(conn_stdin.connect and conn_stdin.print and conn_stdin.task == null);
+    try t.expectEqual(@as(usize, 1), conn_stdin.connect_argv.len);
+
+    try t.expectError(error.MissingConnectCommand, parse(&.{"--connect"}));
+    try t.expectError(error.MissingConnectCommand, parse(&.{ "--connect", "--" }));
+    try t.expectError(error.ConflictingConnectMode, parse(&.{ "--connect", "--acp", "--", "/usr/bin/agent" }));
+    try t.expectError(error.ConflictingConnectMode, parse(&.{ "--connect", "-c", "--", "/usr/bin/agent" }));
+    try t.expectError(error.ConflictingConnectMode, parse(&.{ "--acp", "--connect", "/usr/bin/agent" }));
     try t.expectEqualStrings("-p", (try parse(&.{ "-m", "demo/a/b", "--", "-p" })).task.?);
 }
 
