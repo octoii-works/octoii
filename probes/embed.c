@@ -13,13 +13,17 @@ typedef struct {
     size_t tail;
 } InputQueue;
 
-static void queue_push(InputQueue *q, const char *json) {
-    CHECK(q->tail < 32);
-    size_t n = strlen(json);
+static char *dup_str(const char *s) {
+    size_t n = strlen(s);
     char *copy = malloc(n + 1);
     CHECK(copy != NULL);
-    memcpy(copy, json, n + 1);
-    q->items[q->tail++] = copy;
+    memcpy(copy, s, n + 1);
+    return copy;
+}
+
+static void queue_push(InputQueue *q, const char *json) {
+    CHECK(q->tail < 32);
+    q->items[q->tail++] = dup_str(json);
 }
 
 static char *queue_pop(InputQueue *q) {
@@ -115,7 +119,6 @@ static int check_consumption(void) {
     int reads_done = 0;
     unsigned long long ts = 1;
     char turn_id[32] = {0};
-    char model_ticket[128] = {0};
     char tool_a_ticket[128] = {0};
     char tool_b_ticket[128] = {0};
 
@@ -189,13 +192,11 @@ static int check_consumption(void) {
                 } else if (strcmp(kind_type, "message_update") == 0 && !saved_delta) {
                     char delta[64] = {0};
                     CHECK(json_str(p, item_end, "text", delta, sizeof(delta)));
-                    saved_delta = strdup(delta);
-                    CHECK(saved_delta != NULL);
+                    saved_delta = dup_str(delta);
                 } else if (strcmp(kind_type, "tool_update") == 0 && !saved_progress) {
                     char prog[64] = {0};
                     CHECK(json_str(p, item_end, "output", prog, sizeof(prog)));
-                    saved_progress = strdup(prog);
-                    CHECK(saved_progress != NULL);
+                    saved_progress = dup_str(prog);
                 }
             } else if (strcmp(kind_type, "cancel") != 0) {
                 char ticket[128] = {0};
@@ -219,7 +220,6 @@ static int check_consumption(void) {
                     queue_push(&priority, next);
                 } else if (strcmp(kind_type, "model") == 0) {
                     model_calls++;
-                    strcpy(model_ticket, ticket);
                     if (model_calls == 1) {
                         /* Events-only -> empty -> tool arg stream -> steer commit -> dup -> stale cancel -> parallel interleaved reads */
                         snprintf(next, sizeof(next),
@@ -281,11 +281,11 @@ static int check_consumption(void) {
                     char path[64] = {0};
                     CHECK(json_str(p, item_end, "path", path, sizeof(path)));
                     if (strcmp(path, "a.txt") == 0) {
-                        saved_a = strdup(path);
+                        saved_a = dup_str(path);
                         strcpy(tool_a_ticket, ticket);
                     } else {
                         CHECK(strcmp(path, "b.txt") == 0);
-                        saved_b = strdup(path);
+                        saved_b = dup_str(path);
                         strcpy(tool_b_ticket, ticket);
                     }
                     reads_done++;
