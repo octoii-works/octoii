@@ -8,6 +8,7 @@ const Text = []const u8;
 const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
 
 const Trace = struct {
+    chunk: usize = 1,
     opened: usize = 0,
     closed: usize = 0,
     calls: usize = 0,
@@ -35,12 +36,12 @@ const Trace = struct {
     }
 };
 
-const Host = struct {
+pub const Host = struct {
     fs: oct.MemoryFS = .{ .gpa = t.allocator },
     file: Trace = .{},
     dir: Trace = .{},
 
-    fn view(self: *Host, cwd: Text) oct.ExecutionEnv {
+    pub fn view(self: *Host, cwd: Text) oct.ExecutionEnv {
         var fs = self.fs.interface("shared");
         fs.open_file = openFile;
         fs.open_dir = openDir;
@@ -57,7 +58,7 @@ const Host = struct {
 
         fn read(ctx: *anyopaque, io: Io, offset: u64, buf: []u8) !usize {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            const n = try self.reader.read_fn(self.reader.context, io, offset, buf[0..1]);
+            const n = try self.reader.read_fn(self.reader.context, io, offset, buf[0..@min(buf.len, self.trace.chunk)]);
             try self.trace.progress(io);
             return n;
         }
@@ -99,7 +100,7 @@ const Host = struct {
         return .{ .context = dir, .next_fn = Dir.next, .close_fn = Dir.close };
     }
 
-    fn write(self: *Host, path: Text, data: Text) !void {
+    pub fn write(self: *Host, path: Text, data: Text) !void {
         const fs = self.fs.interface("shared");
         try fs.write.?(fs.context, t.io, path, data);
     }
@@ -703,4 +704,106 @@ test "edits through cwd aliases serialize but an independent namespace can finis
     try t.expectEqualStrings("first second", shared.fs.files.get("/work/target").?);
     try t.expectEqual(2, shared.file.opened);
     try t.expectEqual(2, shared.file.closed);
+}
+
+test "releasing one Thread leaves its sibling's open reader, command and shared RPC intact" {
+    const os = @import("builtin").os.tag;
+    if (os != .linux and os != .macos) return error.SkipZigTest;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const base = std.process.Environ.Map.init(a);
+    var fs: oct.NativeFS = .{};
+    var shell = try oct.NativeShell.init(io, &base, tmp.dir, "shared", "/bin/sh");
+    var env = oct.ExecutionEnv{ .fs = fs.interface("shared"), .shell = shell.interface(), .cwd = root, .root = root };
+    for ([_]Text{ "left", "right" }) |name| {
+        try tmp.dir.createDir(io, name, .default_dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ name, "data" }), .data = name });
+    }
+    const script =
+        \\read -r line || exit
+        \\echo '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}}'
+        \\read -r line || exit
+        \\echo '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}'
+        \\read -r line || exit
+        \\: > rpc
+        \\while [ ! -f release ]; do /bin/sleep 0.02; done
+        \\echo '{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"type":"text","text":"delivered"}]}}'
+        \\read -r line
+    ;
+    const config = try std.json.Stringify.valueAlloc(a, .{ .mcpServers = .{ .demo = .{
+        .command = "/bin/sh",
+        .args = &[_]Text{ "-c", script },
+        .cwd = root,
+    } } }, .{});
+    var client = try oct.McpClient.init(a, t.allocator, io, config);
+    defer client.deinit();
+    client.workspace_root = root;
+    var shared = try oct.McpClient.Shared.init(&client, io, &base);
+    const model = try oct.ModelRef.parse("demo/one");
+    env.cwd = try tmp.dir.realPathFileAlloc(io, "right", a);
+    var survivor = try oct.Thread.init(t.allocator, .{ .id = .init(9, 1), .model = model, .env = env, .code_mode = true });
+    defer survivor.deinit();
+    var right = shared.bind(&survivor);
+    defer right.deinit();
+    try right.connect();
+    const target = survivor.env.?;
+    const reader = try target.fs.openFile(io, a, try target.resolve(a, "data"));
+    defer reader.close(io);
+    const Job = struct {
+        fn command(e: oct.ExecutionEnv) !void {
+            var scratch = std.heap.ArenaAllocator.init(t.allocator);
+            defer scratch.deinit();
+            const result = try invoke(scratch.allocator(), e, "shell", .{
+                .command = ": > running; while [ ! -f ../release ]; do /bin/sleep 0.02; done; /bin/cat data",
+                .timeout = 5000,
+            });
+            try t.expectEqual(.completed, result.status);
+            try t.expectEqualStrings("right", result.structured_output.?.object.get("output").?.string);
+        }
+        fn rpc(binding: *oct.McpClient.Shared.Binding) anyerror!void {
+            var scratch = std.heap.ArenaAllocator.init(t.allocator);
+            defer scratch.deinit();
+            const ext = binding.external();
+            const result = try ext.call(ext.context, t.io, scratch.allocator(), .{
+                .name = "demo.echo",
+                .ticket = .{ .id = @fromBackingInt(1) },
+                .arguments = .{ .object = .empty },
+            }, 1);
+            try t.expectEqual(.completed, result.status);
+            try t.expectEqualStrings("delivered", result.output[0].text.text);
+        }
+    };
+    var command = try io.concurrent(Job.command, .{target});
+    defer command.cancel(io) catch {};
+    var rpc: ?Io.Future(anyerror!void) = null;
+    defer if (rpc) |*worker| worker.cancel(io) catch {};
+    {
+        env.cwd = try tmp.dir.realPathFileAlloc(io, "left", a);
+        var retiring = try oct.Thread.init(t.allocator, .{ .id = .init(9, 2), .model = model, .env = env, .code_mode = true });
+        defer retiring.deinit();
+        var left = shared.bind(&retiring);
+        defer left.deinit();
+        try left.connect();
+        const local = try invoke(a, retiring.env.?, "read", .{ .path = "data" });
+        try t.expectEqualStrings("left", local.output[0].text.text);
+        rpc = try io.concurrent(Job.rpc, .{&right});
+        for ([_]Text{ "right/running", "rpc" }) |marker| {
+            for (0..200) |_| {
+                if (tmp.dir.access(io, marker, .{})) |_| break else |err| switch (err) {
+                    error.FileNotFound => try io.sleep(.fromMilliseconds(10), .awake),
+                    else => return err,
+                }
+            } else return error.MissingWorker;
+        }
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "release", .data = "" });
+    var buf: [8]u8 = undefined;
+    try t.expectEqualStrings("right", buf[0..try reader.read(io, 0, &buf)]);
+    try command.await(io);
+    try rpc.?.await(io);
 }

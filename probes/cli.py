@@ -61,7 +61,7 @@ def mcp_reply(request, transport="stdio"):
                  "serverInfo": {"name": "fixture", "version": "1"}}
         if "roots" in caps:
             value["capabilities"]["logging"] = {}
-        if transport in ("events", "post-only") or "--notify" in sys.argv:
+        if transport in ("events", "post-only") or "--notify" in sys.argv or "--fail-refresh" in sys.argv or "--rotate" in sys.argv:
             value["capabilities"]["tools"]["listChanged"] = True
     elif method == "logging/setLevel":
         assert request["params"] == {"level": "warning"}
@@ -86,6 +86,8 @@ def mcp_reply(request, transport="stdio"):
     elif method == "tools/list":
         if not request["params"].get("cursor"):
             value = {"tools": [], "nextCursor": "next"}
+            if expanded and "--rotate" in sys.argv:
+                value["tools"].append({"name": "issue.first", "inputSchema": {"type": "object"}})
         else:
             value = {"tools": [{"name": "issue.get", "description": "Get fixture issue",
                                 "inputSchema": {"type": "object"}, "outputSchema": {"type": "object"}}]}
@@ -101,6 +103,11 @@ def mcp_reply(request, transport="stdio"):
                     Path("stdio-listed").touch()
                     while not Path("stdio-release").exists():
                         time.sleep(0.01)
+                if "--fail-refresh" in sys.argv:
+                    Path("failed-page").touch()
+                    return {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32603, "message": "failed"}}
+                if "--rotate" in sys.argv:
+                    value["tools"].clear()
                 value["tools"].append({"name": "issue.new", "inputSchema": {"type": "object"}})
     elif method == "tools/call":
         if request["params"] == {"name": "read_resource", "arguments": {"uri": "fixture://item"}}:
@@ -128,6 +135,16 @@ if len(sys.argv) > 1 and sys.argv[1] == "--mcp":
     if "--track" in sys.argv:
         with Path("launches").open("a") as log:
             print(os.getpid(), file=log)
+    if "--fail-refresh" in sys.argv:
+        def notify_peer():
+            global changed
+            while not Path("refresh-both").exists():
+                time.sleep(0.01)
+            changed = True
+            print(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}), flush=True)
+            Path("refresh-sent").touch()
+
+        threading.Thread(target=notify_peer, daemon=True).start()
     if "--notify" in sys.argv:
         def notify():
             global changed
@@ -173,6 +190,10 @@ if len(sys.argv) > 1 and sys.argv[1] == "--mcp":
             assert body == {"jsonrpc": "2.0", "id": "idle-ping", "result": {}}
             Path("stdio-pong").touch()
             continue
+        if body["method"] == "server/discover" and Path("hold-reconnect").exists():
+            Path("retry-started").touch()
+            while Path("hold-reconnect").exists():
+                time.sleep(0.01)
         if "--slow" in sys.argv and body["method"] == "server/discover":
             # Send the probe response only after initialize has been dispatched.
             delayed = mcp_reply(body)
@@ -184,6 +205,10 @@ if len(sys.argv) > 1 and sys.argv[1] == "--mcp":
         if body["method"] == "tools/call" and body["params"]["arguments"].get("id") == 24:
             changed = True
             print(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}), flush=True)
+            if "--rotate" in sys.argv:
+                Path("refresh-both").touch()
+                while not Path("refresh-sent").exists():
+                    time.sleep(0.01)
             body["params"]["arguments"]["id"] = 17
         if body["method"] == "tools/call" and body["params"]["arguments"].get("id") == 99:
             Path("mcp-running").touch()
@@ -956,9 +981,11 @@ def crash_after_ack():
         assert held.started.wait(5)
         os.write(master, b"/model local/alternate\nsurvive restart\n")
         output = b""
-        while b"Guidance accepted." not in output:
+        while not re.search(rb"guidance #[0-9]+ accepted", output):
             assert select.select([master], [], [], 5)[0], output
             output += os.read(master, 32768)
+        assert len(re.findall(rb"guidance #[0-9]+ accepted", output)) == 1, output
+        assert b"Guidance accepted." not in output, output
         process.kill()
         process.wait()
         held.release.set()
@@ -1171,6 +1198,31 @@ def project_mcp():
             assert stateless_mcp.LOG_DATA.encode() not in path.read_bytes()
 
 
+def concurrent_refresh():
+    """One listing loses its second page as a peer replaces its complete catalog."""
+    args = [str(Path(__file__).resolve()), "--mcp"]
+    (settings / "mcp.json").write_text(json.dumps({"mcpServers": {
+        "broken": {"command": sys.executable, "args": args + ["--fail-refresh"]},
+        "rotate": {"command": sys.executable, "args": args + ["--rotate"]},
+        "steady": {"command": sys.executable, "args": args},
+    }}))
+    snapshot = "const names=()=>search('issue.').matches.map(t=>t.name);"
+    old = ["broken.issue.get", "rotate.issue.get", "steady.issue.get"]
+    new = ["rotate.issue.first", "rotate.issue.new", "steady.issue.get"]
+    answers.extend([
+        call("execute", code=snapshot + "const before=names(); await tools.rotate['issue.get']({id:24});"
+             "return [before,names(),await tools.steady['issue.get']({id:17})]"),
+        call("execute", code=snapshot + "return [names(),await tools.rotate['issue.new']({})]"),
+        "catalog verified",
+    ])
+    before = len(requests)
+    assert run("-p", "replace catalogs") == "catalog verified\n"
+    assert (workspace / "failed-page").exists()
+    assert len(requests) == before + 3
+    outputs = [json.loads(req["input"][-1]["output"]) for req in requests[before + 1:]]
+    assert outputs == [[old, old, {"id": 17}], [new, "new tool"]], outputs
+
+
 def slow_startup():
     master, slave = pty.openpty()
     process = subprocess.Popen([binary], env=env, cwd=workspace, stdin=slave, stdout=slave, stderr=slave)
@@ -1186,10 +1238,19 @@ def slow_startup():
 
     try:
         assert b"Octoii" in prompt()
-        assert b"slow  connecting" in prompt(b"/mcp")
+        status = prompt(b"/mcp")
+        assert b"slow  connecting" in status and b"later  connecting" in status, status
+        assert b"quick  connected" in status, status
+        answers.extend([call("execute", code="return search('issue.').matches.map(t=>t.name)"), "ready only"])
+        assert b"ready only" in prompt(b"inspect ready tools")
+        assert json.loads(requests[-1]["input"][-1]["output"]) == ["quick.issue.get"]
+        instructions = requests[-2]["instructions"]
+        assert "\n- quick" in instructions and "\n- slow" not in instructions and "\n- later" not in instructions
+        answers.append("still available")
+        assert b"still available" in prompt(b"keep working")
         (workspace / "ready").touch()
         for _ in range(100):
-            if b"slow  connected" in prompt(b"/mcp"):
+            if prompt(b"/mcp").count(b"connected  1 tools") == 3:
                 break
             time.sleep(0.02)
         else:
@@ -1283,9 +1344,13 @@ def live_input():
         send(b"/new\n")
         until(b"Busy.")
         send(b"extra guidance\n")
-        until(b"Guidance accepted.")
+        acked = until(b" accepted\r\n")
         send(b"/model default\n")
-        until(b"Model selected")
+        switched = until(b"Model selected")
+        combined = acked + switched
+        matches = re.findall(rb"guidance #([0-9]+) accepted", combined)
+        assert len(matches) == 1 and b"Guidance accepted." not in combined, combined
+        gid = matches[0]
         state = json.loads((folder / "state.json").read_text())
         assert state["config"] == {"revision": "2"}
         assert state["execution"]["model"] == "local/alternate"
@@ -1293,7 +1358,10 @@ def live_input():
         assert "extra guidance" in str(state)
         assert "extra guidance" not in str(requests[-1]["input"])
         held.release.set()
-        assert b"guided answer" in until()
+        finished = until()
+        assert b"guided answer" in finished
+        applied = b"guidance #" + gid + b" applied: extra guidance"
+        assert finished.count(applied) == 1 and b"Guidance accepted." not in finished, finished
         assert str(requests[-1]["input"]).count("extra guidance") == 1
         assert [req["model"] for req in requests[-2:]] == ["alternate", "fixture"]
 
@@ -1309,11 +1377,17 @@ def live_input():
         send(b"/compact\n")
         assert held.started.wait(5)
         send(b"new task\n")
-        until(b"Task accepted.")
+        task_ack = until(b"Task accepted.")
+        assert task_ack.count(b"Task accepted.") == 1 and not re.search(rb"guidance #[0-9]+ accepted", task_ack), task_ack
         send(b"more detail\n")
-        until(b"Guidance accepted.")
+        compact_ack = until(b" accepted\r\n")
+        compact_ids = re.findall(rb"guidance #([0-9]+) accepted", compact_ack)
+        assert len(compact_ids) == 1 and b"Guidance accepted." not in compact_ack, compact_ack
         held.release.set()
-        assert b"accepted during compaction" in until()
+        compact_done = until()
+        assert b"accepted during compaction" in compact_done
+        assert compact_done.count(b"guidance #" + compact_ids[0] + b" applied: more detail") == 1, compact_done
+        assert b"Guidance accepted." not in compact_done, compact_done
         assert "new task" in str(requests[-1]["input"])
         assert "more detail" in str(requests[-1]["input"])
 
@@ -1321,15 +1395,18 @@ def live_input():
         send(b"cancel model\n")
         assert held.started.wait(5)
         send(b"discard me\x03keep this\n")
-        until(b"Guidance accepted.")
+        cancel_ack = until(b" accepted\r\n")
+        cancel_ids = re.findall(rb"guidance #([0-9]+) accepted", cancel_ack)
+        assert len(cancel_ids) == 1 and b"Guidance accepted." not in cancel_ack, cancel_ack
         assert "discard me" not in (folder / "state.json").read_text()
         send(b"\x03")
-        assert b"Turn cancelled" in until()
+        cancelled_out = until()
+        assert b"Turn cancelled" in cancelled_out and b"Guidance accepted." not in cancelled_out, cancelled_out
         held.release.set()
         send(b"/unprocessed\n")
         listed = until()
         key = re.search(rb"Entry ([0-9]+)  keep this", listed)
-        assert key, listed
+        assert key and key[1] == cancel_ids[0], (listed, cancel_ids)
         send(b"/unprocessed " + key[1] + b"\n")
         assert b"keep this" in until()
         send(b"/unprocessed next\n")
@@ -1416,6 +1493,31 @@ def live_input():
         assert b"Turn cancelled" in until()
         send(b"/mcp\n")
         assert b"stdio  disconnected" in until()
+        # The cancelled transport must not delay the next turn or publish
+        # tools before the replacement has negotiated a complete list.
+        hold = workspace / "hold-reconnect"
+        hold.touch()
+        try:
+            answers.extend([call("execute", code="return search({namespace:'stdio'}).matches"), "retrying"])
+            send(b"inspect pending namespace\n")
+            assert b"retrying" in until(timeout=1.8)
+            assert json.loads(requests[-1]["input"][-1]["output"]) == []
+            send(b"/mcp\n")
+            assert b"stdio  connecting" in until()
+            for _ in range(100):
+                if (workspace / "retry-started").exists():
+                    break
+                time.sleep(0.02)
+            assert (workspace / "retry-started").exists()
+        finally:
+            hold.unlink()
+        for _ in range(100):
+            send(b"/mcp\n")
+            if b"stdio  connected" in until():
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError("The replacement was not published")
         answers.extend([call("execute", code="return await tools.stdio['issue.get']({id:17})"), "reconnected"])
         send(b"resume tools\n")
         assert b"reconnected" in until()
@@ -1657,10 +1759,13 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
         assert json.loads(requests[-1]["input"][-1]["output"]) == [
             name, name, "YQ==", "fixture://{name}", "tool-" + name]
     server.resource_tool = False
-    answers.extend([call("execute", code="try { await tools.stdio['issue.get']({id:20}) } catch (e) { return e.message }"), "no interaction"])
-    assert run("-p", "headless MCP") == "no interaction\n"
-    assert capabilities[-1] == {}
-    assert "requires interactive input" in requests[-1]["input"][-1]["output"]
+    for kind in (20, 21):
+        code = "try { await tools.stdio['issue.get']({id:%d}) } catch (e) { return e.message }" % kind
+        answers.extend([call("execute", code=code), "no interaction"])
+        assert run("-p", "headless MCP") == "no interaction\n"
+        assert capabilities[-1] == {}
+        assert "requires interactive input" in requests[-1]["input"][-1]["output"]
+        assert "opaque-value" not in str(requests[-1])
     for code in ["image(await tools.stdio['issue.get']({id:25}))",
                  "const x=(await tools.mcp.read_resource({server:'remote',uri:'fixture://image'})).contents[0];"
                  "image({type:'image',mimeType:x.mimeType,data:x.blob})"]:
@@ -1668,9 +1773,12 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
         assert run("-p", "read fixture image") == "image received\n"
         assert "data:image/png;base64," + png in str(requests[-1]["input"])
     (settings / "mcp.json").write_text(json.dumps({"mcpServers": {
+        "quick": {"command": sys.executable, "args": [str(Path(__file__).resolve()), "--mcp"]},
+        "later": {"command": sys.executable, "args": [str(Path(__file__).resolve()), "--mcp", "--slow"]},
         "slow": {"command": sys.executable, "args": [str(Path(__file__).resolve()), "--mcp", "--slow"]},
     }}))
     slow_startup()
+    concurrent_refresh()
     idle_notifications()
     server.refused = threading.Event()
     (settings / "mcp.json").write_text(json.dumps({"mcpServers": {

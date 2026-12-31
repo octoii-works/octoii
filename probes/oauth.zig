@@ -12,8 +12,9 @@ pub fn main(init: std.process.Init) !void {
     defer args.deinit();
     _ = args.next();
     const port = try std.fmt.parseInt(u16, args.next() orelse return error.MissingPort, 10);
-    const kind = args.next() orelse return error.MissingKind;
+    const kind = args.next() orelse return error.InvalidKind;
     const op = args.next() orelse return error.MissingAction;
+    const proxy_port = if (args.next()) |raw| try std.fmt.parseInt(u16, raw, 10) else null;
     const mcp = eq(u8, kind, "mcp");
     if (!mcp and !eq(u8, kind, "provider") and !eq(u8, kind, "sdk")) return error.InvalidKind;
     const root = try std.fmt.allocPrint(a, "https://127.0.0.1:{d}", .{port});
@@ -26,6 +27,11 @@ pub fn main(init: std.process.Init) !void {
     const now = Io.Clock.real.now(io);
     var client: std.http.Client = .{ .io = io, .allocator = init.gpa, .now = now };
     defer client.deinit();
+    var proxy: std.http.Client.Proxy = undefined;
+    if (proxy_port) |p| {
+        proxy = .{ .protocol = .tls, .host = try .init("127.0.0.1"), .authorization = null, .port = p, .supports_connect = false };
+        client.https_proxy = &proxy;
+    }
     try client.ca_bundle.addCertsFromFilePath(init.gpa, io, now, .cwd(), "ca.pem");
     if (eq(u8, kind, "sdk")) return @import("credentials.zig").exercise(init, &client, root, op);
     const dir = try Io.Dir.cwd().openDir(io, "store", .{ .follow_symlinks = false });

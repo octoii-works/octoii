@@ -149,7 +149,7 @@ pub const Reporter = struct {
     pub fn event(ctx: *anyopaque, e: oct.Event) !void {
         const self: *Reporter = @ptrCast(@alignCast(ctx));
         if (!self.json and (self.verbose or self.interactive)) switch (e) {
-            .turn_start, .turn_end, .message_end, .committed, .tool_start, .tool_end => {
+            .turn_start, .turn_end, .input_accepted, .message_end, .committed, .tool_start, .tool_end => {
                 var buf: [2048]u8 = undefined;
                 var out = Io.File.stderr().writerStreaming(self.io, &buf);
                 const now: u64 = @intCast(@max(0, Io.Clock.awake.now(self.io).toMilliseconds()));

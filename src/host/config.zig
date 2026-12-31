@@ -433,3 +433,33 @@ test "the native file store takes precedence until logout and never masks a bad 
     const injected: http.Credentials = .{ .base_url = choice.provider.base_url, .api_key = "injected" };
     try t.expectEqualStrings("injected", (try choice.resolveCredentials(a, injected, file, &env)).?.api_key);
 }
+
+test "minimal anthropic preset uses messages, default endpoint without duplicate path, and ANTHROPIC_API_KEY" {
+    const t = std.testing;
+    const provider_wire = @import("../model/provider.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const config = try parse(a,
+        \\{"model":"anthropic/claude-sonnet-4-5","providers":{"anthropic":{"models":{"claude-sonnet-4-5":{"contextWindow":200000}}}}}
+    , "{}");
+    const choice = try config.select(null);
+    try t.expectEqualStrings("anthropic", choice.provider.id);
+    try t.expectEqual(model.Protocol.messages, choice.provider.protocol);
+    try t.expect(choice.def.protocol == null);
+    try t.expectEqual(200000, choice.def.context_window);
+    try t.expect(choice.streaming);
+    try t.expect(!choice.anonymous and choice.oauth == null);
+    try t.expectEqualStrings("https://api.anthropic.com", choice.provider.base_url);
+    try t.expectEqualStrings("https://api.anthropic.com/v1/messages", try provider_wire.endpoint(a, choice.provider.base_url, choice.provider.protocol));
+    try t.expectEqualStrings("https://api.anthropic.com/v1/messages", try provider_wire.endpoint(a, "https://api.anthropic.com/v1", .messages));
+    try t.expectEqualStrings("https://api.anthropic.com/v1/messages", try provider_wire.endpoint(a, "https://api.anthropic.com/v1/messages", .messages));
+    try t.expectEqualStrings("ANTHROPIC_API_KEY", choice.environmentKey().?);
+    var env = std.process.Environ.Map.init(a);
+    try t.expectError(error.MissingCredentials, choice.resolveCredentials(a, null, null, &env));
+    try env.put("ANTHROPIC_API_KEY", "synth-anthropic-key");
+    const creds = (try choice.resolveCredentials(a, null, null, &env)).?;
+    try t.expectEqualStrings("https://api.anthropic.com", creds.base_url);
+    try t.expectEqualStrings("synth-anthropic-key", creds.api_key);
+    try t.expect(!creds.bearer);
+}

@@ -467,7 +467,10 @@ const Session = struct {
             defer scratch.deinit();
             _ = try resolve(self, scratch.allocator(), self.thread.model);
         }
-        if (self.attempted and !restore) try self.reconnect() else if (!restore) try refreshTools(self);
+        if (!restore) {
+            if (self.attempted) try self.mcp.reconnectBackground(self.app.init.io, self.app.init.environ_map);
+            try refreshTools(self);
+        }
         self.attempted = true;
         const initial = if (restore) try self.thread.restoreWithModels(now(self.app.init.io), self.next_binding, self.next_compaction) else if (prompt) |p| try self.thread.step(.{ .prompt = p }) else return;
         try self.drive(initial, if (restore) prompt else null);

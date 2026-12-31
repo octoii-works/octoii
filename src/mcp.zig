@@ -284,18 +284,18 @@ pub const Client = struct {
         var changed = false;
         for (self.servers) |s| {
             if (s.reloading) continue;
+            // A pending list refresh does not keep a disconnected server alive.
+            if (s.connected and s.lost.isSet()) {
+                s.disconnect();
+                changed = true;
+                continue;
+            }
             if (s.pending != null) {
                 if (!s.ready.isSet()) continue;
                 s.finishDiscovery();
                 changed = true;
             }
             if (!s.connected) continue;
-            if (s.lost.isSet()) {
-                s.stop();
-                s.failure = if (s.auth_lost.isSet()) error.OAuthLoginRequired else error.McpDisconnected;
-                changed = true;
-                continue;
-            }
             if (s.dirty.swap(false, .acq_rel)) {
                 s.ready.reset();
                 s.pending = s.io.concurrent(Server.start, .{ s, @as(u32, 2000), true }) catch |err| {
@@ -328,7 +328,7 @@ pub const Client = struct {
             s.stop();
             s.failure = if (login) null else error.OAuthLoginRequired;
             self.publish();
-            if (login and s.enabled) try self.launch(io, base, name);
+            if (login and s.enabled) try self.launch(io, base, name, self.grace_ms);
             return;
         };
         return error.UnknownMcpServer;
@@ -341,7 +341,7 @@ pub const Client = struct {
             s.stop();
             s.enabled = enabled;
             s.failure = null;
-            if (enabled) return self.launch(io, base, name);
+            if (enabled) return self.launch(io, base, name, self.grace_ms);
             self.publish();
             return;
         };
@@ -352,14 +352,21 @@ pub const Client = struct {
     /// continue in the background without charging a second startup delay.
     pub fn connect(self: *Client, io: Io, base: *const std.process.Environ.Map) !void {
         try self.poll();
-        return self.launch(io, base, null);
+        return self.launch(io, base, null, self.grace_ms);
     }
 
-    fn launch(self: *Client, io: Io, base: *const std.process.Environ.Map, name: ?Text) !void {
+    /// Later turns can retry failed services without spending the startup
+    /// grace period again. Explicit reconnects still wait for a binding.
+    pub fn reconnectBackground(self: *Client, io: Io, base: *const std.process.Environ.Map) !void {
+        try self.poll();
+        return self.launch(io, base, null, 0);
+    }
+
+    fn launch(self: *Client, io: Io, base: *const std.process.Environ.Map, name: ?Text, grace_ms: u32) !void {
         if (self.servers.len == 0) return;
         // Publication and withdrawal cannot fail midway through a directory.
         try self.directory.ensureTotalCapacity(self.gpa, self.helpers.len + 512 * self.servers.len);
-        const deadline: Io.Timeout = .{ .deadline = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(self.grace_ms) }) };
+        const deadline: Io.Timeout = .{ .deadline = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(grace_ms) }) };
         var started: [16]*Server = undefined;
         var count: usize = 0;
         for (self.servers) |s| {
@@ -399,6 +406,7 @@ pub const Client = struct {
             count += 1;
         }
         if (count != 0) self.changed = true;
+        if (grace_ms == 0) return;
         for (started[0..count]) |s| s.ready.waitTimeout(io, deadline) catch |err| switch (err) {
             error.Timeout => break,
             else => return err,
@@ -432,9 +440,18 @@ pub const Client = struct {
             }
             const outcome = blk: {
                 defer select.cancelDiscard();
+                errdefer {
+                    s.probe_ready.set(s.io);
+                    s.replies.close(s.io);
+                }
                 try select.concurrent(.deadline, timeout, .{ io, @as(i64, 30000) });
                 try select.concurrent(.reply, Server.invoke, .{ s, a, invoke, timestamp, local, resource });
-                break :blk try select.await();
+                const result = try select.await();
+                if (result == .deadline) {
+                    s.probe_ready.set(s.io);
+                    s.replies.close(s.io);
+                }
+                break :blk result;
             };
             switch (outcome) {
                 .reply => |reply| return reply catch |err| switch (err) {
@@ -571,7 +588,12 @@ const Server = struct {
     }
 
     fn stop(s: *Server) void {
+        // Wake any discovery or RPC blocked on probe or reply queues before
+        // joining s.pending, without touching s.child or s.watcher while
+        // discovery may still be initializing them.
         s.stopping.store(true, .release);
+        s.probe_ready.set(s.io);
+        s.replies.close(s.io);
         if (s.pending) |*future| {
             _ = future.cancel(s.io) catch {};
             s.pending = null;
@@ -605,6 +627,11 @@ const Server = struct {
         try s.timed(refresh, ms);
     }
 
+    fn disconnect(s: *Server) void {
+        s.stop();
+        s.failure = if (s.auth_lost.isSet()) error.OAuthLoginRequired else error.McpDisconnected;
+    }
+
     fn finishDiscovery(s: *Server) void {
         const discovery = s.pending.?.await(s.io);
         s.pending = null;
@@ -613,6 +640,8 @@ const Server = struct {
             s.failure = err;
             return;
         };
+        // The reader may have observed EOF while the final page was in flight.
+        if (s.lost.isSet()) return s.disconnect();
         if (s.staged) |list| {
             if (s.list_arena) |*old| old.deinit();
             s.list_arena = list.arena;
@@ -632,6 +661,11 @@ const Server = struct {
         var buf: [2]Outcome = undefined;
         var select = Io.Select(Outcome).init(s.io, &buf);
         defer select.cancelDiscard();
+        errdefer {
+            s.stopping.store(true, .release);
+            s.probe_ready.set(s.io);
+            s.replies.close(s.io);
+        }
         try select.concurrent(.deadline, timeout, .{ s.io, @as(i64, ms) });
         try select.concurrent(.finished, Server.discover, .{ s, refresh });
         return switch (try select.await()) {
@@ -641,11 +675,17 @@ const Server = struct {
     }
 
     fn discover(s: *Server, refresh: bool) anyerror!void {
+        if (s.stopping.load(.acquire)) return error.Canceled;
         if (refresh) return s.listTools();
         const a = s.arena.allocator();
         if (s.spec.command) |command| {
             const argv = try std.mem.concat(a, Text, &.{ &.{command}, s.spec.args });
-            s.child = try std.process.spawn(s.io, .{ .argv = argv, .environ_map = &s.env, .stdin = .pipe, .stdout = .pipe, .stderr = .ignore, .cwd = .{ .path = s.spec.cwd orelse "." } });
+            var child = try std.process.spawn(s.io, .{ .argv = argv, .environ_map = &s.env, .stdin = .pipe, .stdout = .pipe, .stderr = .ignore, .cwd = .{ .path = s.spec.cwd orelse "." } });
+            if (s.stopping.load(.acquire)) {
+                child.kill(s.io);
+                return error.Canceled;
+            }
+            s.child = child;
             s.reader = s.child.?.stdout.?.readerStreaming(s.io, try a.alloc(u8, max_message + 1));
             s.watcher = try s.io.concurrent(Server.readStdio, .{s});
         }
@@ -749,7 +789,7 @@ const Server = struct {
     fn writeLine(s: *Server, data: Text) !void {
         try s.writer_lock.lock(s.io);
         defer s.writer_lock.unlock(s.io);
-        const input = s.child.?.stdin.?;
+        const input = (s.child orelse return error.McpDisconnected).stdin orelse return error.McpDisconnected;
         try input.writeStreamingAll(s.io, data);
         try input.writeStreamingAll(s.io, "\n");
     }
@@ -905,6 +945,7 @@ const Server = struct {
         const bytes = try json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .id = s.seq, .method = method, .params = params }, .{ .emit_null_optional_fields = false });
         if (bytes.len > max_message) return error.MessageTooLarge;
         if (s.child != null) {
+            if (s.stopping.load(.acquire)) return error.Canceled;
             s.expected.store(s.seq, .release);
             defer s.expected.store(0, .release);
             try s.writeLine(bytes);
@@ -913,6 +954,7 @@ const Server = struct {
                     error.Timeout => if (s.expected.cmpxchgStrong(1, 0, .acq_rel, .acquire) == null) return error.LegacyServer,
                     else => return err,
                 };
+                if (s.stopping.load(.acquire)) return error.Canceled;
             }
             s.inflight = s.active != null;
             var remaining: usize = max_message;
@@ -1445,6 +1487,10 @@ test "reload never moves roots or logging callbacks to another workspace" {
     ));
 }
 
+fn sharedTestCall(ext: @import("native/driver.zig").External, alloc: A, request: tools.Invocation) !tools.ToolResult {
+    return ext.call(ext.context, std.testing.io, alloc, request, 11);
+}
+
 test "two native Threads share a reconnect and independently receive the new directory" {
     if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .wasi) return error.SkipZigTest;
     const t = std.testing;
@@ -1462,10 +1508,22 @@ test "two native Threads share a reconnect and independently receive the new dir
         \\echo '{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"demo","version":"1"}}}'
         \\read -r line && read -r line || exit
         \\echo '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}'
+        \\if [ ! -f first ]; then
+        \\  : > first
+        \\  read -r line || exit
+        \\  echo '{"jsonrpc":"2.0","id":4,"result":{"tools":[{"name":"stale","inputSchema":{"type":"object"}}],"nextCursor":"old"}}'
+        \\  read -r line || exit
+        \\  : > stale-page
+        \\  read -r line
+        \\  exit
+        \\fi
         \\for id in 4 5; do
         \\  read -r line || exit
         \\  echo '{"jsonrpc":"2.0","id":'$id',"result":{"content":[{"type":"text","text":"ok"}]}}'
         \\done
+        \\read -r line || exit
+        \\while [ ! -f deliver ]; do /bin/sleep 0.01; done
+        \\echo '{"jsonrpc":"2.0","id":6,"result":{"tools":[{"name":"late","inputSchema":{"type":"object"}}]}}'
         \\read -r line
     ;
     const config = try json.Stringify.valueAlloc(a, .{ .mcpServers = .{ .demo = .{ .command = "/bin/sh", .args = &[_]Text{ "-c", script }, .cwd = try tmp.dir.realPathFileAlloc(io, ".", a) } } }, .{});
@@ -1486,7 +1544,20 @@ test "two native Threads share a reconnect and independently receive the new dir
     const b = second.external();
     for (0..2) |round| {
         if (round == 1) {
-            client.servers[0].lost.set(io);
+            // Interrupt a refresh after page one, before the old worker can publish.
+            const server = client.servers[0];
+            server.dirty.store(true, .release);
+            try client.pollIdle();
+            for (0..200) |_| {
+                if (tmp.dir.access(io, "stale-page", .{})) |_| break else |err| switch (err) {
+                    error.FileNotFound => try io.sleep(.fromMilliseconds(5), .awake),
+                    else => return err,
+                }
+            } else return error.MissingRefresh;
+            server.lost.set(io);
+            try client.pollIdle();
+            try t.expect(!server.connected and server.pending == null and server.staged == null);
+            try t.expectEqual(0, client.definitions.len);
             for ([_]@TypeOf(b){ first.external(), b }) |ext| try ext.refresh.?(ext.context);
             try t.expect(one.isOffline("demo.echo") and two.isOffline("demo.echo"));
         }
@@ -1495,6 +1566,7 @@ test "two native Threads share a reconnect and independently receive the new dir
         try b.reconnect.?(b.context);
         try connected.await(io);
         try t.expect(one.catalog.lookup("demo.echo", true) != null and two.catalog.lookup("demo.echo", true) != null);
+        try t.expect(one.catalog.lookup("demo.stale", true) == null and two.catalog.lookup("demo.stale", true) == null);
         try t.expect(!one.isOffline("demo.echo") and !two.isOffline("demo.echo"));
     }
     try t.expectEqualStrings("launch\nlaunch\n", try tmp.dir.readFileAlloc(io, "launches", a, .limited(256)));
@@ -1502,12 +1574,7 @@ test "two native Threads share a reconnect and independently receive the new dir
     var other = std.heap.ArenaAllocator.init(t.allocator);
     defer other.deinit();
     const x = first.external();
-    const task = struct {
-        fn run(ext: @TypeOf(x), alloc: A, request: tools.Invocation) !tools.ToolResult {
-            return ext.call(ext.context, std.testing.io, alloc, request, 11);
-        }
-    };
-    var future = try io.concurrent(task.run, .{ x, other.allocator(), invoke });
+    var future = try io.concurrent(sharedTestCall, .{ x, other.allocator(), invoke });
     defer _ = future.cancel(io) catch {};
     const result = try b.call(b.context, io, a, invoke, 12);
     const earlier = try future.await(io);
@@ -1515,4 +1582,160 @@ test "two native Threads share a reconnect and independently receive the new dir
     try t.expectEqual(.completed, result.status);
     try t.expectEqual(11, earlier.timestamp);
     try t.expectEqual(12, result.timestamp);
+
+    // The transport can still deliver a complete list between invalidation
+    // and the serial host observing the loss. Neither binding may see it.
+    const server = client.servers[0];
+    server.dirty.store(true, .release);
+    try client.pollIdle();
+    server.lost.set(io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "deliver", .data = "" });
+    try server.ready.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } });
+    try t.expectEqualStrings("demo.late", server.staged.?.defs[0].name);
+    for ([_]@TypeOf(b){ x, b }) |ext| try ext.refresh.?(ext.context);
+    try t.expectEqual(0, client.definitions.len);
+    try t.expect(one.catalog.lookup("demo.late", true) == null and two.catalog.lookup("demo.late", true) == null);
+    try t.expect(one.isOffline("demo.echo") and two.isOffline("demo.echo"));
+}
+
+test "shared noninteractive calls isolate unsolicited input even with identical tickets" {
+    if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const script =
+        \\read -r line || exit
+        \\case "$line" in *elicitation*) exit 1;; esac
+        \\echo '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}}'
+        \\read -r line || exit
+        \\echo '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","tools":[{"name":"ask","inputSchema":{"type":"object"}},{"name":"echo","inputSchema":{"type":"object"}}]}}'
+        \\for id in 3 4; do
+        \\  read -r line || exit
+        \\  case "$line" in
+        \\    *inputResponses*|*elicitation*) exit 1;;
+        \\    *'"name":"ask"'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"resultType":"input_required","inputRequests":{"x":{"method":"elicitation/create","params":{"mode":"form","message":"Label","requestedSchema":{"type":"object","properties":{"label":{"type":"string"}}}}}}}}';;
+        \\    *'"name":"echo"'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"resultType":"complete","content":[{"type":"text","text":"second only"}]}}';;
+        \\    *) exit 1;;
+        \\  esac
+        \\done
+        \\read -r line
+    ;
+    const config = try json.Stringify.valueAlloc(a, .{ .mcpServers = .{ .demo = .{ .command = "/bin/sh", .args = &[_]Text{ "-c", script } } } }, .{});
+    var client = try Client.init(a, t.allocator, io, config);
+    defer client.deinit();
+    const base: std.process.Environ.Map = .init(a);
+    var shared = try Client.Shared.init(&client, io, &base);
+    const Thread = @import("thread.zig").Thread;
+    const model = try @import("model.zig").ModelRef.parse("demo/model");
+    var one = try Thread.init(t.allocator, .{ .id = .init(4, 1), .model = model, .code_mode = true });
+    defer one.deinit();
+    var two = try Thread.init(t.allocator, .{ .id = .init(4, 2), .model = model, .code_mode = true });
+    defer two.deinit();
+    var first = shared.bind(&one);
+    defer first.deinit();
+    var second = shared.bind(&two);
+    defer second.deinit();
+    try first.connect();
+    try second.connect();
+    const x = first.external();
+    const y = second.external();
+    const ask: tools.Invocation = .{ .ticket = .{ .id = @fromBackingInt(1) }, .name = "demo.ask", .arguments = .{ .object = .empty } };
+    var echo = ask;
+    echo.name = "demo.echo";
+    var other = std.heap.ArenaAllocator.init(t.allocator);
+    defer other.deinit();
+    var pending = try io.concurrent(sharedTestCall, .{ x, other.allocator(), ask });
+    defer _ = pending.cancel(io) catch {};
+    const reply = try y.call(y.context, io, a, echo, 12);
+    const refused = try pending.await(io);
+    try t.expectEqual(.failed, refused.status);
+    try t.expectEqualStrings("input_required", refused.diagnostics[0].code.?);
+    try t.expectEqual(.completed, reply.status);
+    try t.expectEqualStrings("second only", reply.output[0].text.text);
+    try t.expectEqual(4, client.servers[0].seq);
+}
+
+test "multiple slow MCP services share one remaining startup window" {
+    if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const script =
+        \\read -r line || exit
+        \\echo '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}}'
+        \\read -r line || exit
+        \\if [ "$0" = ready ]; then /bin/sleep 0.18; else read -r line || exit; fi
+        \\echo '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}'
+        \\read -r line
+    ;
+    const slow = .{ .command = "/bin/sh", .args = &[_]Text{ "-c", script, "pending" } };
+    const config = try json.Stringify.valueAlloc(a, .{ .mcpServers = .{
+        .fast = .{ .command = "/bin/sh", .args = &[_]Text{ "-c", script, "ready" } },
+        .left = slow,
+        .right = slow,
+    } }, .{});
+    var client = try Client.init(a, t.allocator, io, config);
+    defer client.deinit();
+    const base: std.process.Environ.Map = .init(a);
+    client.grace_ms = 300;
+    const start = Io.Clock.Timestamp.now(io, .awake);
+    try client.connect(io, &base);
+    const elapsed = start.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds();
+    // Allow scheduling overhead but not a second grace period after fast.
+    try t.expect(elapsed >= 299 and elapsed < 460);
+    try t.expectEqual(1, client.definitions.len);
+    try t.expectEqualStrings("fast.echo", client.definitions[0].name);
+    for (client.servers[1..]) |server| try t.expect(server.pending != null and !server.connected);
+    client.grace_ms = 2000;
+    client.servers[1].stop();
+    const retry = Io.Clock.Timestamp.now(io, .awake);
+    try client.reconnectBackground(io, &base);
+    try client.poll();
+    try t.expect(retry.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds() < 1000);
+    try t.expectEqual(1, client.definitions.len);
+    for (client.servers[1..]) |server| try t.expect(server.pending != null and !server.connected);
+}
+
+test "stopping slow stdio MCP servers during probe and tools discovery completes promptly" {
+    if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base: std.process.Environ.Map = .init(a);
+    // Case 0: silent server stalled in RPC 1 probe_ready.waitTimeout (1000 ms).
+    // Case 1: server answers RPC 1 then stalls forever in RPC 2 replies.getOne().
+    const silent =
+        \\read -r line || exit
+        \\read -r line || exit
+    ;
+    const stalled_list =
+        \\read -r line || exit
+        \\echo '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}}'
+        \\read -r line || exit
+        \\read -r line || exit
+    ;
+    for ([_]Text{ silent, stalled_list }) |script| {
+        const config = try json.Stringify.valueAlloc(a, .{ .mcpServers = .{
+            .left = .{ .command = "/bin/sh", .args = &[_]Text{ "-c", script } },
+            .right = .{ .command = "/bin/sh", .args = &[_]Text{ "-c", script } },
+        } }, .{});
+        for ([_]u32{ 0, 20, 60, 0, 40 }) |delay_ms| {
+            var client = try Client.init(a, t.allocator, io, config);
+            var closed = false;
+            defer if (!closed) client.deinit();
+            try client.reconnectBackground(io, &base);
+            if (delay_ms != 0) try io.sleep(.fromMilliseconds(delay_ms), .awake);
+            const stop_start = Io.Clock.Timestamp.now(io, .awake);
+            closed = true;
+            client.deinit();
+            const elapsed = stop_start.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds();
+            try t.expect(elapsed < 500);
+        }
+    }
 }

@@ -70,16 +70,48 @@ class Issuer(BaseHTTPRequestHandler):
     def do_POST(self):
         server = self.server
         body = self.rfile.read(int(self.headers["Content-Length"]))
-        if self.path in ("/v1/responses", "/v1/messages"):
-            server.requests.append((self.path, self.headers.get("Authorization"), self.headers.get("x-api-key"),
-                                    self.headers.get("anthropic-version")))
+        target = urlsplit(self.path).path if self.path.startswith("https://") else self.path
+        if target in ("/v1/responses", "/v1/messages"):
+            if server.mode in ("anthropic_ok", "anthropic_denied"):
+                payload = json.loads(body)
+                server.anthropic_requests.append((
+                    self.path,
+                    self.headers.get("Host"),
+                    self.headers.get("Content-Type"),
+                    self.headers.get("Authorization"),
+                    self.headers.get("x-api-key"),
+                    self.headers.get("anthropic-version"),
+                    payload.get("model"),
+                    payload.get("stream"),
+                    "system" in payload and "messages" in payload and "max_tokens" in payload,
+                ))
+            else:
+                server.requests.append((self.path, self.headers.get("Authorization"), self.headers.get("x-api-key"),
+                                        self.headers.get("anthropic-version")))
             if b"probe-" in body:
                 return self.send_error(400)
-            if server.mode == "denied":
-                return self.reply(401, {"error": {"message": "probe-runtime", "code": "probe-private-error"}})
+            if server.mode in ("denied", "anthropic_denied"):
+                key = "probe-anthropic-env" if server.mode == "anthropic_denied" else "probe-runtime"
+                return self.reply(401, {"error": {"type": "authentication_error", "message": key, "code": "probe-private-error"}})
             if server.mode == "restore" and len(server.requests) == 1:
                 return self.reply(503, {"error": {"message": "probe-vault-first"}})
-            if self.path == "/v1/messages":
+            if server.mode == "anthropic_ok" and target == "/v1/messages":
+                frames = [
+                    dict(type="message_start", message=dict(role="assistant", usage=dict(input_tokens=4, output_tokens=1))),
+                    dict(type="content_block_start", index=0, content_block=dict(type="text", text="")),
+                    dict(type="content_block_delta", index=0, delta=dict(type="text_delta", text="anthropic ok")),
+                    dict(type="content_block_stop", index=0),
+                    dict(type="message_delta", delta=dict(stop_reason="end_turn"), usage=dict(output_tokens=2)),
+                    dict(type="message_stop"),
+                ]
+                data = "".join("data: " + json.dumps(frame) + "\n\n" for frame in frames).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if target == "/v1/messages":
                 return self.reply(200, dict(role="assistant", stop_reason="end_turn",
                                             content=[dict(type="text", text="ok")],
                                             usage=dict(input_tokens=2, output_tokens=1)))
@@ -112,14 +144,18 @@ def exercise(root, server, binary):
     server.entered = threading.Event()
     server.release = threading.Event()
     server.calls = []
+    server.anthropic_requests = []
     server.origin = f"https://127.0.0.1:{server.server_port}"
     success = 200, dict(access_token="renewed", refresh_token="rotated", token_type="Bearer", expires_in=3600)
 
-    def command(kind, op):
-        return [binary, str(server.server_port), kind, op]
+    def command(kind, op, extra=()):
+        return [binary, str(server.server_port), kind, op, *extra]
 
-    def run(kind, op):
-        result = subprocess.run(command(kind, op), cwd=root, env={**os.environ, "HOME": str(root)}, capture_output=True, timeout=20)
+    def run(kind, op, extra=(), env_extra=None):
+        env = {**os.environ, "HOME": str(root)}
+        if env_extra:
+            env.update(env_extra)
+        result = subprocess.run(command(kind, op, extra), cwd=root, env=env, capture_output=True, timeout=20)
         assert result.returncode == 0, (kind, op, result.stderr[:300])
         assert result.stdout in (b"", b"ready\n") and not result.stderr
 
@@ -214,10 +250,24 @@ def exercise(root, server, binary):
     ]
     assert list(settings.iterdir()) == [sentinel]
     assert sentinel.stat().st_ino == before.st_ino and sentinel.read_text() == "not JSON"
+
+    # Exercise the unmodified anthropic preset (model + contextWindow + ANTHROPIC_API_KEY)
+    # through the local TLS proxy so the real default target URL, path, headers and 401 handling run.
+    anthropic_store = root / "anthropic-store"
+    anthropic_store.mkdir(mode=0o700)
+    for mode in ("anthropic_ok", "anthropic_denied"):
+        server.mode = mode
+        run("sdk", mode, extra=(str(server.server_port),), env_extra={"ANTHROPIC_API_KEY": "probe-anthropic-env"})
+    assert server.anthropic_requests == [
+        ("https://api.anthropic.com/v1/messages", "api.anthropic.com", "application/json", None,
+         "probe-anthropic-env", "2023-06-01", "claude-sonnet-4-5", True, True),
+        ("https://api.anthropic.com/v1/messages", "api.anthropic.com", "application/json", None,
+         "probe-anthropic-env", "2023-06-01", "claude-sonnet-4-5", True, True),
+    ]
     for path in threads.rglob("*"):
         if path.is_file():
             assert b"probe-" not in path.read_bytes(), path
-    print("SDK PASS: custom store, restore, endpoint changes, retry, 401, anonymous and Messages")
+    print("SDK PASS: custom store, restore, endpoint changes, retry, 401, anonymous, Messages and Anthropic preset")
 
 
 if __name__ == "__main__":

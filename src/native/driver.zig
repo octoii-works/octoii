@@ -112,6 +112,9 @@ pub const Controls = struct {
     poll: ?*const fn (*anyopaque) anyerror!?Control = null,
     notice: *const fn (*anyopaque, Text) anyerror!void,
     progress: ?*const fn (*anyopaque, Io, tools.Progress) void = null,
+    /// When true, the attached observer already renders steering acceptance
+    /// from input_accepted, so the driver suppresses its fallback notice.
+    guidance_displayed: bool = false,
 };
 
 const Request = @import("../model/stream.zig").Request;
@@ -552,7 +555,11 @@ pub const Driver = struct {
                     },
                     else => return err,
                 };
-                try ui.notice(ui.context, if (steering) "Guidance accepted." else "Task accepted.");
+                if (!steering) {
+                    try ui.notice(ui.context, "Task accepted.");
+                } else if (!ui.guidance_displayed) {
+                    try ui.notice(ui.context, "Guidance accepted.");
+                }
             },
             .compact => {
                 if (th.summary != null) {

@@ -366,7 +366,8 @@ pub const Editor = struct {
     }
 
     pub fn controls(self: *Editor) core.native_driver.Controls {
-        return .{ .context = self, .wait = wait, .poll = poll, .notice = notice, .progress = emitProgress };
+        const displayed = if (self.reporter) |r| !r.json and (r.verbose or r.interactive) else false;
+        return .{ .context = self, .wait = wait, .poll = poll, .notice = notice, .progress = emitProgress, .guidance_displayed = displayed };
     }
 
     fn notice(ctx: *anyopaque, message: []const u8) !void {

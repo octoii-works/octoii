@@ -2293,6 +2293,7 @@ test "full model feed admits one control, verifies a lost receipt and joins befo
         updates: usize = 0,
         requests: usize = 0,
         ends: usize = 0,
+        notices: usize = 0,
 
         pub fn commit(self: *@This(), a: std.mem.Allocator, c: octoii.Commit) !octoii.CommitReceipt {
             const receipt = try self.fixture.commit(a, c);
@@ -2375,7 +2376,10 @@ test "full model feed admits one control, verifies a lost receipt and joins befo
         fn wait(_: *anyopaque, _: *const Io.Event) !?octoii.native_driver.Control {
             return null;
         }
-        fn notice(_: *anyopaque, _: []const u8) !void {}
+        fn notice(ctx: *anyopaque, message: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.eql(u8, message, "Guidance accepted.")) self.notices += 1;
+        }
     };
     for (std.meta.tags(Mode)) |mode| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -2412,6 +2416,7 @@ test "full model feed admits one control, verifies a lost receipt and joins befo
             try t.expectEqual(updates, host.updates);
             try t.expectEqual(if (mode == .steer or mode == .tail) @as(usize, 2) else 1, host.requests);
             try t.expectEqual(host.requests, host.accepted);
+            try t.expectEqual(@intFromBool(mode == .steer or mode == .tail), host.notices);
             try t.expectEqual(@intFromBool(mode == .steer or mode == .tail or mode == .cancel), host.verified);
             try t.expectEqual(host.verified, host.ends);
             stale = host.ticket.?;
@@ -3650,4 +3655,353 @@ test "a remote environment without a shell cannot dispatch locally through eithe
     for (script) |row| if (row == .effect) try t.expect(row.effect != .tool);
     const items = script[script.len - 1].effect.model.items;
     try t.expectEqualStrings("[\"undefined\",false]", items[items.len - 1].tool_result.content[0].text.text);
+}
+
+test "different reader chunk sizes produce identical parallel results and Thread effects" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const contents = "a字\n0123456789\n";
+    var baseline: ?[]const u8 = null;
+    var last_reads: usize = std.math.maxInt(usize);
+    for ([_]usize{ 1, 3, 4096 }) |chunk| {
+        var host: @import("readers.zig").Host = .{};
+        defer host.fs.deinit();
+        try host.write("/project/file", contents);
+        try host.write("/project/another", "test");
+        const env = host.view("/project");
+        var th = try octoii.Thread.init(t.allocator, .{ .id = .init(98, 1), .model = try octoii.ModelRef.parse("demo/one"), .env = env });
+        defer th.deinit();
+        host.file.release.set(t.io);
+        host.dir.release.set(t.io);
+        const initial = try driveDiscovery(&th, try th.step(start_input));
+        host.file = .{ .chunk = chunk };
+        host.dir = .{};
+        const out = try sendCalls(&th, initial[initial.len - 1].effect.model.ticket, &.{
+            try callBlock(a, "read",
+                \\{"path":"file"}
+            ),
+            try callBlock(a, "glob",
+                \\{"pattern":"*"}
+            ),
+        });
+        var calls: [2]octoii.Invocation = undefined;
+        var count: usize = 0;
+        for (out) |row| if (row == .effect) {
+            try t.expect(row.effect == .tool and count < calls.len);
+            calls[count] = row.effect.tool;
+            count += 1;
+        };
+        try t.expectEqual(2, count);
+        var file_arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer file_arena.deinit();
+        var dirs = std.heap.ArenaAllocator.init(t.allocator);
+        defer dirs.deinit();
+        var read = try t.io.concurrent(octoii.executeTool, .{ env, t.io, file_arena.allocator(), calls[0], 5 });
+        defer _ = read.cancel(t.io) catch {};
+        var list = try t.io.concurrent(octoii.executeTool, .{ env, t.io, dirs.allocator(), calls[1], 4 });
+        defer _ = list.cancel(t.io) catch {};
+        const timeout: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
+        try host.file.blocked.waitTimeout(t.io, timeout);
+        try host.dir.blocked.waitTimeout(t.io, timeout);
+        host.dir.release.set(t.io);
+        const listed = try list.await(t.io);
+        host.file.release.set(t.io);
+        const loaded = try read.await(t.io);
+        try t.expectEqual(.completed, loaded.status);
+        try t.expectEqual(.completed, listed.status);
+        try t.expect(host.file.calls < last_reads);
+        last_reads = host.file.calls;
+        try t.expectEqual(1, host.file.closed);
+        try t.expectEqual(1, host.dir.closed);
+        for (try th.step(.{ .tool_result = listed })) |row| try t.expect(row == .event);
+        const next = try th.step(.{ .tool_result = loaded });
+        for (next[0 .. next.len - 1]) |row| try t.expect(row == .event);
+        const check = next[next.len - 1].effect.discover;
+        const ready = try th.step(.{ .discovered = try octoii.discover(env, t.io, a, check, 6) });
+        for (ready[0 .. ready.len - 1]) |row| try t.expect(row == .event);
+        const items = ready[ready.len - 1].effect.model.items;
+        try t.expectEqualStrings(contents, items[2].tool_result.content[0].text.text);
+        const actual = try std.json.Stringify.valueAlloc(a, .{
+            .read = loaded.structured_output.?,
+            .glob = listed.structured_output.?,
+            .text = items[3].tool_result.content[0].text.text,
+        }, .{});
+        if (baseline) |bytes| try t.expectEqualStrings(bytes, actual) else baseline = actual;
+    }
+}
+
+test "SDK step and native driver consume empty, event-only, action-only and interleaved outputs in order without reentry" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Part 1: explicit Thread.step across all four output array shapes with a
+    // non-reentrant FIFO queue and borrowed payload copies verified after reuse.
+    {
+        var fs = octoii.MemoryFS{ .gpa = t.allocator };
+        defer fs.deinit();
+        const env: octoii.ExecutionEnv = .{ .cwd = "/project", .fs = fs.interface("mem"), .platform = "linux" };
+        try env.fs.write.?(env.fs.context, t.io, "/project/a.txt", "alpha");
+        try env.fs.write.?(env.fs.context, t.io, "/project/b.txt", "beta");
+        var fixture: FixtureStore = .{ .owner = a };
+        var th = try octoii.Thread.init(t.allocator, .{
+            .id = .init(99, 1),
+            .model = try octoii.ModelRef.parse("demo/one"),
+            .durable = true,
+            .env = env,
+        });
+        defer th.deinit();
+
+        var priority: std.ArrayList(octoii.Input) = .empty;
+        var phead: usize = 0;
+        var queue: std.ArrayList(octoii.Input) = .empty;
+        var head: usize = 0;
+        try queue.append(a, .{ .prompt = .{
+            .request_id = "p1",
+            .timestamp = 1,
+            .content = &.{.{ .text = .{ .text = "read both" } }},
+        } });
+
+        var saw_empty: usize = 0;
+        var saw_events_only: usize = 0;
+        var saw_actions_only: usize = 0;
+        var saw_interleaved: usize = 0;
+        var saw_parallel_shape = false;
+        var saw_cancel_shape = false;
+        var in_dispatch = false;
+        var model_calls: usize = 0;
+        var ts: u64 = 1;
+        var turn_id: ?octoii.EntryId = null;
+        var copied_delta: ?[]const u8 = null;
+        var copied_progress: ?[]const u8 = null;
+        const CopiedTool = struct { ticket: octoii.Ticket, name: []const u8, path: []const u8 };
+        var copied_tools: std.ArrayList(CopiedTool) = .empty;
+        var consumption: std.ArrayList([]const u8) = .empty;
+
+        while (phead < priority.items.len or head < queue.items.len) {
+            try t.expect(!in_dispatch);
+            const input = if (phead < priority.items.len) blk: {
+                const item = priority.items[phead];
+                phead += 1;
+                break :blk item;
+            } else blk: {
+                const item = queue.items[head];
+                head += 1;
+                break :blk item;
+            };
+            const out = try th.step(input);
+
+            in_dispatch = true;
+            var events: usize = 0;
+            var effects: usize = 0;
+            var transitions: usize = 0;
+            var last_kind: u8 = 0;
+            const batch_start = consumption.items.len;
+            for (out) |row| switch (row) {
+                .event => |ev| {
+                    events += 1;
+                    if (last_kind == 2) transitions += 1;
+                    last_kind = 1;
+                    try consumption.append(a, try std.fmt.allocPrint(a, "event:{s}", .{@tagName(ev)}));
+                    switch (ev) {
+                        .turn_start => |id| turn_id = id,
+                        .message_update => |u| if (copied_delta == null) {
+                            copied_delta = try a.dupe(u8, u.delta.text);
+                        },
+                        .tool_update => |u| if (copied_progress == null) {
+                            copied_progress = try a.dupe(u8, u.output);
+                        },
+                        else => {},
+                    }
+                },
+                .effect => |ef| {
+                    effects += 1;
+                    if (last_kind == 1) transitions += 1;
+                    last_kind = 2;
+                    try consumption.append(a, try std.fmt.allocPrint(a, "effect:{s}", .{@tagName(ef)}));
+                    switch (ef) {
+                        .discover => |q| {
+                            ts += 1;
+                            try queue.append(a, .{ .discovered = .{
+                                .ticket = q.ticket,
+                                .timestamp = ts,
+                                .binding = try a.dupe(u8, q.binding),
+                                .result = .{ .found = .{} },
+                            } });
+                        },
+                        .commit => |c| {
+                            const receipt = try fixture.commit(a, c);
+                            try priority.append(a, .{ .committed = receipt });
+                        },
+                        .model => |req| {
+                            model_calls += 1;
+                            if (model_calls == 1) {
+                                ts += 1;
+                                try queue.append(a, .{ .model_event = .{ .ticket = req.ticket, .timestamp = ts, .data = .{ .began = .{ .index = 0, .part = .text } } } });
+                                ts += 1;
+                                try queue.append(a, .{ .model_event = .{ .ticket = req.ticket, .timestamp = ts, .data = .{ .delta = .{ .index = 0, .part = .text, .text = "hi" } } } });
+                                ts += 1;
+                                try queue.append(a, .{ .model_event = .{ .ticket = req.ticket, .timestamp = ts, .data = .{ .ended = .{ .index = 0, .part = .text } } } });
+                                ts += 1;
+                                try queue.append(a, .{ .model_event = .{ .ticket = req.ticket, .timestamp = ts, .data = .{ .began = .{ .index = 1, .part = .arguments, .name = "read" } } } });
+                                ts += 1;
+                                try queue.append(a, .{ .model_event = .{ .ticket = req.ticket, .timestamp = ts, .data = .{ .ended = .{ .index = 1, .part = .arguments, .snapshot = "{\"path\":\"a.txt\"}" } } } });
+                                ts += 1;
+                                try queue.append(a, .{ .model_event = .{ .ticket = req.ticket, .timestamp = ts, .data = .{ .began = .{ .index = 2, .part = .arguments, .name = "read" } } } });
+                                ts += 1;
+                                try queue.append(a, .{ .model_event = .{ .ticket = req.ticket, .timestamp = ts, .data = .{ .ended = .{ .index = 2, .part = .arguments, .snapshot = "{\"path\":\"b.txt\"}" } } } });
+                                ts += 1;
+                                try queue.append(a, .{ .prompt = .{ .request_id = "steer", .timestamp = ts, .content = &.{.{ .text = .{ .text = "note" } }} } });
+                                ts += 1;
+                                try queue.append(a, .{ .prompt = .{ .request_id = "steer", .timestamp = ts, .content = &.{.{ .text = .{ .text = "note" } }} } });
+                                ts += 1;
+                                try queue.append(a, .{ .cancel = .{ .turn = @fromBackingInt(999), .timestamp = ts } });
+                                ts += 1;
+                                try queue.append(a, .{ .model_event = .{ .ticket = req.ticket, .timestamp = ts, .data = .{ .finished = .{} } } });
+                            } else {
+                                ts += 1;
+                                try queue.append(a, .{ .cancel = .{ .turn = turn_id.?, .timestamp = ts } });
+                                ts += 1;
+                                try queue.append(a, .{ .cancel = .{ .turn = turn_id.?, .timestamp = ts } });
+                            }
+                        },
+                        .tool => |call| {
+                            // Copy borrowed fields before stepping again; enqueue immediate completions.
+                            try copied_tools.append(a, .{
+                                .ticket = call.ticket,
+                                .name = try a.dupe(u8, call.name),
+                                .path = try a.dupe(u8, call.arguments.object.get("path").?.string),
+                            });
+                            if (copied_tools.items.len == 2) {
+                                try queue.append(a, .{ .tool_progress = .{ .ticket = copied_tools.items[0].ticket, .output = "chunk-a" } });
+                                ts += 1;
+                                try queue.append(a, .{ .tool_result = .{ .ticket = copied_tools.items[0].ticket, .timestamp = ts, .status = .completed, .output = &.{.{ .text = .{ .text = "alpha" } }} } });
+                                try queue.append(a, .{ .tool_progress = .{ .ticket = copied_tools.items[1].ticket, .output = "chunk-b" } });
+                                ts += 1;
+                                try queue.append(a, .{ .tool_result = .{ .ticket = copied_tools.items[1].ticket, .timestamp = ts, .status = .completed, .output = &.{.{ .text = .{ .text = "beta" } }} } });
+                            }
+                        },
+                        .cancel => {},
+                        else => return error.UnexpectedEffect,
+                    }
+                },
+            };
+            in_dispatch = false;
+
+            const labels = consumption.items[batch_start..];
+            if (events == 0 and effects == 0) saw_empty += 1 else if (events > 0 and effects == 0) saw_events_only += 1 else if (events == 0 and effects > 0) saw_actions_only += 1 else if (transitions >= 2) saw_interleaved += 1;
+            if (labels.len == 5 and
+                std.mem.eql(u8, labels[0], "event:message_end") and
+                std.mem.eql(u8, labels[1], "event:tool_start") and
+                std.mem.eql(u8, labels[2], "effect:tool") and
+                std.mem.eql(u8, labels[3], "event:tool_start") and
+                std.mem.eql(u8, labels[4], "effect:tool")) saw_parallel_shape = true;
+            if (labels.len == 3 and
+                std.mem.eql(u8, labels[0], "event:committed") and
+                std.mem.eql(u8, labels[1], "effect:cancel") and
+                std.mem.eql(u8, labels[2], "effect:commit")) saw_cancel_shape = true;
+        }
+
+        try t.expect(saw_empty >= 4 and saw_events_only >= 6 and saw_actions_only >= 4 and saw_interleaved >= 1);
+        try t.expect(saw_parallel_shape and saw_cancel_shape);
+        try t.expectEqualStrings("hi", copied_delta.?);
+        try t.expectEqualStrings("chunk-a", copied_progress.?);
+        try t.expectEqual(2, copied_tools.items.len);
+        try t.expectEqualStrings("a.txt", copied_tools.items[0].path);
+        try t.expectEqualStrings("b.txt", copied_tools.items[1].path);
+        try t.expectEqual(.idle, th.status());
+    }
+
+    if (@import("builtin").os.tag == .wasi) return;
+
+    // Part 2: NativeDriver consumes streaming deltas, immediate parallel reads,
+    // and interleaved outputs in order while rejecting every reentrant call.
+    {
+        var fs = octoii.MemoryFS{ .gpa = t.allocator };
+        defer fs.deinit();
+        const env: octoii.ExecutionEnv = .{ .cwd = "/project", .fs = fs.interface("mem"), .platform = "linux" };
+        try env.fs.write.?(env.fs.context, t.io, "/project/a.txt", "alpha");
+        try env.fs.write.?(env.fs.context, t.io, "/project/b.txt", "beta");
+        var fixture: FixtureStore = .{ .owner = a };
+        var th = try octoii.Thread.init(t.allocator, .{
+            .id = .init(99, 2),
+            .model = try octoii.ModelRef.parse("demo/one"),
+            .durable = true,
+            .env = env,
+        });
+        defer th.deinit();
+
+        const SdkHost = struct {
+            alloc: std.mem.Allocator,
+            thread: *octoii.Thread,
+            driver: *octoii.NativeDriver = undefined,
+            requests: usize = 0,
+            starts: usize = 0,
+            ends: usize = 0,
+            deltas: std.ArrayList([]const u8) = .empty,
+            events: std.ArrayList(std.meta.Tag(octoii.Event)) = .empty,
+
+            fn observe(ctx: *anyopaque, ev: octoii.Event) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try t.expectError(error.Busy, self.driver.drive(self.thread, &.{}, null));
+                try t.expectError(error.Busy, self.driver.configure(self.thread, .{ .timestamp = 1, .reserve_tokens = 128 }));
+                try t.expectError(error.Busy, self.driver.replaceEnv(self.thread, null));
+                try self.events.append(self.alloc, std.meta.activeTag(ev));
+                switch (ev) {
+                    .message_update => |u| try self.deltas.append(self.alloc, try self.alloc.dupe(u8, u.delta.text)),
+                    .tool_start => self.starts += 1,
+                    .tool_end => {
+                        try t.expectEqual(2, self.starts);
+                        self.ends += 1;
+                    },
+                    else => {},
+                }
+            }
+
+            fn generate(ctx: *anyopaque, _: std.mem.Allocator, req: octoii.ModelRequest, sink: ?octoii.TextObserver) !octoii.ModelResponse {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.requests += 1;
+                if (self.requests == 1) {
+                    if (sink) |obs| {
+                        try obs.emit(.{ .began = .{ .index = 0, .part = .text } });
+                        try obs.emit(.{ .delta = .{ .index = 0, .part = .text, .text = "hi" } });
+                        try obs.emit(.{ .ended = .{ .index = 0, .part = .text } });
+                        try obs.emit(.{ .began = .{ .index = 1, .part = .arguments, .name = "read" } });
+                        try obs.emit(.{ .ended = .{ .index = 1, .part = .arguments, .snapshot = "{\"path\":\"a.txt\"}" } });
+                        try obs.emit(.{ .began = .{ .index = 2, .part = .arguments, .name = "read" } });
+                        try obs.emit(.{ .ended = .{ .index = 2, .part = .arguments, .snapshot = "{\"path\":\"b.txt\"}" } });
+                    }
+                    return .{};
+                }
+                try t.expectEqualStrings("alpha", req.items[2].tool_result.content[0].text.text);
+                try t.expectEqualStrings("beta", req.items[3].tool_result.content[0].text.text);
+                return .{ .content = &.{.{ .text = .{ .text = "done" } }} };
+            }
+        };
+
+        var host: SdkHost = .{ .alloc = a, .thread = &th };
+        var driver: octoii.NativeDriver = .{
+            .gpa = t.allocator,
+            .io = t.io,
+            .store = octoii.Store.init(&fixture),
+            .model = .{ .id = "demo", .context = &host, .generate_fn = SdkHost.generate },
+            .observer = .{ .context = &host, .event = SdkHost.observe },
+        };
+        host.driver = &driver;
+        try driver.drive(&th, try th.step(.{ .prompt = .{
+            .request_id = "sdk-1",
+            .timestamp = 1,
+            .content = &.{.{ .text = .{ .text = "read both" } }},
+        } }), null);
+        try t.expectEqual(.idle, th.status());
+        try t.expectEqual(2, host.requests);
+        try t.expectEqual(2, host.starts);
+        try t.expectEqual(2, host.ends);
+        try t.expectEqual(1, host.deltas.items.len);
+        try t.expectEqualStrings("hi", host.deltas.items[0]);
+    }
 }

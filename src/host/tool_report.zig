@@ -184,6 +184,13 @@ const Detail = struct {
     }
 };
 
+pub const Guidance = struct {
+    id: oct.EntryId,
+    turn: oct.EntryId,
+    status: enum { accepted, injected, unprocessed } = .accepted,
+    preview: Snippet(128) = .{},
+};
+
 pub const Display = struct {
     thread: ?oct.ThreadId = null,
     // One assistant batch (the provider limit), plus the four most recent
@@ -193,6 +200,98 @@ pub const Display = struct {
     recent: [4]Detail = undefined,
     kept: usize = 0,
     next: usize = 0,
+    // Bounded to the kernel's simultaneous steering limit (128). Injected and
+    // unprocessed entries leave pending immediately so later batches in the
+    // same Turn never evict active items. Active-turn tracking, monotonic
+    // watermarks and commit boundaries prevent duplicate receipts (including
+    // from old turns or after restart) without guessing from committed.entries.
+    pending: [128]Guidance = undefined,
+    pending_count: usize = 0,
+    recent_guidance: [16]Guidance = undefined,
+    recent_guidance_count: usize = 0,
+    recent_guidance_next: usize = 0,
+    active_turn: ?oct.EntryId = null,
+    highest_guidance_id: u64 = 0,
+    highest_injected_id: u64 = 0,
+    highest_turn_id: u64 = 0,
+    saw_commit: bool = false,
+
+    fn findPendingIndex(self: *const Display, id: oct.EntryId) ?usize {
+        for (self.pending[0..self.pending_count], 0..) |item, i| if (item.id == id) return i;
+        return null;
+    }
+
+    pub fn findGuidance(self: *Display, id: oct.EntryId) ?*Guidance {
+        if (self.findPendingIndex(id)) |i| return &self.pending[i];
+        for (self.recent_guidance[0..self.recent_guidance_count]) |*item| if (item.id == id) return item;
+        return null;
+    }
+
+    fn recordFinalGuidance(self: *Display, item: Guidance) void {
+        self.recent_guidance[self.recent_guidance_next] = item;
+        self.recent_guidance_next = (self.recent_guidance_next + 1) % self.recent_guidance.len;
+        self.recent_guidance_count = @min(self.recent_guidance_count + 1, self.recent_guidance.len);
+    }
+
+    fn acceptGuidance(self: *Display, receipt: oct.Receipt, w: *Writer) !void {
+        const had_commit = self.saw_commit;
+        self.saw_commit = false;
+        const entry_num = @backingInt(receipt.entry);
+        const turn_num = @backingInt(receipt.turn);
+        if (receipt.entry == receipt.turn) {
+            if (had_commit) {
+                self.active_turn = receipt.turn;
+                self.highest_turn_id = @max(self.highest_turn_id, turn_num);
+            }
+            return;
+        }
+        if (self.findPendingIndex(receipt.entry) != null) return;
+        if (entry_num <= self.highest_guidance_id) return;
+        if (self.highest_turn_id != 0 and turn_num < self.highest_turn_id) return;
+        if (self.active_turn) |active| {
+            if (receipt.turn != active) return;
+        } else {
+            if (!had_commit) return;
+            self.active_turn = receipt.turn;
+        }
+        self.highest_guidance_id = entry_num;
+        self.highest_turn_id = @max(self.highest_turn_id, turn_num);
+        if (self.pending_count < self.pending.len) {
+            self.pending[self.pending_count] = .{ .id = receipt.entry, .turn = receipt.turn, .status = .accepted };
+            self.pending_count += 1;
+        }
+        try w.print("  guidance #{d} accepted\n", .{entry_num});
+    }
+
+    fn injectGuidance(self: *Display, entry: oct.Entry, w: *Writer) !void {
+        const turn = entry.turn orelse return;
+        if (entry.id == turn) return;
+        const entry_num = @backingInt(entry.id);
+        const turn_num = @backingInt(turn);
+        const pending_idx = self.findPendingIndex(entry.id);
+        if (pending_idx == null and entry_num <= self.highest_injected_id) return;
+        if (pending_idx) |idx| {
+            self.pending_count -= 1;
+            self.pending[idx] = self.pending[self.pending_count];
+        }
+        self.highest_guidance_id = @max(self.highest_guidance_id, entry_num);
+        self.highest_injected_id = @max(self.highest_injected_id, entry_num);
+        self.highest_turn_id = @max(self.highest_turn_id, turn_num);
+        const text = blk: {
+            for (entry.data.message.user.content) |part| switch (part) {
+                .text => |value| if (value.text.len != 0) break :blk value.text,
+                .image => break :blk "[image]",
+            };
+            break :blk "";
+        };
+        const finalized: Guidance = .{ .id = entry.id, .turn = turn, .status = .injected, .preview = .init(text) };
+        self.recordFinalGuidance(finalized);
+        if (finalized.preview.len != 0) {
+            try w.print("  guidance #{d} applied: {s}\n", .{ entry_num, finalized.preview.text() });
+        } else {
+            try w.print("  guidance #{d} applied\n", .{entry_num});
+        }
+    }
 
     fn find(self: *Display, id: oct.CallId) ?*Call {
         for (self.calls[0..self.count]) |*call| if (call.id == id) return call;
@@ -255,17 +354,60 @@ pub const Display = struct {
     }
 
     pub fn event(self: *Display, e: oct.Event, now: u64, w: *Writer, expanded: bool) !void {
+        if (e != .input_accepted and e != .committed) self.saw_commit = false;
         switch (e) {
-            .turn_start, .turn_end => self.count = 0,
+            .turn_start => |turn| {
+                self.count = 0;
+                self.active_turn = turn;
+                self.highest_turn_id = @max(self.highest_turn_id, @backingInt(turn));
+                var kept: usize = 0;
+                for (self.pending[0..self.pending_count]) |item| {
+                    if (item.turn != turn) continue;
+                    self.pending[kept] = item;
+                    kept += 1;
+                }
+                self.pending_count = kept;
+            },
+            .turn_end => |end| {
+                self.count = 0;
+                self.active_turn = null;
+                self.highest_turn_id = @max(self.highest_turn_id, @backingInt(end.turn));
+                for (end.unprocessed) |id| {
+                    self.highest_guidance_id = @max(self.highest_guidance_id, @backingInt(id));
+                    if (self.findPendingIndex(id)) |idx| {
+                        var item = self.pending[idx];
+                        self.pending_count -= 1;
+                        self.pending[idx] = self.pending[self.pending_count];
+                        item.status = .unprocessed;
+                        self.recordFinalGuidance(item);
+                    }
+                }
+                var kept: usize = 0;
+                for (self.pending[0..self.pending_count]) |item| {
+                    if (item.turn == end.turn) continue;
+                    self.pending[kept] = item;
+                    kept += 1;
+                }
+                self.pending_count = kept;
+            },
+            .input_accepted => |receipt| try self.acceptGuidance(receipt, w),
             // execute can start between message_end and committed. A read
             // may end before discovery publishes its result in a later batch.
             .message_end => |end| if (end.message == .assistant) self.remember(end.message.assistant.content),
-            .committed => |batch| for (batch.entries) |entry| {
-                if (entry.data != .message) continue;
-                switch (entry.data.message) {
-                    .assistant => |msg| self.remember(msg.content),
-                    .tool_result => |result| try self.finish(result, now, w, expanded),
-                    else => {},
+            .committed => |batch| {
+                self.saw_commit = true;
+                for (batch.entries) |entry| {
+                    if (entry.turn) |turn| {
+                        self.highest_turn_id = @max(self.highest_turn_id, @backingInt(turn));
+                        if (entry.data != .turn_end) self.active_turn = turn;
+                    }
+                    if (entry.data != .message) continue;
+                    switch (entry.data.message) {
+                        .user => try self.injectGuidance(entry, w),
+                        .assistant => |msg| self.remember(msg.content),
+                        .tool_result => |result| try self.finish(result, now, w, expanded),
+                        else => {},
+                    }
                 }
             },
             .tool_start => |ticket| try self.start(ticket, now, w, expanded),
@@ -417,4 +559,410 @@ test "a committed edit diff is terminal-only across all provider protocols" {
         for ([_]Text{ "actual-old", "actual-new", "private-marker" }) |marker|
             try t.expect(std.mem.find(u8, payload, marker) == null);
     }
+}
+
+test "guidance acceptance, duplicate submission and injection update one display entry by EntryId" {
+    for ([_]bool{ false, true }) |durable| {
+        if (durable and @import("builtin").os.tag == .wasi) continue;
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const thread_id = oct.ThreadId.init(0x019b8a120000, if (durable) 9 else 8);
+        var disk = if (durable) try oct.DiskStore.create(t.io, tmp.dir, thread_id) else undefined;
+        defer if (durable) disk.deinit();
+        var th = try oct.Thread.init(t.allocator, .{
+            .id = thread_id,
+            .model = .{ .provider = "demo", .id = "test" },
+            .durable = durable,
+        });
+        defer th.deinit();
+
+        const flush = struct {
+            fn commit(is_durable: bool, d: *oct.DiskStore, alloc: std.mem.Allocator, thread: *oct.Thread, out: []const oct.Output) ![]const oct.Output {
+                if (!is_durable) return out;
+                try t.expectEqual(1, out.len);
+                return thread.step(.{ .committed = try d.commit(alloc, out[0].effect.commit) });
+            }
+        }.commit;
+
+        var display: Display = .{ .thread = thread_id };
+        var buf: [1024]u8 = undefined;
+        var w = Writer.fixed(&buf);
+
+        const start = try flush(durable, &disk, a, &th, try th.step(.{ .prompt = .{
+            .request_id = "task-1",
+            .timestamp = 1,
+            .content = &.{.{ .text = .{ .text = "initial task" } }},
+        } }));
+        for (start) |row| if (row == .event) try display.event(row.event, 1, &w, false);
+        try t.expectEqual(0, display.pending_count);
+        try t.expectEqual(0, display.recent_guidance_count);
+        try t.expectEqual(0, w.end);
+        const turn = start[2].event.turn_start;
+        const first_ticket = start[4].effect.model.ticket;
+        const offset_before = th.position.offset;
+
+        // Output 1: initial guidance acceptance (empty committed entries + input_accepted).
+        const steer: oct.Input = .{ .prompt = .{
+            .request_id = "steer-1",
+            .timestamp = 2,
+            .content = &.{.{ .text = .{ .text = "focus on edge cases" } }},
+        } };
+        const accepted = try flush(durable, &disk, a, &th, try th.step(steer));
+        try t.expectEqual(2, accepted.len);
+        try t.expectEqual(0, accepted[0].event.committed.entries.len);
+        try t.expectEqual(offset_before, th.position.offset);
+        const receipt = accepted[1].event.input_accepted;
+        try t.expectEqual(turn, receipt.turn);
+        try t.expect(receipt.entry != turn);
+        for (accepted) |row| {
+            try t.expect(row == .event);
+            try display.event(row.event, 2, &w, false);
+        }
+        try t.expectEqual(1, display.pending_count);
+        try t.expectEqual(0, display.recent_guidance_count);
+        try t.expectEqual(receipt.entry, display.pending[0].id);
+        try t.expectEqual(turn, display.pending[0].turn);
+        try t.expectEqual(.accepted, display.pending[0].status);
+        const after_accept = try std.fmt.allocPrint(a, "  guidance #{d} accepted\n", .{@backingInt(receipt.entry)});
+        try t.expectEqualStrings(after_accept, w.buffered());
+
+        // Output 2: duplicate submission with the same RequestId and content produces
+        // the exact same input_accepted without a new committed event or display duplicate.
+        const pos_before_dup = th.position;
+        const duplicate = try th.step(steer);
+        try t.expectEqual(1, duplicate.len);
+        try t.expectEqual(receipt, duplicate[0].event.input_accepted);
+        try t.expectEqual(pos_before_dup, th.position);
+        const len_before_dup = w.end;
+        try display.event(duplicate[0].event, 3, &w, false);
+        try t.expectEqual(1, display.pending_count);
+        try t.expectEqual(receipt.entry, display.pending[0].id);
+        try t.expectEqual(.accepted, display.pending[0].status);
+        try t.expectEqual(len_before_dup, w.end);
+
+        // Output 3: guidance injection into History updates the existing EntryId in place
+        // and frees its slot in pending.
+        const injected = try flush(durable, &disk, a, &th, try th.step(.{ .model_event = .{
+            .ticket = first_ticket,
+            .timestamp = 4,
+            .data = .{ .finished = .{ .content = &.{.{ .text = .{ .text = "draft" } }}, .usage = .{ .input = 2, .output = 1 } } },
+        } }));
+        var saw_accepted = false;
+        var saw_injected = false;
+        for (injected) |row| if (row == .event) {
+            if (row.event == .input_accepted) saw_accepted = true;
+            if (row.event == .committed) {
+                for (row.event.committed.entries) |entry| {
+                    if (entry.id == receipt.entry and entry.data == .message and entry.data.message == .user) saw_injected = true;
+                }
+            }
+            try display.event(row.event, 4, &w, false);
+        };
+        try t.expect(!saw_accepted and saw_injected);
+        try t.expectEqual(0, display.pending_count);
+        try t.expectEqual(1, display.recent_guidance_count);
+        const record = display.findGuidance(receipt.entry).?;
+        try t.expectEqual(receipt.entry, record.id);
+        try t.expectEqual(.injected, record.status);
+        try t.expectEqualStrings("focus on edge cases", record.preview.text());
+        const expected_text = try std.fmt.allocPrint(a, "  guidance #{d} accepted\n  guidance #{d} applied: focus on edge cases\n", .{
+            @backingInt(receipt.entry),
+            @backingInt(receipt.entry),
+        });
+        try t.expectEqualStrings(expected_text, w.buffered());
+
+        // Verify borrowed model items and copy the next ticket before stepping again.
+        const next_model = injected[injected.len - 1].effect.model;
+        try t.expectEqual(3, next_model.items.len);
+        try t.expectEqualStrings("focus on edge cases", next_model.items[2].user.content[0].text.text);
+        const next_ticket = next_model.ticket;
+
+        // A duplicate submission after injection still returns the original receipt
+        // without committed or reverting display state.
+        const post_dup = try th.step(steer);
+        try t.expectEqual(1, post_dup.len);
+        try t.expectEqual(receipt, post_dup[0].event.input_accepted);
+        try display.event(post_dup[0].event, 5, &w, false);
+        try t.expectEqual(0, display.pending_count);
+        try t.expectEqual(.injected, display.findGuidance(receipt.entry).?.status);
+        try t.expectEqualStrings(expected_text, w.buffered());
+
+        const done = try flush(durable, &disk, a, &th, try th.step(.{ .model_event = .{
+            .ticket = next_ticket,
+            .timestamp = 6,
+            .data = .{ .finished = .{ .content = &.{.{ .text = .{ .text = "final" } }}, .usage = .{ .input = 3, .output = 1 } } },
+        } }));
+        for (done) |row| if (row == .event) try display.event(row.event, 6, &w, false);
+        try t.expectEqual(.idle, th.status());
+
+        // A duplicate submission from an earlier Turn never re-displays, even on
+        // a freshly created Display instance after restart.
+        const old_dup = try th.step(steer);
+        try t.expectEqual(1, old_dup.len);
+        try t.expectEqual(receipt, old_dup[0].event.input_accepted);
+        try display.event(old_dup[0].event, 7, &w, false);
+        try t.expectEqualStrings(expected_text, w.buffered());
+
+        var restarted: Display = .{ .thread = thread_id };
+        var rbuf: [128]u8 = undefined;
+        var rw = Writer.fixed(&rbuf);
+        try restarted.event(old_dup[0].event, 8, &rw, false);
+        try t.expectEqual(0, rw.end);
+        try t.expectEqual(0, restarted.pending_count);
+    }
+}
+
+test "same turn exceeding 128 cumulative guidance entries across batches stays bounded without duplicates or missed updates" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const thread_id = oct.ThreadId.init(0x019b8a120000, 10);
+    var th = try oct.Thread.init(t.allocator, .{
+        .id = thread_id,
+        .model = .{ .provider = "demo", .id = "test" },
+        .durable = false,
+    });
+    defer th.deinit();
+
+    var display: Display = .{ .thread = thread_id };
+    var buf: [256]u8 = undefined;
+    var w = Writer.fixed(&buf);
+
+    const start = try th.step(.{ .prompt = .{
+        .request_id = "long-turn",
+        .timestamp = 1,
+        .content = &.{.{ .text = .{ .text = "start" } }},
+    } });
+    for (start) |row| if (row == .event) try display.event(row.event, 1, &w, false);
+    var ticket = start[4].effect.model.ticket;
+
+    var first_receipt: oct.Receipt = undefined;
+    var late_receipt: oct.Receipt = undefined;
+    var ts: u64 = 2;
+
+    // Two batches of 80 guidance entries in the SAME Turn (160 total > 128).
+    for (0..2) |batch_idx| {
+        var batch_receipts: [80]oct.Receipt = undefined;
+        for (0..80) |j| {
+            const seq = batch_idx * 80 + j;
+            const key = try std.fmt.allocPrint(a, "g-{d}", .{seq});
+            const body = try std.fmt.allocPrint(a, "item-{d}", .{seq});
+            const input: oct.Input = .{ .prompt = .{
+                .request_id = key,
+                .timestamp = ts,
+                .content = &.{.{ .text = .{ .text = body } }},
+            } };
+            ts += 1;
+            const out = try th.step(input);
+            try t.expectEqual(2, out.len);
+            const receipt = out[1].event.input_accepted;
+            batch_receipts[j] = receipt;
+            if (seq == 0) first_receipt = receipt;
+            if (seq == 159) late_receipt = receipt;
+
+            w.end = 0;
+            for (out) |row| try display.event(row.event, ts, &w, false);
+            const expected_accept = try std.fmt.allocPrint(a, "  guidance #{d} accepted\n", .{@backingInt(receipt.entry)});
+            try t.expectEqualStrings(expected_accept, w.buffered());
+            try t.expectEqual(j + 1, display.pending_count);
+
+            // Immediate duplicate of current item (including items #129..#160) produces no output.
+            w.end = 0;
+            const dup = try th.step(input);
+            try t.expectEqual(1, dup.len);
+            try t.expectEqual(receipt, dup[0].event.input_accepted);
+            try display.event(dup[0].event, ts, &w, false);
+            try t.expectEqual(0, w.end);
+            try t.expectEqual(j + 1, display.pending_count);
+        }
+
+        // Duplicate of item #0 from the first batch while batch 2 is pending must not re-display.
+        if (batch_idx == 1) {
+            w.end = 0;
+            const old = try th.step(.{ .prompt = .{
+                .request_id = "g-0",
+                .timestamp = ts,
+                .content = &.{.{ .text = .{ .text = "item-0" } }},
+            } });
+            try t.expectEqual(1, old.len);
+            try t.expectEqual(first_receipt, old[0].event.input_accepted);
+            try display.event(old[0].event, ts, &w, false);
+            try t.expectEqual(0, w.end);
+            try t.expectEqual(80, display.pending_count);
+        }
+
+        // Complete the step so all 80 queued items inject together and free pending slots.
+        const injected = try th.step(.{ .model_event = .{
+            .ticket = ticket,
+            .timestamp = ts,
+            .data = .{ .finished = .{ .content = &.{.{ .text = .{ .text = "step" } }}, .usage = .{ .input = 1, .output = 1 } } },
+        } });
+        ts += 1;
+        var applied_buf = std.Io.Writer.Allocating.init(a);
+        defer applied_buf.deinit();
+        for (injected) |row| if (row == .event) try display.event(row.event, ts, &applied_buf.writer, false);
+        try t.expectEqual(0, display.pending_count);
+        for (batch_receipts, 0..) |r, j| {
+            const seq = batch_idx * 80 + j;
+            const expected_line = try std.fmt.allocPrint(a, "  guidance #{d} applied: item-{d}\n", .{ @backingInt(r.entry), seq });
+            try t.expectEqual(1, std.mem.count(u8, applied_buf.written(), expected_line));
+        }
+        ticket = injected[injected.len - 1].effect.model.ticket;
+    }
+
+    // Finish Turn 1 and start Turn 2; duplicates of #0 and #159 must never re-display.
+    const done = try th.step(.{ .model_event = .{
+        .ticket = ticket,
+        .timestamp = ts,
+        .data = .{ .finished = .{ .content = &.{.{ .text = .{ .text = "done" } }}, .usage = .{ .input = 1, .output = 1 } } },
+    } });
+    for (done) |row| if (row == .event) try display.event(row.event, ts, &w, false);
+    const next_turn = try th.step(.{ .prompt = .{
+        .request_id = "turn-2",
+        .timestamp = ts + 1,
+        .content = &.{.{ .text = .{ .text = "second turn" } }},
+    } });
+    for (next_turn) |row| if (row == .event) try display.event(row.event, ts + 1, &w, false);
+    for ([_]struct { key: Text, body: Text, expected: oct.Receipt }{
+        .{ .key = "g-0", .body = "item-0", .expected = first_receipt },
+        .{ .key = "g-159", .body = "item-159", .expected = late_receipt },
+    }) |case| {
+        w.end = 0;
+        const dup = try th.step(.{ .prompt = .{
+            .request_id = case.key,
+            .timestamp = ts + 2,
+            .content = &.{.{ .text = .{ .text = case.body } }},
+        } });
+        try t.expectEqual(1, dup.len);
+        try t.expectEqual(case.expected, dup[0].event.input_accepted);
+        try display.event(dup[0].event, ts + 2, &w, false);
+        try t.expectEqual(0, w.end);
+    }
+}
+
+test "steering accepted alongside a non-empty provisional commit still displays and deduplicates" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fs: oct.MemoryFS = .{ .gpa = t.allocator };
+    defer fs.deinit();
+    const env: oct.ExecutionEnv = .{ .fs = fs.interface("mem"), .cwd = "/project" };
+    try env.fs.write.?(env.fs.context, t.io, "/project/a.txt", "alpha");
+    try env.fs.write.?(env.fs.context, t.io, "/project/b.txt", "beta");
+    const thread_id = oct.ThreadId.init(0x019b8a120000, 11);
+    var disk = try oct.DiskStore.create(t.io, tmp.dir, thread_id);
+    defer disk.deinit();
+    var th = try oct.Thread.init(t.allocator, .{
+        .id = thread_id,
+        .model = .{ .provider = "demo", .id = "test" },
+        .durable = true,
+        .env = env,
+    });
+    defer th.deinit();
+
+    var display: Display = .{ .thread = thread_id };
+    var buf: [2048]u8 = undefined;
+    var w = Writer.fixed(&buf);
+
+    const discover_out = try th.step(.{ .prompt = .{
+        .request_id = "prov-task",
+        .timestamp = 1,
+        .content = &.{.{ .text = .{ .text = "read both" } }},
+    } });
+    const init_q = discover_out[0].effect.discover;
+    const commit1 = try th.step(.{ .discovered = try oct.discover(env, t.io, a, init_q, 2) });
+    const started = try th.step(.{ .committed = try disk.commit(a, commit1[0].effect.commit) });
+    for (started) |row| if (row == .event) try display.event(row.event, 2, &w, false);
+    const turn = started[2].event.turn_start;
+    const first_ticket = started[4].effect.model.ticket;
+
+    // Two parallel safe reads without hooks start provisionally without a commit.
+    const args_a = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"path\":\"a.txt\"}", .{});
+    const args_b = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"path\":\"b.txt\"}", .{});
+    const reads_out = try th.step(.{ .model_event = .{
+        .ticket = first_ticket,
+        .timestamp = 3,
+        .data = .{ .finished = .{ .content = &.{
+            .{ .tool_call = .{ .id = @fromBackingInt(10), .name = "read", .arguments = args_a } },
+            .{ .tool_call = .{ .id = @fromBackingInt(11), .name = "read", .arguments = args_b } },
+        } } },
+    } });
+    var call_a: oct.Invocation = undefined;
+    var call_b: oct.Invocation = undefined;
+    var call_count: usize = 0;
+    for (reads_out) |row| switch (row) {
+        .event => |ev| try display.event(ev, 3, &w, false),
+        .effect => |ef| {
+            const c = ef.tool;
+            if (call_count == 0) call_a = .{ .ticket = c.ticket, .name = try a.dupe(u8, c.name), .arguments = args_a } else call_b = .{ .ticket = c.ticket, .name = try a.dupe(u8, c.name), .arguments = args_b };
+            call_count += 1;
+        },
+    };
+    try t.expectEqual(2, call_count);
+
+    // Steering during provisional parallel reads checkpoints the provisional assistant
+    // entry, producing a NON-EMPTY committed.entries batch followed by input_accepted.
+    const steer: oct.Input = .{ .prompt = .{
+        .request_id = "prov-steer",
+        .timestamp = 4,
+        .content = &.{.{ .text = .{ .text = "checkpoint guidance" } }},
+    } };
+    const steer_commit = try th.step(steer);
+    const steer_out = try th.step(.{ .committed = try disk.commit(a, steer_commit[0].effect.commit) });
+    try t.expectEqual(2, steer_out.len);
+    try t.expectEqual(1, steer_out[0].event.committed.entries.len);
+    try t.expectEqual(.assistant, std.meta.activeTag(steer_out[0].event.committed.entries[0].data.message));
+    const receipt = steer_out[1].event.input_accepted;
+    try t.expectEqual(turn, receipt.turn);
+    try t.expect(receipt.entry != turn);
+
+    w.end = 0;
+    for (steer_out) |row| try display.event(row.event, 4, &w, false);
+    const expected_accept = try std.fmt.allocPrint(a, "  guidance #{d} accepted\n", .{@backingInt(receipt.entry)});
+    try t.expectEqualStrings(expected_accept, w.buffered());
+    try t.expectEqual(1, display.pending_count);
+
+    // Duplicate submission must produce no new display output.
+    w.end = 0;
+    const dup = try th.step(steer);
+    try t.expectEqual(1, dup.len);
+    try t.expectEqual(receipt, dup[0].event.input_accepted);
+    try display.event(dup[0].event, 5, &w, false);
+    try t.expectEqual(0, w.end);
+
+    // Complete both reads without holding borrowed outputs across steps, and
+    // verify the original EntryId updates on injection.
+    const drive = struct {
+        fn settle(d: *oct.DiskStore, e: oct.ExecutionEnv, alloc: std.mem.Allocator, thread: *oct.Thread, initial: []const oct.Output, disp: *Display, writer: *Writer, ts: u64) !void {
+            var cur = initial;
+            for (0..8) |_| {
+                var next: ?oct.Input = null;
+                for (cur) |row| switch (row) {
+                    .event => |ev| try disp.event(ev, ts, writer, false),
+                    .effect => |ef| switch (ef) {
+                        .commit => |c| next = .{ .committed = try d.commit(alloc, c) },
+                        .discover => |q| next = .{ .discovered = try oct.discover(e, t.io, alloc, q, ts) },
+                        .model => {},
+                        else => return error.UnexpectedEffect,
+                    },
+                };
+                if (next) |in| cur = try thread.step(in) else return;
+            }
+            return error.TooManySteps;
+        }
+    }.settle;
+    const res_a = try oct.executeTool(env, t.io, a, call_a, 6);
+    const res_b = try oct.executeTool(env, t.io, a, call_b, 6);
+    w.end = 0;
+    try drive(&disk, env, a, &th, try th.step(.{ .tool_result = res_a }), &display, &w, 7);
+    try drive(&disk, env, a, &th, try th.step(.{ .tool_result = res_b }), &display, &w, 8);
+    try t.expectEqual(0, display.pending_count);
+    const expected_apply = try std.fmt.allocPrint(a, "  guidance #{d} applied: checkpoint guidance\n", .{@backingInt(receipt.entry)});
+    try t.expectEqual(1, std.mem.count(u8, w.buffered(), expected_apply));
 }

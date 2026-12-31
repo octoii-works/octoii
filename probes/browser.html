@@ -60,8 +60,15 @@ async function open(module) {
         }
         const status = api.octoii_step(handle, p, bytes.length);
         if (status) return JSON.stringify({error: status});
-        const output = decoder.decode(buffer(0));
-        for (const row of JSON.parse(output).outputs) {
+        const copy = new Uint8Array(buffer(0));
+        const output = decoder.decode(copy);
+        const parsed = JSON.parse(output);
+        if (parsed.outputs.filter(row => row.effect).length >= 2) {
+          api.memory.grow(1);
+          check(decoder.decode(buffer(0)) === output, "Lost interleaved output after growth");
+          check(decoder.decode(copy) === output, "Copied output mutated after growth");
+        }
+        for (const row of parsed.outputs) {
           for (const file of row.event?.attachments ?? []) {
             // The old ArrayBuffer is detached by growth. Re-read every slot.
             api.memory.grow(1);
@@ -94,6 +101,7 @@ async function run() {
   ]);
   let stale, discarded = 0;
   let host, attachment = false, restores = 0, instances = 0, peak = 0;
+  let sawEmpty = 0, sawEventsOnly = 0, sawActionsOnly = 0, sawInterleaved = 0;
   try {
     for (const [i, [line, expected]] of frames.entries()) {
       // A closed C handle is a full instance boundary here. Neither the
@@ -111,7 +119,19 @@ async function run() {
       }
       const actual = host.send(line);
       check(actual === expected, "C output mismatch at frame " + i);
-      const hook = JSON.parse(actual)?.outputs?.find(row => row.effect?.type === "hook")?.effect;
+      const outputs = JSON.parse(actual)?.outputs;
+      if (Array.isArray(outputs)) {
+        let events = 0, effects = 0, transitions = 0, lastKind = 0;
+        for (const row of outputs) {
+          if ("event" in row) { events++; if (lastKind === 2) transitions++; lastKind = 1; }
+          else if ("effect" in row) { effects++; if (lastKind === 1) transitions++; lastKind = 2; }
+        }
+        if (events === 0 && effects === 0) sawEmpty++;
+        else if (events > 0 && effects === 0) sawEventsOnly++;
+        else if (events === 0 && effects > 0) sawActionsOnly++;
+        else if (transitions >= 2) sawInterleaved++;
+      }
+      const hook = outputs?.find(row => row.effect?.type === "hook")?.effect;
       if (hook && stale) {
         check(stale.phase === hook.phase && stale.ticket === JSON.stringify(hook.call.ticket),
               "Expected the original hook identity after restore");
@@ -132,7 +152,10 @@ async function run() {
       peak = Math.max(peak, host.memoryBytes);
       if (line.includes('"type":"restore"')) restores++;
     }
-    check(!host && !stale && attachment && restores === 12 && discarded === restores, "Incomplete browser coverage");
+    check(!host && !stale && attachment && restores >= 12 && discarded === 12 &&
+          sawEmpty >= 4 && sawEventsOnly >= 6 && sawActionsOnly >= 4 && sawInterleaved >= 1,
+          "Incomplete browser coverage: " + JSON.stringify({host: Boolean(host), stale: Boolean(stale),
+          attachment, restores, discarded, sawEmpty, sawEventsOnly, sawActionsOnly, sawInterleaved}));
     result.textContent = "Browser reactor OK " + frames.length + " frames, " +
       instances + " instances, " + restores + " restores, " + discarded + " stale replies dropped, " + peak + " peak linear bytes";
   } finally {

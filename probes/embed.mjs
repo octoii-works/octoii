@@ -1,7 +1,7 @@
 // Drive the same ordered JSON exchanges through Zig, a separate C process,
 // and a WASI reactor. The host owns the virtual file and durable bytes.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -524,18 +524,150 @@ async function bounds(host) {
   return batch;
 }
 
+async function outputShapes(host) {
+  await host.send(encode({ options: { id, model: "demo/one", durable: true,
+    env: { id: "mem", cwd: "/project", writable: true } } }));
+  const priority = [];
+  const queue = [{ type: "prompt", requestId: "p1", timestamp: 1, content: [text("read both")] }];
+  const order = [];
+  const rawTrace = [];
+  let inDispatch = false;
+  let ts = 1, modelCalls = 0, turnId = null;
+  let sawEmpty = 0, sawEventsOnly = 0, sawActionsOnly = 0, sawInterleaved = 0;
+  const saved = { delta: null, progress: null, tools: [] };
+  const pendingTools = [];
+
+  while (priority.length || queue.length) {
+    assert(!inDispatch, "reentrant step is forbidden");
+    const input = priority.length ? priority.shift() : queue.shift();
+    const frame = await host.send(encode({ input }));
+    assert.equal(frame.error, undefined, input.type);
+    // Copy the entire decoded output sequence before dispatching item 0.
+    const outputs = structuredClone(frame.outputs);
+    if (host.grow) {
+      // Detach the previous linear memory ArrayBuffer before reading queued data.
+      host.grow();
+      assert.deepEqual(JSON.parse(host.buffer(0)), frame);
+    }
+    rawTrace.push(outputs);
+
+    inDispatch = true;
+    const labels = [];
+    let events = 0, effects = 0, transitions = 0, lastKind = 0;
+    for (const row of outputs) {
+      const isEvent = "event" in row;
+      const isEffect = "effect" in row;
+      assert(isEvent !== isEffect);
+      if (isEvent) {
+        events++;
+        if (lastKind === 2) transitions++;
+        lastKind = 1;
+        labels.push("event:" + row.event.type);
+        if (row.event.type === "turn_start") turnId = row.event.value;
+        else if (row.event.type === "message_update" && saved.delta === null) saved.delta = row.event.delta.text;
+        else if (row.event.type === "tool_update" && saved.progress === null) saved.progress = row.event.output;
+      } else {
+        effects++;
+        if (lastKind === 1) transitions++;
+        lastKind = 2;
+        const action = row.effect;
+        labels.push("effect:" + action.type);
+        if (action.type === "discover") {
+          queue.push({ type: "discovered", ticket: action.ticket, timestamp: ++ts,
+            binding: action.binding, result: { type: "found" } });
+        } else if (action.type === "commit") {
+          priority.push({ type: "committed", ticket: action.ticket,
+            expected: action.expected ?? null, position: action.position });
+        } else if (action.type === "model") {
+          modelCalls++;
+          if (modelCalls === 1) {
+            queue.push(
+              { type: "model_event", ticket: action.ticket, timestamp: ++ts,
+                data: { type: "began", index: 0, part: "text" } },
+              { type: "model_event", ticket: action.ticket, timestamp: ++ts,
+                data: { type: "delta", index: 0, part: "text", text: "hi" } },
+              { type: "model_event", ticket: action.ticket, timestamp: ++ts,
+                data: { type: "ended", index: 0, part: "text" } },
+              { type: "model_event", ticket: action.ticket, timestamp: ++ts,
+                data: { type: "began", index: 1, part: "arguments", name: "read" } },
+              { type: "model_event", ticket: action.ticket, timestamp: ++ts,
+                data: { type: "ended", index: 1, part: "arguments", snapshot: '{"path":"a.txt"}' } },
+              { type: "model_event", ticket: action.ticket, timestamp: ++ts,
+                data: { type: "began", index: 2, part: "arguments", name: "read" } },
+              { type: "model_event", ticket: action.ticket, timestamp: ++ts,
+                data: { type: "ended", index: 2, part: "arguments", snapshot: '{"path":"b.txt"}' } },
+              { type: "prompt", requestId: "steer", timestamp: ++ts, content: [text("note")] },
+              { type: "prompt", requestId: "steer", timestamp: ++ts, content: [text("note")] },
+              { type: "cancel", turn: "999", timestamp: ++ts },
+              { type: "model_event", ticket: action.ticket, timestamp: ++ts, data: { type: "finished" } },
+            );
+          } else {
+            queue.push(
+              { type: "cancel", turn: turnId, timestamp: ++ts },
+              { type: "cancel", turn: turnId, timestamp: ++ts },
+            );
+          }
+        } else if (action.type === "tool") {
+          // Copy tool payload before returning from the dispatch loop; never step inline.
+          const copy = structuredClone(action);
+          saved.tools.push(copy.arguments.path);
+          pendingTools.push(copy);
+          if (pendingTools.length === 2) {
+            const [first, second] = pendingTools;
+            queue.push(
+              { type: "tool_progress", ticket: first.ticket, output: "chunk-a" },
+              { type: "tool_result", ticket: first.ticket, timestamp: ++ts,
+                status: "completed", output: [text("alpha")] },
+              { type: "tool_progress", ticket: second.ticket, output: "chunk-b" },
+              { type: "tool_result", ticket: second.ticket, timestamp: ++ts,
+                status: "completed", output: [text("beta")] },
+            );
+          }
+        }
+      }
+    }
+    inDispatch = false;
+    order.push(labels);
+
+    if (events === 0 && effects === 0) sawEmpty++;
+    else if (events > 0 && effects === 0) sawEventsOnly++;
+    else if (events === 0 && effects > 0) sawActionsOnly++;
+    else if (transitions >= 2) sawInterleaved++;
+  }
+
+  assert(sawEmpty >= 4 && sawEventsOnly >= 6 && sawActionsOnly >= 4 && sawInterleaved >= 1);
+  assert(order.some(row => JSON.stringify(row) === JSON.stringify([
+    "event:message_end", "event:tool_start", "effect:tool", "event:tool_start", "effect:tool",
+  ])));
+  assert(order.some(row => JSON.stringify(row) === JSON.stringify([
+    "event:committed", "effect:cancel", "effect:commit",
+  ])));
+  assert.deepEqual(saved, { delta: "hi", progress: "chunk-a", tools: ["a.txt", "b.txt"] });
+  await host.send("");
+  return { rawTrace, order };
+}
+
 const [native, c, wasm, traceFile] = process.argv.slice(2);
 const recording = traceFile ? [] : undefined;
 const hosts = [subprocess(native, true), subprocess(c, false, recording), await reactor(wasm)];
 try {
   assert.deepEqual(await bounds(hosts[1]), await bounds(hosts[2]));
   assert.deepEqual(await environment(hosts[1]), await environment(hosts[2]));
+  let matched = 0;
+  const shapes = await outputShapes(hosts[0]);
+  for (const host of hosts.slice(1)) assert.deepEqual(await outputShapes(host), shapes);
+  matched++;
+  const cDirect = JSON.parse(execFileSync(c, ["--check-consumption"], { encoding: "utf8" }));
+  assert.deepEqual(cDirect, shapes.order);
   const configured = await configuredStream(hosts[0]);
   for (const host of hosts.slice(1)) assert.deepEqual(await configuredStream(host), configured);
+  matched++;
   const rebound = await offlineBinding(hosts[0]);
   for (const host of hosts.slice(1)) assert.deepEqual(await offlineBinding(host), rebound);
+  matched++;
   const compacted = await compactedTurn(hosts[0]);
   for (const host of hosts.slice(1)) assert.deepEqual(await compactedTurn(host), compacted);
+  matched++;
   const times = [];
   const tasks = [["chat", false, original, original]];
   for (const mode of ["direct", "script"]) {
@@ -547,11 +679,13 @@ try {
     for (const host of hosts) results.push(await run(host, ...task));
     for (const result of results.slice(1)) assert.deepEqual(result.trace, results[0].trace);
     if (task[1]) times.push(results[2].restoreMs);
+    matched++;
   }
+  assert.equal(matched, tasks.length + 4);
   times.sort((a, b) => a - b);
   const mid = Math.floor(times.length / 2);
   const median = times.length % 2 ? times[mid] : (times[mid - 1] + times[mid]) / 2;
-  console.log("PASS", tasks.length + 3, "matching Zig, C and WASI traces. WASI restore median ms", median.toFixed(2));
+  console.log("PASS", matched, "matching Zig, C and WASI traces. WASI restore median ms", median.toFixed(2));
 } finally {
   await Promise.all(hosts.map(h => h.finish()));
 }

@@ -2,9 +2,9 @@
 
 [七份已批准的 RFC](rfcs/0000-architecture.md) 定义产品行为。此处记录代码组织、实施进度和验收顺序。[验收审计](ACCEPTANCE.md) 按条款列出可运行证据和待补齐的行为。
 
-[本轮审计](ACCEPTANCE.md)补齐 Shell 和 CLI 的 10 项验收场景。[259 条验收场景](ACCEPTANCE-MATRIX.md)中，249 条已验证，剩余 10 条部分覆盖均属于 RFC-0006。
+[本轮审计](ACCEPTANCE.md)补齐 RFC-0006 剩余 10 项（含 MCP、执行环境、Anthropic 预设、指导展示去重与跨宿主输出消费顺序）。[259 条验收场景](ACCEPTANCE-MATRIX.md)已全部验证。
 
-[Shell 输出测试](../src/tools/shell_tests.zig)覆盖进度阻塞及目标文件回读。[CLI 测试](../probes/cli.py)覆盖模型偏好、文件改动、输出断开和窄屏交互。下一轮优先验证 MCP 表单与 URL 交互、共享启动期限、断线恢复和服务间隔离。真实十分钟 Shell 测试单独执行 `python3 probes/long_shell.py`。
+真实十分钟 Shell 测试单独执行 `python3 probes/long_shell.py`。直连各厂商线上端点仍按需单独实测。
 
 ## 新版代码组织
 
@@ -115,13 +115,13 @@ Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交�
 | [ ] 统一 Usage 与 Cost | [0002](rfcs/0002-model.md#usage-与-cost)、[0004](rfcs/0004-storage.md) | 验证缓存拆分、推理去重、实报优先、缺价和零费用、usage Entry 与助手消息互斥、重试及手动压缩计量、换段恢复与分叉清零 |
 | [ ] 统一模型重试 | [0002](rfcs/0002-model.md#modelerror-与-retrypolicy)、[0004](rfcs/0004-storage.md) | 验证默认退避和 SDK 覆盖、限流与配额分类、断流、退避重启、取消后迟到唤醒、溢出恢复不重置预算 |
 | [ ] 实现 ModelOptions | [0002](rfcs/0002-model.md#modeloptions)、[0005](rfcs/0005-context.md#预算与触发) | 验证推理等级和 off、可选模型输出容量、SDK 单次上限、按剩余空间计算实际输出及原样重试 |
-| [ ] 原生 Anthropic Messages | [0002](rfcs/0002-model.md#anthropic-messages-适配器)、[0006](rfcs/0006-host.md#provider-预设与模型来源) | 验证 API Key 与版本头、system 和图文内容、工具配对、流式与非流式终态、缓存用量、max_tokens 预算及中断重试 |
+| [x] 原生 Anthropic Messages | [0002](rfcs/0002-model.md#anthropic-messages-适配器)、[0006](rfcs/0006-host.md#provider-预设与模型来源) | 验证 API Key 与版本头、system 和图文内容、工具配对、流式与非流式终态、缓存用量、max_tokens 预算及中断重试 |
 | [ ] 主流 Provider 预设 | [0006](rfcs/0006-host.md) | 逐项核验端点、认证、流式响应和工具调用往返。验证离线加载及自定义连接，不内置模型列表或自动联网刷新 |
-| [ ] 宿主管理 Provider 认证 | [0006](rfcs/0006-host.md#provider-认证与凭据) | 验证默认 auth.json 与替换存储、来源优先级、端点绑定、OAuth 并发刷新、退出与敏感信息隔离 |
+| [x] 宿主管理 Provider 认证 | [0006](rfcs/0006-host.md#provider-认证与凭据) | 验证默认 auth.json 与替换存储、来源优先级、端点绑定、OAuth 并发刷新、退出与敏感信息隔离 |
 | [x] ExecutionEnv 与 FileSystem | [0003](rfcs/0003-tools.md#文件系统与目录) | 共享六个内置工具实现，验证 openFile、openDir、可选 write、stat、realpath、可选 Shell 与跨 Thread 修改协调 |
-| [ ] 执行环境生命周期 | [0004](rfcs/0004-storage.md#执行环境绑定)、[0006](rfcs/0006-host.md#替换执行环境) | 验证共享实现、独立目录、空闲替换、失败回滚、分叉与恢复。共享文件系统不能代替 Shell 目标验证 |
+| [x] 执行环境生命周期 | [0004](rfcs/0004-storage.md#执行环境绑定)、[0006](rfcs/0006-host.md#替换执行环境) | 验证共享实现、独立目录、空闲替换、失败回滚、分叉与恢复。共享文件系统不能代替 Shell 目标验证 |
 | [x] 目标路径规则 | [0003](rfcs/0003-tools.md#文件系统与目录) | 覆盖 POSIX 和 Windows 跨平台路径、home 展开、符号链接、大小写别名及新建文件协调 |
-| [ ] FileReader 与 DirReader | [0003](rfcs/0003-tools.md#reader-契约)、[0006](rfcs/0006-host.md#executionenv-驱动) | 验证分块短读、文件替换、符号链接、目录项借用和跨页排序。模拟异步取消、错误与提前退出，核对资源释放和 Thread 往返次数 |
+| [x] FileReader 与 DirReader | [0003](rfcs/0003-tools.md#reader-契约)、[0006](rfcs/0006-host.md#executionenv-驱动) | 验证分块短读、文件替换、符号链接、目录项借用和跨页排序。模拟异步取消、错误与提前退出，核对资源释放和 Thread 往返次数 |
 | [x] 指令与技能发现 | [0005](rfcs/0005-context.md#发现协议)、[0006](rfcs/0006-host.md#executionenv-驱动) | 通过 discover 和 discovered 验证初始加载、最终路径检查、重启、压缩后重新发现、过期回执和原子重载 |
 | [ ] 组装系统提示词 | [0003](rfcs/0003-tools.md#tooldefinition)、[0005](rfcs/0005-context.md#系统提示词) | 验证工具建议顺序、去重、禁用与热更新、脚本工具隔离、区块差量及重试一致性 |
 | [x] 统一 Shell 调用 | [0003](rfcs/0003-tools.md#shell-执行与输出)、[0006](rfcs/0006-host.md#原生-shell) | 直接与脚本入口共用 command、cwd 和可选 timeout。验证 SDK 的 argv、环境继承、解释器选择、默认无超时、毫秒时限、取消、回收与中断不重跑 |
@@ -132,9 +132,9 @@ Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交�
 | [ ] 简化 Code Mode 执行 | [0003](rfcs/0003-tools.md#执行与让出) | 移除脚本定时唤醒、微任务游标和固定任务数上限，验证计算预算、取消、并发排队、工具边界重放和资源释放 |
 | [ ] Code Mode Store | [0003](rfcs/0003-tools.md#code-mode-store)、[0004](rfcs/0004-storage.md#code-mode-store) | 验证不可变 JSON Blob 按变更写入，空值与删除、失败丢弃、分叉独立及旧引用回收 |
 | [x] Code Mode 输出 | [0003](rfcs/0003-tools.md#脚本输出) | 验证显式多图文顺序、模型可见日志、失败保留部分输出、文本首尾预览、外置及重放去重 |
-| [ ] MCP 连接生命周期 | [0006](rfcs/0006-host.md#mcp-连接生命周期) | 验证首轮共享宽限期、仅发布就绪目录、断线撤回、按需重连、共享隔离及 /mcp 管理 |
-| [ ] MCP 资源与交互 | [0003](rfcs/0003-tools.md#mcp-资源工具)、[0006](rfcs/0006-host.md#mcp-交互) | 验证 tools.mcp.* 路由、模板分页、Form 和 URL 回调、共享连接隔离、取消、非交互失败和敏感信息隔离 |
-| [ ] 官方 MCP Client 与原生 CLI | [0006](rfcs/0006-host.md#mcp-客户端与配置)、[0003](rfcs/0003-tools.md#注册与发现) | 验证独立 mcp.json、两种传输、OAuth、动态目录、Code Mode 调用、进度、取消、断线和资源释放 |
+| [x] MCP 连接生命周期 | [0006](rfcs/0006-host.md#mcp-连接生命周期) | 验证首轮共享宽限期、仅发布就绪目录、断线撤回、按需重连、共享隔离及 /mcp 管理 |
+| [x] MCP 资源与交互 | [0003](rfcs/0003-tools.md#mcp-资源工具)、[0006](rfcs/0006-host.md#mcp-交互) | 验证 tools.mcp.* 路由、模板分页、Form 和 URL 回调、共享连接隔离、取消、非交互失败和敏感信息隔离 |
+| [x] 官方 MCP Client 与原生 CLI | [0006](rfcs/0006-host.md#mcp-客户端与配置)、[0003](rfcs/0003-tools.md#注册与发现) | 验证独立 mcp.json、两种传输、OAuth、动态目录、Code Mode 调用、进度、取消、断线和资源释放 |
 | [ ] Code Mode 目录注入 | [0003](rfcs/0003-tools.md#目录注入)、[0005](rfcs/0005-context.md#系统提示词) | 验证结果类型生成、命名空间稳定排序、超限提示、区块差量与执行快照隔离 |
 | [x] Code Mode 工具发现 | [0003](rfcs/0003-tools.md#工具发现) | 仅提供同步 search()，验证完整名称优先、命名空间过滤、路径与签名、分页及冻结目录重放 |
 | [ ] Code Mode 工具命名空间 | [0003](rfcs/0003-tools.md#javascript-工具命名空间) | 验证内置入口、外部两层访问、特殊字符、重名拒绝、签名与重放使用同一绑定 |
@@ -144,8 +144,8 @@ Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交�
 | [ ] 统一工具结果 | [0003](rfcs/0003-tools.md) | 统一终态 status 和前置钩子 action，校验嵌套调用返回值、诊断隔离及重放 |
 | [ ] 分离工具进度与最终结果 | [0003](rfcs/0003-tools.md)、[0006](rfcs/0006-host.md) | 全量、合并或省略进度不改变最终结果，验证迟到进度、背压与恢复 |
 | [ ] 精简历史访问 | [0003](rfcs/0003-tools.md)、[0004](rfcs/0004-storage.md) | 复用普通文件工具，去掉专用历史协议、BM25、稀疏索引与历史占位映射 |
-| [ ] 统一 step 输入输出 | [0001](rfcs/0001-thread.md#input-与-output)、[0006](rfcs/0006-host.md#输出消费与订阅) | 15 种语义输入（原生取消分为两个标签）和有序 Output 数组，18 种 Event、8 种 Effect。验证整次交付、交错顺序、异步回送、订阅和跨宿主一致性 |
-| [ ] 统一 prompt 回执 | [0001](rfcs/0001-thread.md#prompt-回执)、[0006](rfcs/0006-host.md#输出消费与订阅) | 用 input_accepted、input_rejected 交付 Receipt 或 InputError。验证立即与异步拒绝、Busy、重复键和确认丢失，不重复启动或注入 |
+| [x] 统一 step 输入输出 | [0001](rfcs/0001-thread.md#input-与-output)、[0006](rfcs/0006-host.md#输出消费与订阅) | 15 种语义输入（原生取消分为两个标签）和有序 Output 数组，18 种 Event、8 种 Effect。验证整次交付、交错顺序、异步回送、订阅和跨宿主一致性 |
+| [x] 统一 prompt 回执 | [0001](rfcs/0001-thread.md#prompt-回执)、[0006](rfcs/0006-host.md#输出消费与订阅) | 用 input_accepted、input_rejected 交付 Receipt 或 InputError。验证立即与异步拒绝、Busy、重复键和确认丢失，不重复启动或注入 |
 | [ ] 复测已知差异 | [0006](rfcs/0006-host.md) | 撤销串行或脚本钩子后继续推进，恢复时按当前宿主裁减能力，嵌入端遵守预算，工具轮次无用量遗漏 |
 
 ### 待讨论
