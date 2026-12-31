@@ -588,10 +588,31 @@ def skill_reload(prompt, thread):
                 script.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
                 script.chmod(0o755)
                 files.extend([skill, script])
+        # Skills are an optional extension and remain off by default.
+        assert thread in prompt("/reload")
+        answers.append("off")
+        assert "off" in prompt("inspect default")
+        default_req = requests[-1]
+        default_data = default_req["instructions"] + str(default_req["input"])
+        assert not any(x in default_data for x in ("project-octoii-skill", "project-agents-skill",
+                                                   "user-octoii-skill", "user-agents-skill", "BODY_ONLY"))
+        # Enabling via CLI --skills discovers skills for that invocation without user config.
+        answers.append("flag-ok")
+        flag_run = run("-p", "--skills", "check flag skill")
+        assert "flag-ok" in flag_run
+        flag_req = requests[-1]
+        flag_data = flag_req["instructions"] + str(flag_req["input"])
+        assert "project-octoii-skill" in flag_data and str(files[0].resolve()) in flag_data
+        assert "BODY_ONLY" not in flag_data
+        # Enabling via user config activates skills across reloads; failed reloads keep the last index.
+        enabled = json.loads(original)
+        enabled["skills"] = True
+        path.write_text(json.dumps(enabled))
         for fail in (False, False, True):
             if fail:
                 files[0].write_text("---\nname: duplicate\ndescription: unpublished-skill\n---")
                 config = json.loads(original)
+                config["skills"] = True
                 config["model"] = "local/alternate"
                 config["compaction"] = {"model": "notes/missing"}
                 path.write_text(json.dumps(config))

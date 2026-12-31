@@ -40,7 +40,7 @@ oauth = {"clientId": "test", "issuer": "https://id.invalid/tenant", "scope": "re
 remote = "https://example.invalid/mcp"
 positive = {
     "config": [
-        {}, {"oauthBackgroundRefresh": True, "shellLogRetentionDays": 30},
+        {}, {"oauthBackgroundRefresh": True, "shellLogRetentionDays": 30, "skills": True},
         {"model": "openrouter/team/test", "reasoning": "high",
          **model(contextWindow=128000, maxOutputTokens=4096, reasoning=True, input=["text", "image"],
                  pricing={"input": 1, "cacheRead": 0.1, "cacheWrite": 0, "output": 2})},
@@ -62,7 +62,7 @@ positive = {
 negative = {
     "config": [
         {"compaction": {"model": "missing-slash"}}, {"compaction": {"model": 42}},
-        {"mcp": {}}, {"apiKey": "private-test-value"}, {"oauthBackgroundRefresh": 1},
+        {"mcp": {}}, {"apiKey": "private-test-value"}, {"oauthBackgroundRefresh": 1}, {"skills": 1},
         {"shellLogRetentionDays": 0}, {"compaction": {"threshold": 80}}, {"compaction": {"keepTurns": 4}},
         {"compaction": {"reserveTokens": "8"}}, {"reasoning": "3"}, {"reasoning": 2},
         {"tools": {"disabled": ["unknown"]}}, {"model": "missing-slash"},
@@ -74,7 +74,7 @@ negative = {
         model(contextWindow=1024, pricing={"input": "2"}), model(contextWindow=1024, input=["image"]),
         model(contextWindow=1024, input=[0]), model(contextWindow=1024, maxOutputTokens=0),
     ],
-    "project-config": [{"oauthBackgroundRefresh": False}, {"shellLogRetentionDays": None},
+    "project-config": [{"oauthBackgroundRefresh": False}, {"shellLogRetentionDays": None}, {"skills": True},
                        provider(baseUrl=remote), provider(oauth=oauth), provider(auth="none"), model(contextWindow=0)],
     "mcp": [
         {"mcpServers": {"read": {"command": "x"}}}, {"mcpServers": {"a.b": {"command": "x"}}},

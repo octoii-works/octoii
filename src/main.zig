@@ -405,7 +405,7 @@ const Session = struct {
         }
         self.refresh = .{ .store = .{ .dir = app.user, .io = io }, .watches = watches.items };
         try self.refresh.start(gpa);
-        self.driver = .{ .controls = if (app.editor) |e| e.controls() else null, .external = .{ .context = self, .call = external, .refresh = refreshTools, .reconnect = reconnectBinding }, .io = io, .gpa = gpa, .store = oct.Store.init(self.disk), .disk = self.disk, .models = .{ .context = self, .resolve = resolve, .select = selectModel }, .observer = .{ .context = self, .event = observe } };
+        self.driver = .{ .controls = if (app.editor) |e| e.controls() else null, .external = .{ .context = self, .call = external, .refresh = refreshTools, .reconnect = reconnectBinding }, .io = io, .gpa = gpa, .store = oct.Store.init(self.disk), .disk = self.disk, .models = .{ .context = self, .resolve = resolve, .select = selectModel }, .observer = .{ .context = self, .event = observe }, .skills = app.options.skills or config.skills };
         if (app.editor) |editor| editor.update = null;
         app.reporter.thread = id;
     }

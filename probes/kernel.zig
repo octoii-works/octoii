@@ -596,7 +596,10 @@ test "discovery scopes writes to the final hook path and publishes only changed 
     var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(99, 1), .model = try octoii.ModelRef.parse("demo/one"), .env = e, .hooks = .{ .before_tool_call = true } });
     defer th.deinit();
     const initial = (try th.step(start_input))[0].effect.discover;
-    const reply = try octoii.discover(e, t.io, a, initial, 2);
+    const default_reply = try octoii.discover(e, t.io, a, initial, 2);
+    try t.expectEqual(0, default_reply.result.found.skills.len);
+    try t.expectEqual(0, default_reply.result.found.diagnostics.len);
+    const reply = try octoii.extensions.skills.discover(e, t.io, a, initial, 2);
     try t.expectEqual(1, reply.result.found.diagnostics.len);
     const first = (try th.step(.{ .discovered = reply }))[4].effect.model;
     const at = std.mem.find(u8, first.instructions, "Root rules").?;

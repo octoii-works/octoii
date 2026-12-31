@@ -172,7 +172,12 @@ test "cancelling skill metadata discovery closes both readers without publishing
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const out = try th.step(.{ .prompt = .{ .timestamp = 1, .content = &.{.{ .text = .{ .text = "start" } }} } });
-    var worker = try t.io.concurrent(oct.discover, .{ th.env.?, t.io, arena.allocator(), out[0].effect.discover, 2 });
+    // Default core discovery skips skill directories completely.
+    const default_reply = try oct.discover(th.env.?, t.io, arena.allocator(), out[0].effect.discover, 2);
+    try t.expectEqual(0, default_reply.result.found.skills.len);
+    try t.expectEqual(0, host.dir.opened);
+    host.file = .{};
+    var worker = try t.io.concurrent(oct.extensions.skills.discover, .{ th.env.?, t.io, arena.allocator(), out[0].effect.discover, 2 });
     defer _ = worker.cancel(t.io) catch {};
     try host.file.blocked.waitTimeout(t.io, timeout);
     try t.expectError(error.Canceled, worker.cancel(t.io));
@@ -415,7 +420,7 @@ test "cancelling replacement skill discovery keeps the previously installed inde
     var th = try oct.Thread.init(t.allocator, .{ .id = .init(1, 1), .model = try oct.ModelRef.parse("demo/one"), .env = env });
     defer th.deinit();
     const initial = (try th.step(first_prompt))[0].effect.discover;
-    const ready = try th.step(.{ .discovered = try oct.discover(env, t.io, a, initial, 2) });
+    const ready = try th.step(.{ .discovered = try oct.extensions.skills.discover(env, t.io, a, initial, 2) });
     const model = ready[ready.len - 1].effect.model;
     try t.expect(std.mem.find(u8, model.instructions, "Original skill") != null);
     _ = try th.step(.{ .model_event = .{ .ticket = model.ticket, .timestamp = 3, .data = .{ .finished = .{
@@ -425,7 +430,7 @@ test "cancelling replacement skill discovery keeps the previously installed inde
     host.dir.release.set(t.io);
     const next = host.view("/root");
     const query = (try th.replaceEnv(next))[0].effect.discover;
-    var worker = try t.io.concurrent(oct.discover, .{ next, t.io, a, query, 4 });
+    var worker = try t.io.concurrent(oct.extensions.skills.discover, .{ next, t.io, a, query, 4 });
     defer _ = worker.cancel(t.io) catch {};
     try host.file.blocked.waitTimeout(t.io, timeout);
     try t.expectError(error.Canceled, worker.cancel(t.io));
@@ -453,7 +458,7 @@ test "search hits do not discover scopes and paths only refresh content versions
     var th = try oct.Thread.init(t.allocator, .{ .id = .init(1, 1), .model = try oct.ModelRef.parse("demo/one"), .env = env });
     defer th.deinit();
     const initial = (try th.step(first_prompt))[0].effect.discover;
-    const ready = try th.step(.{ .discovered = try oct.discover(env, t.io, a, initial, 2) });
+    const ready = try th.step(.{ .discovered = try oct.extensions.skills.discover(env, t.io, a, initial, 2) });
     var req = ready[ready.len - 1].effect.model;
     for ([_]Text{ "grep", "glob" }, 0..) |name, i| {
         const args = try std.json.Stringify.valueAlloc(a, .{ .pattern = if (i == 0) "needle" else "**/*.txt", .limit = 100 }, .{});

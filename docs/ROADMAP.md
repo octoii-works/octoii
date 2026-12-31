@@ -55,7 +55,7 @@ Phase 4 已通过 OpenRouter 上的 DeepSeek V4.1 Flash 1214 验证 Responses �
 
 [只读并发调度](../src/thread/reads.zig) 支持 read、grep、glob 混合并行，最多 8 项在途，含串行调用的顶层批次顺序执行。原生驱动的工作任务独立持有参数和结果，只有前台推进 Thread。[公开 API 测试](../probes/kernel.zig) 覆盖阻塞首项、逆序完成、32 项补位、钩子恢复、引导与压缩、取消和提交确认丢失。无钩子的单批读取加最终答复可在三次提交内完成。DeepSeek 实测在同一回复声明三次读取，调用 ID、结果顺序与最终答案均正确。
 
-Phase 5 已接入 AGENTS.md 发现及 SKILL.md 单行元数据索引，技能正文由 read 按需读取。[压缩调度](../src/thread/schedule.zig)支持空闲和轮内请求，按完整步骤分块，只发布最终 Markdown 摘要和连续后缀。确认丢失时核对原字节，恢复时未发布的独立摘要按中断收尾。分叉仅继承最新摘要和有效对话。OpenRouter 的 DeepSeek 实测覆盖读取、编辑、回读、全量压缩、压缩中受理任务和指导，以及仅凭摘要跨轮回忆。
+Phase 5 已接入 AGENTS.md 发现，并将 SKILL.md 单行元数据索引抽离为默认关闭的可选扩展（[extensions/skills.zig](../src/extensions/skills.zig)，CLI 通过用户配置 `"skills": true` 或 `--skills` 启用，正文仍由 read 按需读取）。[压缩调度](../src/thread/schedule.zig)支持空闲和轮内请求，按完整步骤分块，只发布最终 Markdown 摘要和连续后缀。确认丢失时核对原字节，恢复时未发布的独立摘要按中断收尾。分叉仅继承最新摘要和有效对话。OpenRouter 的 DeepSeek 实测覆盖读取、编辑、回读、全量压缩、压缩中受理任务和指导，以及仅凭摘要跨轮回忆。
 
 在本机 macOS arm64 ReleaseSafe 测量 320 轮合成任务，共 84,016,198 字节、11 段。最近窗口 262,796 字节。构建结束后以五个独立进程分别测量，从打开磁盘 Store 到恢复完成的中位耗时 1.64 ms，范围 1.24–3.12 ms，进程最大 RSS 3,194,880 字节。并发构建期间另测五次，最长 28.40 ms。以上结果包含本机文件系统缓存影响。复现命令见 [README](../README.md#context-and-forks)。
 

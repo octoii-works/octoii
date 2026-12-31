@@ -5,6 +5,7 @@ const kernel = @import("../thread.zig");
 const storage = @import("../storage.zig");
 const tools = @import("../tools.zig");
 const discovery = @import("../env/discovery.zig");
+const skills_ext = @import("../extensions/skills.zig");
 const ids = @import("../ids.zig");
 const provider = @import("../model/provider.zig");
 const Event = @import("../event.zig").Event;
@@ -375,7 +376,15 @@ pub const Driver = struct {
     last_failure: ?@import("../model.zig").ModelError = null,
 
     request_timeout_ms: u32 = 120000,
+    skills: bool = false,
     notifying: bool = false,
+
+    fn runDiscovery(self: *const Driver, env: Env, a: A, q: discovery.Request) !discovery.Discovery {
+        return if (self.skills)
+            skills_ext.discover(env, self.io, a, q, now(self.io))
+        else
+            discovery.discover(env, self.io, a, q, now(self.io));
+    }
 
     // Event payloads alias the current output batch. A synchronous observer
     // must enqueue commands for a later control boundary.
@@ -458,7 +467,7 @@ pub const Driver = struct {
         if ((try env.fs.stat(env.fs.context, self.io, env.cwd)).kind != .directory) return error.NotDir;
         var arena = Arena.init(self.gpa);
         defer arena.deinit();
-        const reply = try discovery.discover(env, self.io, arena.allocator(), q, now(self.io));
+        const reply = try self.runDiscovery(env, arena.allocator(), q);
         _ = try th.step(.{ .discovered = reply });
     }
 
@@ -763,7 +772,7 @@ pub const Driver = struct {
                 defer job.arena.deinit();
                 switch (job.action) {
                     .hook => |hook| out = try self.perform(th, a, .{ .hook = hook }, &jobs),
-                    .discover => |q| out = try th.step(.{ .discovered = try discovery.discover(th.env orelse return error.MissingEnvironment, self.io, a, q, now(self.io)) }),
+                    .discover => |q| out = try th.step(.{ .discovered = try self.runDiscovery(th.env orelse return error.MissingEnvironment, a, q) }),
                     .tool => |call| {
                         if (!job.cancelled and th.available().lookup(call.name, true) == null) {
                             out = try th.step(.{ .tool_result = .{ .ticket = call.ticket, .status = .failed, .timestamp = now(self.io), .output = &.{}, .diagnostics = &.{.{ .severity = .@"error", .code = "unavailable", .message = "Disabled before execution." }} } });

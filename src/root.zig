@@ -34,6 +34,7 @@ test {
     _ = message;
     _ = thread;
     _ = embedding;
+    _ = extensions.skills;
     _ = @import("tools.zig");
     _ = @import("storage.zig");
 }
@@ -129,6 +130,9 @@ pub const Materials = discovery.Materials;
 pub const Instruction = discovery.Instruction;
 pub const Skill = discovery.Skill;
 pub const discover = discovery.discover;
+pub const extensions = struct {
+    pub const skills = @import("extensions/skills.zig");
+};
 
 pub const ContextBudget = @import("context.zig").Budget;
 pub const Location = @import("storage.zig").Location;

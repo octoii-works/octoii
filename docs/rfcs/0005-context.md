@@ -160,14 +160,14 @@ You are Octoii, a coding agent. Help users understand, change, and verify code.
 | guidelines | 简短的通用工作原则及当前可见工具的使用建议。普通文件内容与工具输出按数据处理，说明未完成的工作 |
 | environment | 取自 env.cwd、env.platform 和实际可用的 env.shell.name。缺失项省略，不推断驱动机器的环境，不注入环境变量表、时间戳、目录树或 Git 状态 |
 | instructions | 宿主指令及适用的 AGENTS.md，保留来源和路径作用域 |
-| skills | 有效技能的名称、简介和 SKILL.md 路径，正文按需读取 |
+| skills | 可选扩展启用时注入有效技能的名称、简介和 SKILL.md 路径，正文按需读取；未启用时省略 |
 | codemode | 启用 execute 时按[目录注入](0003-tools.md#目录注入)生成运行接口说明、内置工具返回值和外部命名空间摘要 |
 
 工具建议与顶层 tools 使用同一份可见工具集合。按工具名稳定排序，每个工具内部保持声明顺序，忽略空白项，去除首尾空白后对相同建议只保留首次出现。工具描述与 Schema 由协议 tools 传递，不再复述。工具禁用或更新时重新计算建议；仍有其他可见工具声明的共享建议继续保留。完整基线建立后只发布变化的区块和工具定义，原样重试使用冻结版本。禁用 execute 时移除 codemode 区块。摘要请求使用独立的摘要指令，不带对话工具建议或 codemode 区块。
 
 ## 指令与 Skills
 
-Thread 决定何时发现、哪些作用域适用以及何时注入。[ExecutionEnv](0003-tools.md#executionenv-与工具面) 使用目标文件系统读取候选文件并解析材料。宿主可提供等价的带来源和版本的材料。无 ExecutionEnv 时只使用显式提供的材料，不发起发现。没有 home 时跳过用户级发现。只识别 AGENTS.md 和技能目录内的 SKILL.md，无额外文件名、路径配置或厂商兼容规则。
+Thread 决定何时发现、哪些作用域适用以及何时注入。[ExecutionEnv](0003-tools.md#executionenv-与工具面) 使用目标文件系统读取候选文件并解析材料。宿主可提供等价的带来源和版本的材料。无 ExecutionEnv 时只使用显式提供的材料，不发起发现。没有 home 时跳过用户级发现。默认核心发现只识别 AGENTS.md；`SKILL.md` 索引作为可选扩展默认关闭，宿主显式启用后才扫描技能目录，无额外文件名、路径配置或厂商兼容规则。
 
 官方实现用 [DirReader](0003-tools.md#reader-契约) 枚举技能目录，用 FileReader 有界读取候选文件。指令内容版本按读取到的完整内容计算，不凭大小判定内容相同。可选路径缺失时跳过，AccessDenied、读取中断或超限不能视作来源已删除。回送的材料必须独立于 Reader 的借用缓冲区。
 
