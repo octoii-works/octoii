@@ -1,10 +1,11 @@
 //! A downstream host supplies an in-memory credential source. The parent
 //! process checks the HTTP headers and the published files independently.
 const std = @import("std");
-const oct = @import("octoii");
+const oct = @import("octoii_core");
+const host_pkg = @import("octoii_host");
 const A = std.mem.Allocator;
 const Text = []const u8;
-const Choice = oct.native_config.Choice;
+const Choice = host_pkg.config.Choice;
 const Mode = enum { prepare, drift, restore, stale, denied, anonymous, messages, anthropic_ok, anthropic_denied };
 
 const Host = struct {
@@ -20,7 +21,7 @@ const Host = struct {
         return self.mode == .anthropic_ok or self.mode == .anthropic_denied;
     }
 
-    pub fn lookup(self: *@This(), _: A, choice: Choice) !?oct.Credentials {
+    pub fn lookup(self: *@This(), _: A, choice: Choice) !?host_pkg.Credentials {
         self.reads += 1;
         if (self.mode == .denied or self.mode == .anonymous) return error.UnexpectedLookup;
         return .{
@@ -32,9 +33,9 @@ const Host = struct {
     fn resolve(ctx: *anyopaque, a: A, ref: oct.ModelRef) !oct.Provider {
         const self: *@This() = @ptrCast(@alignCast(ctx));
         if (!std.mem.eql(u8, ref.provider, self.choice.provider.id)) return error.UnexpectedProvider;
-        const http = try a.create(oct.HttpProvider);
+        const http = try a.create(host_pkg.HttpProvider);
         if (self.isAnthropic()) {
-            const file: oct.native_config.FileCredentials = .{ .store = .{ .io = self.io, .dir = self.auth_dir.? }, .client = self.client };
+            const file: host_pkg.config.FileCredentials = .{ .store = .{ .io = self.io, .dir = self.auth_dir.? }, .client = self.client };
             http.* = .{
                 .client = self.client,
                 .definition = self.choice.provider,
@@ -43,7 +44,7 @@ const Host = struct {
             };
             return http.interface();
         }
-        const runtime: ?oct.Credentials = if (self.mode == .denied or self.mode == .anonymous)
+        const runtime: ?host_pkg.Credentials = if (self.mode == .denied or self.mode == .anonymous)
             .{ .base_url = self.choice.provider.base_url, .api_key = "probe-runtime" }
         else
             null;
@@ -81,7 +82,7 @@ pub fn exercise(init: std.process.Init, client: *std.http.Client, root: Text, op
             .model = "fixture/demo",
             .providers = .{ .fixture = .{ .baseUrl = url, .contextWindow = 32768, .stream = false, .protocol = if (mode == .messages) "messages" else "responses", .auth = if (mode == .anonymous) "none" else "apiKey" } },
         }, .{});
-    const choice = try (try oct.native_config.parse(a, config, "{}")).select(null);
+    const choice = try (try host_pkg.config.parse(a, config, "{}")).select(null);
     if (anthropic) {
         if (!std.mem.eql(u8, choice.provider.id, "anthropic") or choice.provider.protocol != .messages or
             !std.mem.eql(u8, choice.provider.base_url, "https://api.anthropic.com") or !choice.streaming or
@@ -91,16 +92,16 @@ pub fn exercise(init: std.process.Init, client: *std.http.Client, root: Text, op
     var auth_dir: ?std.Io.Dir = if (anthropic) try std.Io.Dir.cwd().openDir(io, "anthropic-store", .{ .follow_symlinks = false }) else null;
     defer if (auth_dir) |*d| d.close(io);
     var host: Host = .{ .mode = mode, .client = client, .choice = choice, .env = init.environ_map, .auth_dir = auth_dir, .io = io };
-    const adapter: oct.HttpProvider = .{ .client = client, .definition = choice.provider, .streaming = if (anthropic) choice.streaming else false };
+    const adapter: host_pkg.HttpProvider = .{ .client = client, .definition = choice.provider, .streaming = if (anthropic) choice.streaming else false };
     const restoring = mode == .drift or mode == .restore;
     const id = oct.ThreadId.init(1, if (restoring) 1 else @as(u74, @backingInt(mode)) + 1);
     const dir = try std.Io.Dir.cwd().openDir(io, "threads", .{});
     defer dir.close(io);
-    var disk = if (restoring) try oct.DiskStore.open(io, dir, id) else try oct.DiskStore.create(io, dir, id);
+    var disk = if (restoring) try host_pkg.DiskStore.open(io, dir, id) else try host_pkg.DiskStore.create(io, dir, id);
     defer disk.deinit();
     var th = try oct.Thread.init(init.gpa, .{ .id = id, .model = choice.ref, .durable = true, .source = try adapter.source(a, choice.ref), .context_window = choice.def.context_window, .retry_policy = .{ .base_delay_ms = 1 } });
     defer th.deinit();
-    var driver: oct.NativeDriver = .{
+    var driver: host_pkg.Driver = .{
         .gpa = init.gpa,
         .io = io,
         .store = oct.Store.init(&disk),

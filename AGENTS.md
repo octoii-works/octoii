@@ -8,8 +8,8 @@ Use **Zig 0.17.1**. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/SPEC.
 - Follow ordered `Event` / `Effect` transitions in `Thread.step`. Keep the core free of ambient I/O, clocks, entropy, and mutable global state; inject timestamps, seeds, and external results. Keep all native host I/O explicit through `std.Io`.
 - Never dispatch tools from a partial model response. Apply identical admission checks to direct tool calls and nested Code Mode subcalls. External tools are accessible only through Code Mode (`execute`, QuickJS-ng).
 - Commit and confirm state before publishing dependent effects or dispatching tools. Reconcile uncertain commits before retrying; never blindly replay unsafe external effects.
-- Keep optional capabilities (such as `skills` and `heuristics`) in `src/extensions/` (opt-in, default off) without adding fields to `Thread`. Keep zero legacy shims, zero dead code, and zero historical compatibility layers.
-- Keep dependencies explicit in `build.zig.zon` and avoid Rust. Prefer Zig std and minimal C dependencies via `b.addTranslateC`.
+- Keep optional capabilities (such as `skills` and `heuristics`) in `packages/extensions/` (opt-in, default off) without adding fields to `Thread`. Keep zero legacy shims, zero dead code, and zero historical compatibility layers.
+- Keep dependencies strictly acyclic (`packages/core` <- `packages/extensions` <- `packages/host` <- `packages/mcp` <- `apps/cli`). Keep C dependencies declared only once in `packages/core/build.zig.zon` and avoid Rust. Prefer Zig std and minimal C dependencies via `b.addTranslateC`.
 
 ## Zig and Ownership
 
@@ -23,9 +23,10 @@ Use **Zig 0.17.1**. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/SPEC.
 Run all checks before reporting completion:
 
 ```sh
-zig fmt --check build.zig build.zig.zon src
+zig fmt --check build.zig build.zig.zon packages apps probes/*.zig
 zig build test --summary all
 zig build -Doptimize=ReleaseSafe
+(cd packages/core && zig build -Doptimize=ReleaseSafe && zig build test --summary all)
 ```
 
 Use `std.testing.allocator` and `std.testing.io` in tests with zero leaks. Add `std.testing.fuzz` targets with `std.testing.Smith` for decoders and parsers, deterministic golden vectors for wire and storage formats, and recovery tests for interruption boundaries. Run ReleaseSafe tests, WASI tests, and affected `probes/` regressions for cross-host or host-layer changes.

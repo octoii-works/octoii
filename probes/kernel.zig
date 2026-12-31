@@ -1,6 +1,8 @@
 //! Exercise only the API exposed to a downstream Zig package.
 const std = @import("std");
-const octoii = @import("octoii");
+const octoii = @import("octoii_core");
+const ext_pkg = @import("octoii_extensions");
+const host_pkg = @import("octoii_host");
 
 test {
     _ = @import("readers.zig");
@@ -209,7 +211,7 @@ test "native files exercise the shared implementation" {
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir);
-    var fs: octoii.NativeFS = .{};
+    var fs: host_pkg.NativeFS = .{};
     try files(.{ .fs = fs.interface("local"), .cwd = dir });
 }
 
@@ -229,7 +231,7 @@ test "a completed snapshot drives native read edit and verification through one 
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var fs: octoii.NativeFS = .{};
+    var fs: host_pkg.NativeFS = .{};
     const env: octoii.ExecutionEnv = .{ .fs = fs.interface("native"), .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) };
     try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "teh" });
     var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(1, 1), .model = try octoii.ModelRef.parse("demo/one"), .env = env });
@@ -420,7 +422,7 @@ test "native shell preserves argument boundaries, output and partial timeout res
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var base = std.process.Environ.Map.init(a);
     try base.put("EXAMPLE", "host");
-    var host = try octoii.NativeShell.init(t.io, &base, tmp.dir, "local", "/bin/sh");
+    var host = try host_pkg.NativeShell.init(t.io, &base, tmp.dir, "local", "/bin/sh");
     const shell = host.interface();
     const argv = try shell.exec(t.io, a, .{ .argv = &.{ "/bin/echo", "a * b" } }, .{ .cwd = dir }, null);
     try t.expectEqualStrings("a * b\n", argv.output);
@@ -521,12 +523,12 @@ test "disk-backed Shell is dispatched only after durable intent and is not reiss
     const a = arena.allocator();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var base = std.process.Environ.Map.init(a);
-    var host = try octoii.NativeShell.init(t.io, &base, tmp.dir, "local", "/bin/sh");
-    var fs: octoii.NativeFS = .{};
+    var host = try host_pkg.NativeShell.init(t.io, &base, tmp.dir, "local", "/bin/sh");
+    var fs: host_pkg.NativeFS = .{};
     const env: octoii.ExecutionEnv = .{ .fs = fs.interface("local"), .cwd = dir, .shell = host.interface() };
     const opts: octoii.ThreadOptions = .{ .id = octoii.ThreadId.init(70, 5), .model = try octoii.ModelRef.parse("test/model"), .env = env, .durable = true };
     {
-        var disk = try octoii.DiskStore.open(t.io, tmp.dir, opts.id);
+        var disk = try host_pkg.DiskStore.open(t.io, tmp.dir, opts.id);
         defer disk.deinit();
         const store = octoii.Store.init(&disk);
         var th = try octoii.Thread.init(t.allocator, opts);
@@ -542,7 +544,7 @@ test "disk-backed Shell is dispatched only after durable intent and is not reiss
         try t.expectEqualStrings("ok", result.structured_output.?.object.get("output").?.string);
         // Crash before submitting tool_result.
     }
-    var disk = try octoii.DiskStore.open(t.io, tmp.dir, opts.id);
+    var disk = try host_pkg.DiskStore.open(t.io, tmp.dir, opts.id);
     defer disk.deinit();
     const store = octoii.Store.init(&disk);
     var th = try octoii.Thread.init(t.allocator, opts);
@@ -599,7 +601,7 @@ test "discovery scopes writes to the final hook path and publishes only changed 
     const default_reply = try octoii.discover(e, t.io, a, initial, 2);
     try t.expectEqual(0, default_reply.result.found.skills.len);
     try t.expectEqual(0, default_reply.result.found.diagnostics.len);
-    const reply = try octoii.extensions.skills.discover(e, t.io, a, initial, 2);
+    const reply = try ext_pkg.skills.discover(e, t.io, a, initial, 2);
     try t.expectEqual(1, reply.result.found.diagnostics.len);
     const first = (try th.step(.{ .discovered = reply }))[4].effect.model;
     const at = std.mem.find(u8, first.instructions, "Root rules").?;
@@ -851,7 +853,7 @@ test "disk restart after B replays B, retries A and verifies a lost atomic Store
     const opts: octoii.ThreadOptions = .{ .id = octoii.ThreadId.init(56, 101), .model = try octoii.ModelRef.parse("demo/one"), .external_tools = &.{api}, .durable = true };
     var first: octoii.Ticket = undefined;
     {
-        var disk = try octoii.DiskStore.open(t.io, tmp.dir, opts.id);
+        var disk = try host_pkg.DiskStore.open(t.io, tmp.dir, opts.id);
         defer disk.deinit();
         const store = octoii.Store.init(&disk);
         var th = try octoii.Thread.init(t.allocator, opts);
@@ -868,7 +870,7 @@ test "disk restart after B replays B, retries A and verifies a lost atomic Store
         _ = try store.commit(a, delivery);
     }
     {
-        var disk = try octoii.DiskStore.open(t.io, tmp.dir, opts.id);
+        var disk = try host_pkg.DiskStore.open(t.io, tmp.dir, opts.id);
         defer disk.deinit();
         const store = octoii.Store.init(&disk);
         var th = try octoii.Thread.init(t.allocator, opts);
@@ -896,7 +898,7 @@ test "disk restart after B replays B, retries A and verifies a lost atomic Store
         const req = done[done.len - 1].effect.model;
         _ = try flushScript(&th, store, a, try sendCalls(&th, req.ticket, &.{.{ .text = .{ .text = "ok" } }}));
     }
-    var disk = try octoii.DiskStore.open(t.io, tmp.dir, opts.id);
+    var disk = try host_pkg.DiskStore.open(t.io, tmp.dir, opts.id);
     defer disk.deinit();
     var th = try octoii.Thread.init(t.allocator, opts);
     defer th.deinit();
@@ -1261,7 +1263,7 @@ test "disk publishes full text and images before state and retires the supersede
     defer arena.deinit();
     const a = arena.allocator();
     const id = octoii.ThreadId.init(93, 1);
-    var disk = try octoii.DiskStore.open(t.io, tmp.dir, id);
+    var disk = try host_pkg.DiskStore.open(t.io, tmp.dir, id);
     defer disk.deinit();
     const store = octoii.Store.init(&disk);
     const opts: octoii.ThreadOptions = .{ .id = id, .model = try octoii.ModelRef.parse("demo/one"), .durable = true, .code_mode = true, .output_directory = try disk.outputDirectory(a) };
@@ -1474,7 +1476,7 @@ test "native reads overlap, deliver a later completion first and join on cancell
             return .{ .content = &.{.{ .text = .{ .text = "done" } }} };
         }
 
-        fn wait(ctx: *anyopaque, _: *const Io.Event) !?octoii.native_driver.Control {
+        fn wait(ctx: *anyopaque, _: *const Io.Event) !?host_pkg.driver.Control {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             try self.both.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(4) } });
             return .cancel;
@@ -1505,7 +1507,7 @@ test "native reads overlap, deliver a later completion first and join on cancell
             ),
         }));
         host.second = out[out.len - 1].effect.tool.ticket.id;
-        var driver: octoii.NativeDriver = .{
+        var driver: host_pkg.Driver = .{
             .gpa = t.allocator,
             .io = t.io,
             .store = store,
@@ -1660,7 +1662,7 @@ test "a foreign host imports a shell log into native storage and streams it back
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const id = octoii.ThreadId.init(200, 1);
-    var disk = try octoii.DiskStore.create(t.io, tmp.dir, id);
+    var disk = try host_pkg.DiskStore.create(t.io, tmp.dir, id);
     defer disk.deinit();
     const bytes = try t.allocator.alloc(u8, 99_999);
     defer t.allocator.free(bytes);
@@ -1692,7 +1694,7 @@ test "restart retires a new execution log when the script was never published" {
     const opts = octoii.ThreadOptions{ .id = octoii.ThreadId.init(203, 1), .model = try octoii.ModelRef.parse("demo/one"), .durable = true, .code_mode = true };
     var filename: []const u8 = undefined;
     {
-        var disk = try octoii.DiskStore.create(t.io, tmp.dir, opts.id);
+        var disk = try host_pkg.DiskStore.create(t.io, tmp.dir, opts.id);
         defer disk.deinit();
         var th = try octoii.Thread.init(t.allocator, opts);
         defer th.deinit();
@@ -1712,7 +1714,7 @@ test "restart retires a new execution log when the script was never published" {
         try t.expectError(error.OutcomeUnknown, disk.commit(a, c));
         _ = try disk.dir.statFile(t.io, filename, .{});
     }
-    var disk = try octoii.DiskStore.open(t.io, tmp.dir, opts.id);
+    var disk = try host_pkg.DiskStore.open(t.io, tmp.dir, opts.id);
     defer disk.deinit();
     var th = try octoii.Thread.init(t.allocator, opts);
     defer th.deinit();
@@ -1789,7 +1791,7 @@ test "native hooks repair arguments and transform or withhold a recovered read" 
         try env.fs.write.?(env.fs.context, t.io, "/actual", "original");
         var fixture: FixtureStore = .{ .owner = a };
         var host: Host = .{ .fail = fail, .nested = nested };
-        var driver: octoii.NativeDriver = .{ .io = t.io, .gpa = t.allocator, .store = octoii.Store.init(&fixture), .model = .{ .id = "demo", .context = &host, .generate_fn = Host.answer } };
+        var driver: host_pkg.Driver = .{ .io = t.io, .gpa = t.allocator, .store = octoii.Store.init(&fixture), .model = .{ .id = "demo", .context = &host, .generate_fn = Host.answer } };
         const options = octoii.ThreadOptions{ .id = octoii.ThreadId.init(1, 41), .model = try octoii.ModelRef.parse("demo/test"), .code_mode = nested, .env = env, .durable = true, .hooks = .{ .before_tool_call = true, .after_tool_call = true } };
         {
             var th = try octoii.Thread.init(t.allocator, options);
@@ -1834,7 +1836,7 @@ test "blocked shell progress does not delay capture or affect the exit status" {
     const a = arena.allocator();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var base = std.process.Environ.Map.init(a);
-    var host = try octoii.NativeShell.init(t.io, &base, tmp.dir, "local", "/bin/sh");
+    var host = try host_pkg.NativeShell.init(t.io, &base, tmp.dir, "local", "/bin/sh");
     var slow: Slow = .{};
     const result = try host.interface().exec(t.io, a, .{ .shell = "printf 'start\\n'; /bin/sleep 0.1; /usr/bin/yes abc | /usr/bin/head -n 60000; printf 'tail\\n'; exit 7" }, .{ .cwd = dir, .timeout_ms = 2500, .max_output_lines = 1 }, .{ .context = &slow, .emit = Slow.emit });
     try t.expect(slow.seen and !slow.stalled);
@@ -1860,7 +1862,7 @@ test "a failed script transcript preserves the preview, images and Store without
         defer arena.deinit();
         const a = arena.allocator();
         const id = octoii.ThreadId.init(95, 1);
-        var disk = try octoii.DiskStore.open(t.io, tmp.dir, id);
+        var disk = try host_pkg.DiskStore.open(t.io, tmp.dir, id);
         defer disk.deinit();
         const store = octoii.Store.init(&disk);
         const opts: octoii.ThreadOptions = .{ .id = id, .model = try octoii.ModelRef.parse("demo/one"), .durable = true, .code_mode = true, .hooks = .{ .after_tool_call = hook }, .output_directory = try disk.outputDirectory(a) };
@@ -1952,7 +1954,7 @@ test "native script hooks pair the parent and child and deliver the patched prog
     const a = arena.allocator();
     var fixture: FixtureStore = .{ .owner = a };
     var host: Host = .{};
-    var driver: octoii.NativeDriver = .{
+    var driver: host_pkg.Driver = .{
         .io = t.io,
         .gpa = t.allocator,
         .store = octoii.Store.init(&fixture),
@@ -2023,7 +2025,7 @@ test "native driver delivers live text on the foreground and never admits a conf
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         var store: FixtureStore = .{ .owner = arena.allocator() };
-        var driver: octoii.NativeDriver = .{
+        var driver: host_pkg.Driver = .{
             .io = t.io,
             .gpa = t.allocator,
             .store = octoii.Store.init(&store),
@@ -2078,7 +2080,7 @@ test "native controls revoke a waiting write hook only after configuration publi
             };
             return .{ .proceed = null };
         }
-        fn wait(ctx: *anyopaque, signal: *const std.Io.Event) !?octoii.native_driver.Control {
+        fn wait(ctx: *anyopaque, signal: *const std.Io.Event) !?host_pkg.driver.Control {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (self.sent) {
                 while (!signal.isSet()) try t.io.sleep(.fromMilliseconds(1), .awake);
@@ -2107,7 +2109,7 @@ test "native controls revoke a waiting write hook only after configuration publi
     defer fs.deinit();
     var host = Host{};
     var fixture: FixtureStore = .{ .owner = a };
-    var driver: octoii.NativeDriver = .{
+    var driver: host_pkg.Driver = .{
         .io = t.io,
         .gpa = t.allocator,
         .store = octoii.Store.init(&fixture),
@@ -2217,7 +2219,7 @@ test "full model feed admits one control, verifies a lost receipt and joins befo
         mode: Mode,
         fixture: FixtureStore,
         thread: *octoii.Thread,
-        driver: *octoii.NativeDriver = undefined,
+        driver: *host_pkg.Driver = undefined,
         full: Io.Event = .unset,
         joined: Io.Event = .unset,
         ticket: ?octoii.Ticket = null,
@@ -2296,7 +2298,7 @@ test "full model feed admits one control, verifies a lost receipt and joins befo
                 else => {},
             }
         }
-        fn poll(ctx: *anyopaque) !?octoii.native_driver.Control {
+        fn poll(ctx: *anyopaque) !?host_pkg.driver.Control {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (!self.queued) return null;
             self.queued = false;
@@ -2307,7 +2309,7 @@ test "full model feed admits one control, verifies a lost receipt and joins befo
                 .detach, .immediate => error.HostDetached,
             };
         }
-        fn wait(_: *anyopaque, _: *const Io.Event) !?octoii.native_driver.Control {
+        fn wait(_: *anyopaque, _: *const Io.Event) !?host_pkg.driver.Control {
             return null;
         }
         fn notice(ctx: *anyopaque, message: []const u8) !void {
@@ -2326,7 +2328,7 @@ test "full model feed admits one control, verifies a lost receipt and joins befo
             var th = try octoii.Thread.init(t.allocator, options);
             defer th.deinit();
             var host: Host = .{ .mode = mode, .fixture = fixture, .thread = &th };
-            var driver: octoii.NativeDriver = .{
+            var driver: host_pkg.Driver = .{
                 .io = t.io,
                 .gpa = t.allocator,
                 .store = octoii.Store.init(&host),
@@ -2390,10 +2392,10 @@ test "shell cwd and exported variables are scoped to one tool invocation" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var fs: octoii.NativeFS = .{};
+    var fs: host_pkg.NativeFS = .{};
     const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     const base = std.process.Environ.Map.init(a);
-    var host = try octoii.NativeShell.init(t.io, &base, tmp.dir, "local", "/bin/sh");
+    var host = try host_pkg.NativeShell.init(t.io, &base, tmp.dir, "local", "/bin/sh");
     const env: octoii.ExecutionEnv = .{ .fs = fs.interface("local"), .cwd = cwd, .shell = host.interface() };
     const cases = [_][]const u8{
         \\{"command":"export OCTOII_TEMP=changed; printf '%s:%s' \"$PWD\" \"$OCTOII_TEMP\"","cwd":"sub"}
@@ -2513,7 +2515,7 @@ test "HTTP, host transport and a typed provider share admission and billing" {
     var client: std.http.Client = .{ .io = t.io, .allocator = t.allocator };
     defer client.deinit();
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
-    var http: octoii.HttpProvider = .{ .client = &client, .streaming = false, .definition = .{ .id = "demo", .models = &.{def}, .base_url = url } };
+    var http: host_pkg.HttpProvider = .{ .client = &client, .streaming = false, .definition = .{ .id = "demo", .models = &.{def}, .base_url = url } };
     const ref = try octoii.ModelRef.parse("demo/one");
     var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
     defer fs.deinit();
@@ -2741,7 +2743,7 @@ test "native driver and explicit step agree on an external call through both hoo
     var hosts = [_]Host{ .{ .owner = a }, .{ .owner = a } };
     for (&hosts, 0..) |*host, i| {
         var fixture: FixtureStore = .{ .owner = a };
-        var driver: octoii.NativeDriver = .{
+        var driver: host_pkg.Driver = .{
             .gpa = t.allocator,
             .io = t.io,
             .store = octoii.Store.init(&fixture),
@@ -2974,7 +2976,7 @@ test "a single script survives interruptions before and after publication withou
     var path: []const u8 = undefined;
     var saved: []const u8 = undefined;
     for (0..3) |phase| {
-        var disk = try octoii.DiskStore.open(t.io, tmp.dir, opts.id);
+        var disk = try host_pkg.DiskStore.open(t.io, tmp.dir, opts.id);
         defer disk.deinit();
         const store = octoii.Store.init(&disk);
         var th = try octoii.Thread.init(t.allocator, opts);
@@ -3046,9 +3048,9 @@ test "an idle fork discovers its own read-only project while the parent refreshe
     defer parent.deinit();
     var child = try octoii.Thread.init(t.allocator, .{ .id = .init(81, 2), .model = parent.settings.model, .env = other, .durable = true });
     defer child.deinit();
-    var source = try octoii.DiskStore.open(t.io, tmp.dir, parent.id);
+    var source = try host_pkg.DiskStore.open(t.io, tmp.dir, parent.id);
     defer source.deinit();
-    var dest = try octoii.DiskStore.open(t.io, tmp.dir, child.id);
+    var dest = try host_pkg.DiskStore.open(t.io, tmp.dir, child.id);
     defer dest.deinit();
     const lhs = octoii.Store.init(&source);
     const rhs = octoii.Store.init(&dest);
@@ -3091,7 +3093,7 @@ test "duplicate script transcripts and images are stored once and required on re
     var opts = octoii.ThreadOptions{ .id = id, .model = try octoii.ModelRef.parse("demo/one"), .durable = true, .code_mode = true };
     var names: [2][]const u8 = undefined;
     {
-        var disk = try octoii.DiskStore.open(t.io, tmp.dir, id);
+        var disk = try host_pkg.DiskStore.open(t.io, tmp.dir, id);
         defer disk.deinit();
         opts.output_directory = try disk.outputDirectory(a);
         const store = octoii.Store.init(&disk);
@@ -3110,7 +3112,7 @@ test "duplicate script transcripts and images are stored once and required on re
             }
         }
     }
-    var disk = try octoii.DiskStore.open(t.io, tmp.dir, id);
+    var disk = try host_pkg.DiskStore.open(t.io, tmp.dir, id);
     defer disk.deinit();
     const store = octoii.Store.init(&disk);
     for ([_]octoii.Attachment.Kind{ .image, .output }, names, [_]usize{ 68, 80008 }) |kind, name, size| {
@@ -3161,7 +3163,7 @@ test "an image held only by a pending script delivery must exist before replay" 
     try decoder.decode(&bytes, tiny_png);
     const blob = std.fmt.bytesToHex(octoii.Attachment.init(.image, &bytes).digest, .lower);
     {
-        var disk = try octoii.DiskStore.open(t.io, tmp.dir, opts.id);
+        var disk = try host_pkg.DiskStore.open(t.io, tmp.dir, opts.id);
         defer disk.deinit();
         const store = octoii.Store.init(&disk);
         var th = try octoii.Thread.init(t.allocator, opts);
@@ -3181,7 +3183,7 @@ test "an image held only by a pending script delivery must exist before replay" 
         try t.expect(std.mem.find(u8, pending.state, &blob) == null);
         _ = try disk.commit(a, pending);
     }
-    var disk = try octoii.DiskStore.open(t.io, tmp.dir, opts.id);
+    var disk = try host_pkg.DiskStore.open(t.io, tmp.dir, opts.id);
     defer disk.deinit();
     const store = octoii.Store.init(&disk);
     try disk.dir.deleteFile(t.io, "images/" ++ blob);
@@ -3229,7 +3231,7 @@ test "a synchronous store cannot release a pending turn with an inconclusive ver
     };
     for (std.enums.values(Failure)) |failure| {
         var host = Host{ .failure = failure };
-        var driver = octoii.NativeDriver{ .gpa = t.allocator, .io = t.io, .store = octoii.Store.init(&host) };
+        var driver = host_pkg.Driver{ .gpa = t.allocator, .io = t.io, .store = octoii.Store.init(&host) };
         var th = try octoii.Thread.init(t.allocator, .{ .id = .init(4, 2), .model = try octoii.ModelRef.parse("demo/one"), .durable = true });
         defer th.deinit();
         const pending = try th.step(start_input);
@@ -3317,7 +3319,7 @@ test "a rejected additional prompt does not strand the model task already in fli
             .request_id = if (kind == .storage) "old" else null,
             .content = &.{.{ .text = .{ .text = if (kind == .storage) "prior" else bytes } }},
         };
-        var driver = octoii.NativeDriver{
+        var driver = host_pkg.Driver{
             .gpa = t.allocator,
             .io = t.io,
             .store = store,
@@ -3548,7 +3550,7 @@ test "provider schema simplification cannot bypass typed or semantic tool checks
     defer th.deinit();
     var host: Adapter = .{};
     var store: FixtureStore = .{ .owner = t.allocator };
-    var driver: octoii.NativeDriver = .{
+    var driver: host_pkg.Driver = .{
         .io = t.io,
         .gpa = t.allocator,
         .store = octoii.Store.init(&store),
@@ -3870,7 +3872,7 @@ test "SDK step and native driver consume empty, event-only, action-only and inte
         const SdkHost = struct {
             alloc: std.mem.Allocator,
             thread: *octoii.Thread,
-            driver: *octoii.NativeDriver = undefined,
+            driver: *host_pkg.Driver = undefined,
             requests: usize = 0,
             starts: usize = 0,
             ends: usize = 0,
@@ -3915,7 +3917,7 @@ test "SDK step and native driver consume empty, event-only, action-only and inte
         };
 
         var host: SdkHost = .{ .alloc = a, .thread = &th };
-        var driver: octoii.NativeDriver = .{
+        var driver: host_pkg.Driver = .{
             .gpa = t.allocator,
             .io = t.io,
             .store = octoii.Store.init(&fixture),

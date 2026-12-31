@@ -37,7 +37,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: zig fmt --check build.zig build.zig.zon src probes/kernel.zig probes/publication.zig probes/readers.zig probes/native.zig probes/quickjs.zig probes/live.zig probes/oauth.zig probes/credentials.zig
+      - run: zig fmt --check build.zig build.zig.zon packages apps probes/*.zig
+      - name: Verify standalone packages/core build and tests
+        run: |
+          (cd packages/core && zig build -Doptimize=ReleaseSafe && zig build test --summary all)
+      - name: Verify standalone packages/core WASI build and tests
+        if: runner.os == 'Linux'
+        run: |
+          (cd packages/core && zig build -Dtarget=wasm32-wasi -Doptimize=ReleaseSafe && zig build test -Dtarget=wasm32-wasi --summary all)
       - run: zig build test --summary all
       - run: zig build -Doptimize=ReleaseSafe
       - name: Compare native Zig, independent C and WASI hosts
@@ -85,4 +92,8 @@ jobs:
         run: |
           zig build test-bins -Dtarget=x86_64-linux-musl --prefix "$RUNNER_TEMP/musl"
           "$RUNNER_TEMP/musl/bin/octoii-test-core"
+          "$RUNNER_TEMP/musl/bin/octoii-test-extensions"
+          "$RUNNER_TEMP/musl/bin/octoii-test-host"
+          "$RUNNER_TEMP/musl/bin/octoii-test-mcp"
+          "$RUNNER_TEMP/musl/bin/octoii-test-cli"
           "$RUNNER_TEMP/musl/bin/octoii-test-consumer"

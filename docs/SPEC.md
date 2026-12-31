@@ -83,10 +83,10 @@
 - 凭据优先级：运行时显式注入 > 本地 `0600` 权限明文 JSON 凭据存储（Provider 使用 `auth.json`，MCP 使用 `mcp-auth.json`，未加密） > 可信预设环境变量；端点变化时拒绝复用旧凭据。支持预注册公共客户端 OAuth 2.0 + PKCE S256 与可选空闲后台轮换。
 
 ### 6.2 MCP 客户端
-- 模块拆分：`src/mcp.zig`（连接池与共享宽限期）、`config.zig`、`transport.zig`、`discovery.zig`、`modern.zig`、`elicitation.zig`、`resources.zig`、`shared.zig`。
+- 模块拆分（`packages/mcp/src/`）：`client.zig`（连接池与共享宽限期）、`config.zig`、`transport.zig`、`discovery.zig`、`modern.zig`、`elicitation.zig`、`resources.zig`、`shared.zig`。
 - 协议版本：无状态 `2026-07-28`（`server/discover`、路由头、`subscriptions/listen`、多轮 `input_required` 续传）与有状态 `2025-11-25`（stdio 与 HTTP+SSE）。
 - 并发启动共享 2 秒宽限期（可配置，如 300 ms），仅发布就绪目录，断线撤回失效工具，按需重连不重发未知结果调用；停止客户端时立即唤醒探测与回复队列，避免退出卡死。
 
-### 6.3 可选扩展（`src/extensions/`，默认全部关闭）
-- **Skills（`src/extensions/skills.zig`）**：显式开启（`--skills` 或用户配置 `"skills": true`）后，在初始发现阶段扫描项目与用户 `.octoii/skills/`、`.agents/skills/` 中的有界 `SKILL.md` 单行 frontmatter 元数据并注入 `skills` 区块，正文由内置 `read` 按需读取。
-- **Heuristics（`src/extensions/heuristics.zig`）**：显式开启（`--heuristics` 或用户配置 `"heuristics": true`）后，为当前工作区提供模型自维护的极简增量经验库（每条 `{ id, text, updated }`，上限 32 条、单条 ≤ 240 字节、单次 1–5 个原子 `add`/`edit`/`drop`、凭据过滤）。新建 Thread 或 `/fork` 时预读进基础指令以保护 Prompt Cache，恢复旧 Thread 保持原冻结基线；通过 Code Mode 暴露 `tools.heuristics.list` / `tools.heuristics.update`，并提供交互命令 `/heuristics [drop ID|clear]`。存储层经 `heuristics.Store` 抽象，默认单文件 `0600` 原子 JSON（可替换为 SQLite 或远端存储）。
+### 6.3 可选扩展（`packages/extensions/`，默认全部关闭）
+- **Skills（`packages/extensions/src/skills.zig`）**：显式开启（`--skills` 或用户配置 `"skills": true`）后，在初始发现阶段扫描项目与用户 `.octoii/skills/`、`.agents/skills/` 中的有界 `SKILL.md` 单行 frontmatter 元数据并注入 `skills` 区块，正文由内置 `read` 按需读取。
+- **Heuristics（`packages/extensions/src/heuristics.zig`）**：显式开启（`--heuristics` 或用户配置 `"heuristics": true`）后，为当前工作区提供模型自维护的极简增量经验库（每条 `{ id, text, updated }`，上限 32 条、单条 ≤ 240 字节、单次 1–5 个原子 `add`/`edit`/`drop`、凭据过滤）。新建 Thread 或 `/fork` 时预读进基础指令以保护 Prompt Cache，恢复旧 Thread 保持原冻结基线；通过 Code Mode 暴露 `tools.heuristics.list` / `tools.heuristics.update`，并提供交互命令 `/heuristics [drop ID|clear]`。存储层经 `heuristics.Store` 抽象，默认单文件 `0600` 原子 JSON（可替换为 SQLite 或远端存储）。

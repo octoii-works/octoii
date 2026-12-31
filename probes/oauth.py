@@ -118,7 +118,20 @@ class Issuer(BaseHTTPRequestHandler):
             message = dict(type="message", role="assistant", content=[dict(type="output_text", text="ok")])
             return self.reply(200, dict(status="completed", output=[message]))
         if self.path == "/mcp":
-            if "Authorization" in self.headers or json.loads(body)["method"] != "server/discover":
+            try:
+                request = json.loads(body)
+            except ValueError:
+                request = {}
+            params = request.get("params") if isinstance(request, dict) else None
+            meta = params.get("_meta") if isinstance(params, dict) else None
+            method = request.get("method") if isinstance(request, dict) else None
+            expected_meta = {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": dict(name="octoii", version="0.1.0-dev"),
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }
+            server.mcp_discoveries.append((self.headers.get("Authorization"), method, meta))
+            if "Authorization" in self.headers or method != "server/discover" or meta != expected_meta:
                 return self.send_error(400)
             return self.reply(401, {})
         params = parse_qs(body.decode())
@@ -144,8 +157,14 @@ def exercise(root, server, binary):
     server.entered = threading.Event()
     server.release = threading.Event()
     server.calls = []
+    server.mcp_discoveries = []
     server.anthropic_requests = []
     server.origin = f"https://127.0.0.1:{server.server_port}"
+    expected_mcp_discovery = (None, "server/discover", {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": dict(name="octoii", version="0.1.0-dev"),
+        "io.modelcontextprotocol/clientCapabilities": {},
+    })
     success = 200, dict(access_token="renewed", refresh_token="rotated", token_type="Bearer", expires_in=3600)
 
     def command(kind, op, extra=()):
@@ -194,8 +213,10 @@ def exercise(root, server, binary):
 
     for kind in ("provider", "mcp"):
         server.resource = [server.origin + "/mcp"] if kind == "mcp" else None
+        server.mcp_discoveries.clear()
         path = store / ("auth.json" if kind == "provider" else "mcp-auth.json")
         run(kind, "login")
+        assert server.mcp_discoveries == ([expected_mcp_discovery] if kind == "mcp" else []), server.mcp_discoveries
         before = path.read_bytes()
         server.release.set()
         server.answer = 503, {"error": "temporarily_unavailable"}
@@ -211,11 +232,13 @@ def exercise(root, server, binary):
         assert len(server.calls) == 1
 
         run(kind, "login")
+        assert server.mcp_discoveries == ([expected_mcp_discovery] * 2 if kind == "mcp" else []), server.mcp_discoveries
         race(kind, ["access", "logout"])
         run(kind, "MissingCredentials")
         assert "fixture" not in json.loads(path.read_text()) and len(server.calls) == 1
 
         run(kind, "login")
+        assert server.mcp_discoveries == ([expected_mcp_discovery] * 3 if kind == "mcp" else []), server.mcp_discoveries
         server.answer = 400, {"error": "invalid_grant"}
         race(kind, ["OAuthLoginRequired"] * 3)
         run(kind, "OAuthLoginRequired")

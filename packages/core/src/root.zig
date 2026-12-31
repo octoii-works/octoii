@@ -1,0 +1,142 @@
+//! Public API of the portable Octoii core kernel.
+pub const ids = @import("ids.zig");
+pub const message = @import("message.zig");
+pub const wire = @import("message/wire.zig");
+pub const thread = @import("thread.zig");
+pub const event = @import("event.zig");
+pub const effect = @import("effect.zig");
+pub const context = @import("context.zig");
+pub const storage = @import("storage.zig");
+pub const storage_outputs = @import("storage/outputs.zig");
+pub const model = @import("model.zig");
+pub const model_provider = @import("model/provider.zig");
+pub const model_stream = @import("model/stream.zig");
+pub const model_sse = @import("model/sse.zig");
+pub const model_images = @import("model/images.zig");
+pub const tools = @import("tools.zig");
+pub const codemode = @import("codemode.zig");
+pub const codemode_catalog = @import("codemode/catalog.zig");
+pub const codemode_log = @import("codemode/log.zig");
+pub const env = @import("env.zig");
+pub const env_discovery = @import("env/discovery.zig");
+pub const env_image = @import("env/image.zig");
+pub const env_memory = @import("env/memory.zig");
+pub const env_output = @import("env/output.zig");
+pub const env_shell = @import("env/shell.zig");
+pub const embedding = @import("embedding.zig");
+
+pub const ThreadId = ids.ThreadId;
+pub const EntryId = ids.EntryId;
+pub const CallId = ids.CallId;
+pub const Ticket = ids.Ticket;
+pub const IdSequence = ids.IdSequence;
+pub const RequestId = ids.RequestId;
+
+pub const Message = message.Message;
+pub const Content = message.Content;
+pub const AssistantContent = message.AssistantContent;
+pub const ToolCall = message.ToolCall;
+pub const ToolStatus = tools.ToolStatus;
+pub const ToolDefinition = tools.ToolDefinition;
+pub const ImageInput = model.ImageInput;
+pub const ModelBinding = model.Binding;
+pub const ModelRef = model.ModelRef;
+pub const Usage = model.Usage;
+pub const UsageTotals = model.UsageTotals;
+
+pub const Thread = thread.Thread;
+pub const ConfigPatch = thread.ConfigPatch;
+pub const ThreadConfig = storage.ThreadConfig;
+pub const ThreadOptions = thread.Options;
+pub const ThreadStatus = thread.ThreadStatus;
+pub const Prompt = thread.Prompt;
+pub const Input = thread.Input;
+pub const Output = thread.Output;
+pub const Event = event.Event;
+pub const Effect = effect.Effect;
+pub const Receipt = event.Receipt;
+pub const InputError = event.InputError;
+pub const ModelEvent = model_stream.ModelEvent;
+pub const ModelRequest = model_stream.Request;
+pub const Entry = storage.Entry;
+pub const Position = storage.Position;
+pub const TurnStatus = storage.TurnStatus;
+
+pub const State = storage.State;
+pub const AttachmentImport = storage_outputs.Import;
+pub const AttachmentStream = storage_outputs.Stream;
+pub const Attachment = storage.Attachment;
+pub const Commit = storage.Commit;
+pub const Load = storage.Load;
+pub const Loaded = storage.Loaded;
+pub const Store = storage.Store;
+pub const CommitReceipt = storage.Receipt;
+pub const CommitFailure = storage.Failure;
+pub const Snapshot = storage.Snapshot;
+pub const Location = storage.Location;
+pub const decodeState = storage.codec.decodeState;
+
+pub const ExecutionEnv = env.ExecutionEnv;
+pub const FileSystem = env.FileSystem;
+pub const FileReader = env.FileReader;
+pub const DirReader = env.DirReader;
+pub const MemoryFS = env_memory.MemoryFS;
+pub const Shell = env_shell.Shell;
+pub const Invocation = tools.Invocation;
+pub const ToolResult = tools.ToolResult;
+pub const executeTool = tools.execute;
+pub const Hook = tools.Hook;
+pub const Hooks = tools.Hooks;
+pub const HookAction = tools.HookAction;
+pub const ToolResultPatch = tools.ToolResultPatch;
+pub const Command = env_shell.Command;
+pub const ExecOptions = env_shell.ExecOptions;
+pub const ExecResult = env_shell.ExecResult;
+pub const ToolProgress = tools.Progress;
+pub const OutputCapture = env_output.Capture;
+
+pub const FileInfo = env.Info;
+pub const FileKind = env.Kind;
+pub const DirEntry = env.DirEntry;
+pub const PathStyle = env.PathStyle;
+pub const EnvEntry = env_shell.EnvEntry;
+pub const ShellProgress = env_shell.Progress;
+
+pub const Provider = model_provider.Provider;
+pub const ProviderDefinition = model.ProviderDefinition;
+pub const ModelDefinition = model.ModelDefinition;
+pub const Reasoning = model.Reasoning;
+pub const ModelOptions = model.ModelOptions;
+pub const ModelError = model.ModelError;
+pub const RetryPolicy = model.RetryPolicy;
+pub const Protocol = model.Protocol;
+pub const Pricing = model.Pricing;
+pub const ModelResponse = model_stream.Finished;
+pub const ModelFragment = model_provider.Fragment;
+pub const TextObserver = model_provider.Observer;
+pub const SSEDecoder = model_sse.Decoder;
+pub const encodeRequest = model_provider.encode;
+pub const decodeResponse = model_provider.decode;
+pub const ImageResolver = model_images.Resolver;
+pub const encodeRequestWithImages = model_provider.encodeWithImages;
+pub const provider_presets = model.presets;
+
+pub const DiscoverRequest = env_discovery.Request;
+pub const Discovery = env_discovery.Discovery;
+pub const Materials = env_discovery.Materials;
+pub const Instruction = env_discovery.Instruction;
+pub const Skill = env_discovery.Skill;
+pub const discover = env_discovery.discover;
+
+pub const ContextBudget = context.Budget;
+
+test {
+    _ = @import("model/tests.zig");
+    _ = codemode;
+    _ = ids;
+    _ = message;
+    _ = thread;
+    _ = embedding;
+    _ = tools;
+    _ = storage;
+}

@@ -8,7 +8,7 @@ Octoii exposes its portable `Thread` kernel over a minimal C ABI and WebAssembly
 - **JSON Wire Envelope**: `2` (`octoii_wire_version()`)
 - **Storage Format**: `1` (`octoii_storage_version()`)
 
-## Public C Interface (`include/octoii.h`)
+## Public C Interface (`packages/core/include/octoii.h`)
 
 The static library (`liboctoii.a` / `octoii.lib`) and WASI reactor (`octoii-reactor.wasm`) export 12 symbols:
 
@@ -43,11 +43,15 @@ Every input and output frame carries explicit version headers:
 ## Building Artifacts
 
 ```sh
-# Native static library + C probe
+# Standalone core package (liboctoii.a + octoii.h / octoii-reactor.wasm)
+(cd packages/core && zig build -Doptimize=ReleaseSafe)
+(cd packages/core && zig build -Dtarget=wasm32-wasi -Doptimize=ReleaseSafe)
+
+# Workspace native static library + C probe
 zig build embed -Doptimize=ReleaseSafe
 
-# WASI reactor (wasm32-wasi)
-zig build embed -Dtarget=wasm32-wasi -Doptimize=ReleaseSafe -j2
+# Workspace WASI reactor (wasm32-wasi)
+zig build embed -Dtarget=wasm32-wasi -Doptimize=ReleaseSafe
 
 # Cross-compile C SDK for Windows / Linux / macOS
 zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe

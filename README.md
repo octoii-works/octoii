@@ -2,14 +2,15 @@
 
 Octoii is a deterministic, portable coding agent kernel and native CLI written in **Zig 0.17.1**.
 
-The core runtime is a single pure state machine (`Thread`) with zero ambient I/O, clocks, randomness, or mutable global state. Hosts supply storage, HTTP, filesystem, shell, MCP, and UI outside `Thread.step`, allowing the same kernel to run natively on macOS and Linux, through C ABI v3 (`liboctoii.a` + `include/octoii.h`), and as a WebAssembly WASI reactor (`octoii-reactor.wasm`) in Node.js and browsers.
+The core runtime is a single pure state machine (`Thread`) with zero ambient I/O, clocks, randomness, or mutable global state. Hosts supply storage, HTTP, filesystem, shell, MCP, and UI outside `Thread.step`, allowing the same standalone kernel (`packages/core`) to run natively on macOS and Linux, through C ABI v3 (`liboctoii.a` + `packages/core/include/octoii.h`), and as a WebAssembly WASI reactor (`octoii-reactor.wasm`) in Node.js and browsers.
 
 ## Architecture
 
-- **Portable Core** (`src/thread*`, `src/model*`, `src/tools*`, `src/codemode*`, `src/env*`, `src/storage*`, `src/context.zig`, `src/message*`, `src/ids.zig`): Pure `Thread.step(Input) -> []const Output` transitions, 6 built-in tools (`read`, `write`, `edit`, `grep`, `glob`, `shell`), QuickJS-ng Code Mode (`execute`), three model protocols (`responses`, `completions`, `messages`), synchronous Markdown compaction, and durable recovery.
-- **Embedding Boundary** (`src/embedding*`, `src/abi.zig`, `include/octoii.h`): Versioned JSON wire framing (wire v2, storage v1) over C ABI v3 and WASI reactor exports.
-- **Optional Extensions** (`src/extensions/`): Strictly opt-in modules outside the kernel (`skills.zig` for `SKILL.md` discovery; `heuristics.zig` for model-curated workspace heuristics).
-- **Native Host & CLI** (`src/main.zig`, `src/native/`, `src/host/`, `src/mcp*`): Explicit `std.Io` disk store, HTTP/SSE provider, process-isolated shell, OAuth/API-key credential store, MCP client (`2025-11-25` stateful & `2026-07-28` stateless), and interactive terminal driver.
+- **Standalone Portable Core** (`packages/core/`): Pure `Thread.step(Input) -> []const Output` transitions, 6 built-in tools (`read`, `write`, `edit`, `grep`, `glob`, `shell`), QuickJS-ng Code Mode (`execute`), three model protocols (`responses`, `completions`, `messages`), synchronous Markdown compaction, durable recovery, and C ABI v3 / WASI reactor exports (`packages/core/src/abi.zig`, `packages/core/include/octoii.h`). Zero internal workspace dependencies; independently buildable and distributable.
+- **Optional Extensions** (`packages/extensions/`): Strictly opt-in modules depending only on `octoii_core` (`skills.zig` for `SKILL.md` discovery; `heuristics.zig` for model-curated workspace heuristics).
+- **Native Host Runtime** (`packages/host/`): Headless `std.Io` runtime depending on `octoii_core` + `octoii_extensions` (`DiskStore`, `Driver`, `NativeFS`, `NativeShell`, HTTP/SSE provider, OAuth/API-key credential store, config parser, and config JSON Schemas).
+- **Optional MCP Client** (`packages/mcp/`): Standalone MCP client (`2025-11-25` stateful & `2026-07-28` stateless) depending on `octoii_core` + `octoii_host`, with MCP JSON Schemas.
+- **Terminal CLI** (`apps/cli/`): Interactive terminal frontend assembling `core`, `extensions`, `host`, and `mcp`.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/SPEC.md](docs/SPEC.md), [docs/EMBEDDING.md](docs/EMBEDDING.md), and [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -18,17 +19,29 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/SPEC.md](docs/SPEC.md), 
 Requires **Zig 0.17.1** (and **Node.js 24+** for WASI tests).
 
 ```sh
-zig fmt --check build.zig build.zig.zon src
+zig fmt --check build.zig build.zig.zon packages apps probes/*.zig
 zig build test --summary all
 zig build -Doptimize=ReleaseSafe
 ```
 
-Cross-host embedding and WASI verification:
+Standalone `packages/core` build and tests (Native + WASI):
+
+```sh
+(
+  cd packages/core
+  zig build -Doptimize=ReleaseSafe
+  zig build test --summary all
+  zig build -Dtarget=wasm32-wasi -Doptimize=ReleaseSafe
+  zig build test -Dtarget=wasm32-wasi --summary all
+)
+```
+
+Cross-host embedding and WASI verification (from the repository root):
 
 ```sh
 zig build embed -Doptimize=ReleaseSafe
-zig build embed -Dtarget=wasm32-wasi -Doptimize=ReleaseSafe -j2
-zig build test -Dtarget=wasm32-wasi -j2 --summary all
+zig build embed -Dtarget=wasm32-wasi -Doptimize=ReleaseSafe
+zig build test -Dtarget=wasm32-wasi --summary all
 cc -std=c11 -Wall -Wextra -Werror -Izig-out/include probes/embed.c zig-out/lib/liboctoii.a -lm -o zig-out/bin/c-host
 node probes/embed.mjs zig-out/bin/octoii-native-probe zig-out/bin/c-host zig-out/bin/octoii-reactor.wasm
 ```
@@ -46,7 +59,7 @@ octoii --shell --project-mcp --heuristics
 
 # One-shot prompt / JSONL output / continue latest thread in cwd
 octoii -p "Summarize build.zig"
-octoii -p --json "List all public exports in src/root.zig"
+octoii -p --json "List all public exports in packages/core/src/root.zig"
 octoii -c
 ```
 

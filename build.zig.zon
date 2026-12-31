@@ -4,22 +4,9 @@
     .fingerprint = 0xb175a375a52e8148,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .stb = .{
-            .url = "https://github.com/nothings/stb/archive/21866938dc8288aec83f31bb02e655a0d3847cd7.tar.gz",
-            .hash = "N-V-__8AABpnVQAfc-_Z1Ukln4Ggju_W0TQP6avvfWaPvOBa",
-        },
-        .resize = .{
-            .url = "https://github.com/nothings/stb_image_resize/archive/7ac3d1fd2d38e4b5969b3c1a472c8e6eb0dfea2b.tar.gz",
-            .hash = "N-V-__8AAHFlDQD_D1twhYJfs1sHMsnfNwJrHTJUwZlFLrWE",
-        },
-        .webp = .{
-            .url = "https://github.com/webmproject/libwebp/archive/refs/tags/v1.6.0.tar.gz",
-            .hash = "N-V-__8AAGkrewARcKiSyLfJKsaW0ZoqHh4hzi4mTGwekxjk",
-        },
-        .quickjs_ng = .{
-            .url = "https://github.com/quickjs-ng/quickjs/archive/refs/tags/v0.18.0.tar.gz",
-            .hash = "N-V-__8AAEonRQDLGmzE5rsLWtgt8tvcL5ZUZSQFr0vq4ree",
+        .octoii_core = .{
+            .path = "packages/core",
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "include", "probes", "docs/config.schema.json", "docs/project-config.schema.json", "docs/mcp.schema.json", "docs/project-mcp.schema.json", "LICENSE", "README.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "packages", "apps", "probes", "docs", "LICENSE", "README.md" },
 }

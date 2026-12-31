@@ -1,7 +1,7 @@
 //! One independent credential-store client for probes/oauth.py. Only the
 //! synthetic loopback issuer is trusted, without changing system trust.
 const std = @import("std");
-const oct = @import("octoii");
+const oct = @import("octoii_host");
 const Io = std.Io;
 const eq = std.mem.eql;
 

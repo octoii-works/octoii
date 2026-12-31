@@ -1,7 +1,7 @@
 //! Independent Zig caller. A probe-only command runs the real built-ins
 //! against a mutable memory file supplied by the acceptance driver.
 const std = @import("std");
-const api = @import("octoii");
+const api = @import("octoii_core");
 const Session = api.embedding.Session;
 const Text = []const u8;
 

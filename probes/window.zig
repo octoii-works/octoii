@@ -1,10 +1,11 @@
 //! Run "seed" and "restore" in separate processes so peak RSS excludes setup.
 const std = @import("std");
-const oct = @import("octoii");
+const oct = @import("octoii_core");
+const host = @import("octoii_host");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-fn publish(gpa: Allocator, th: *oct.Thread, disk: *oct.DiskStore, out: []const oct.Output) ![]const oct.Output {
+fn publish(gpa: Allocator, th: *oct.Thread, disk: *host.DiskStore, out: []const oct.Output) ![]const oct.Output {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     return th.step(.{ .committed = try disk.commit(arena.allocator(), out[0].effect.commit) });
@@ -19,7 +20,7 @@ pub fn main(init: std.process.Init) !void {
     defer parent.close(io);
     const id = oct.ThreadId.init(555, 777);
     const start = Io.Clock.Timestamp.now(io, .awake);
-    var disk = try oct.DiskStore.open(io, parent, id);
+    var disk = try host.DiskStore.open(io, parent, id);
     defer disk.deinit();
     var th = try oct.Thread.init(gpa, .{ .id = id, .model = try oct.ModelRef.parse("probe/fixture"), .durable = true });
     defer th.deinit();

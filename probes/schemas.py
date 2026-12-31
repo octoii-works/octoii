@@ -11,7 +11,7 @@ from jsonschema import Draft202012Validator
 from referencing import Registry, Resource
 
 binary = Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/octoii").resolve()
-docs = Path(sys.argv[2] if len(sys.argv) > 2 else "docs").resolve()
+docs = Path(sys.argv[2] if len(sys.argv) > 2 else "zig-out/share/octoii").resolve()
 schemas = {}
 registry = Registry()
 for name in ("config", "project-config", "mcp", "project-mcp"):

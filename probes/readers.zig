@@ -1,6 +1,9 @@
 //! Independent host checks for short reads, shared views and cancellation.
 const std = @import("std");
-const oct = @import("octoii");
+const oct = @import("octoii_core");
+const ext_pkg = @import("octoii_extensions");
+const host_pkg = @import("octoii_host");
+const mcp = @import("octoii_mcp");
 const t = std.testing;
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -177,7 +180,7 @@ test "cancelling skill metadata discovery closes both readers without publishing
     try t.expectEqual(0, default_reply.result.found.skills.len);
     try t.expectEqual(0, host.dir.opened);
     host.file = .{};
-    var worker = try t.io.concurrent(oct.extensions.skills.discover, .{ th.caps.env.?, t.io, arena.allocator(), out[0].effect.discover, 2 });
+    var worker = try t.io.concurrent(ext_pkg.skills.discover, .{ th.caps.env.?, t.io, arena.allocator(), out[0].effect.discover, 2 });
     defer _ = worker.cancel(t.io) catch {};
     try host.file.blocked.waitTimeout(t.io, timeout);
     try t.expectError(error.Canceled, worker.cancel(t.io));
@@ -204,7 +207,7 @@ test "native file identity, symlink traversal and full replacement under missing
     const a = arena.allocator();
     const io = t.io;
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    var native: oct.NativeFS = .{};
+    var native: host_pkg.NativeFS = .{};
     const fs = native.interface("native");
     var env: oct.ExecutionEnv = .{ .fs = fs, .cwd = root };
     try t.expectError(error.MissingHome, env.resolve(a, "~/x"));
@@ -420,7 +423,7 @@ test "cancelling skill discovery releases readers and keeps the previously insta
     var th = try oct.Thread.init(t.allocator, .{ .id = .init(1, 1), .model = try oct.ModelRef.parse("demo/one"), .env = env });
     defer th.deinit();
     const initial = (try th.step(first_prompt))[0].effect.discover;
-    const ready = try th.step(.{ .discovered = try oct.extensions.skills.discover(env, t.io, a, initial, 2) });
+    const ready = try th.step(.{ .discovered = try ext_pkg.skills.discover(env, t.io, a, initial, 2) });
     const model = ready[ready.len - 1].effect.model;
     try t.expect(std.mem.find(u8, model.instructions, "Original skill") != null);
     _ = try th.step(.{ .model_event = .{ .ticket = model.ticket, .timestamp = 3, .data = .{ .finished = .{
@@ -430,7 +433,7 @@ test "cancelling skill discovery releases readers and keeps the previously insta
     host.dir.release.set(t.io);
     const next = host.view("/root");
     const query: oct.DiscoverRequest = .{ .ticket = .{ .id = @fromBackingInt(99) }, .binding = th.caps.catalog.binding.?, .query = .initial };
-    var worker = try t.io.concurrent(oct.extensions.skills.discover, .{ next, t.io, a, query, 4 });
+    var worker = try t.io.concurrent(ext_pkg.skills.discover, .{ next, t.io, a, query, 4 });
     defer _ = worker.cancel(t.io) catch {};
     try host.file.blocked.waitTimeout(t.io, timeout);
     try t.expectError(error.Canceled, worker.cancel(t.io));
@@ -457,7 +460,7 @@ test "search hits do not discover scopes and paths only refresh content versions
     var th = try oct.Thread.init(t.allocator, .{ .id = .init(1, 1), .model = try oct.ModelRef.parse("demo/one"), .env = env });
     defer th.deinit();
     const initial = (try th.step(first_prompt))[0].effect.discover;
-    const ready = try th.step(.{ .discovered = try oct.extensions.skills.discover(env, t.io, a, initial, 2) });
+    const ready = try th.step(.{ .discovered = try ext_pkg.skills.discover(env, t.io, a, initial, 2) });
     var req = ready[ready.len - 1].effect.model;
     for ([_]Text{ "grep", "glob" }, 0..) |name, i| {
         const args = try std.json.Stringify.valueAlloc(a, .{ .pattern = if (i == 0) "needle" else "**/*.txt", .limit = 100 }, .{});
@@ -721,8 +724,8 @@ test "releasing one Thread leaves its sibling's open reader, command and shared 
     const a = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     const base = std.process.Environ.Map.init(a);
-    var fs: oct.NativeFS = .{};
-    var shell = try oct.NativeShell.init(io, &base, tmp.dir, "shared", "/bin/sh");
+    var fs: host_pkg.NativeFS = .{};
+    var shell = try host_pkg.NativeShell.init(io, &base, tmp.dir, "shared", "/bin/sh");
     var env = oct.ExecutionEnv{ .fs = fs.interface("shared"), .shell = shell.interface(), .cwd = root, .root = root };
     for ([_]Text{ "left", "right" }) |name| {
         try tmp.dir.createDir(io, name, .default_dir);
@@ -744,10 +747,10 @@ test "releasing one Thread leaves its sibling's open reader, command and shared 
         .args = &[_]Text{ "-c", script },
         .cwd = root,
     } } }, .{});
-    var client = try oct.McpClient.init(a, t.allocator, io, config);
+    var client = try mcp.Client.init(a, t.allocator, io, config);
     defer client.deinit();
     client.workspace_root = root;
-    var shared = try oct.McpClient.Shared.init(&client, io, &base);
+    var shared = try mcp.Client.Shared.init(&client, io, &base);
     const model = try oct.ModelRef.parse("demo/one");
     env.cwd = try tmp.dir.realPathFileAlloc(io, "right", a);
     var survivor = try oct.Thread.init(t.allocator, .{ .id = .init(9, 1), .model = model, .env = env, .code_mode = true });
@@ -769,7 +772,7 @@ test "releasing one Thread leaves its sibling's open reader, command and shared 
             try t.expectEqual(.completed, result.status);
             try t.expectEqualStrings("right", result.structured_output.?.object.get("output").?.string);
         }
-        fn rpc(binding: *oct.McpClient.Shared.Binding) anyerror!void {
+        fn rpc(binding: *mcp.Client.Shared.Binding) anyerror!void {
             var scratch = std.heap.ArenaAllocator.init(t.allocator);
             defer scratch.deinit();
             const ext = binding.external();

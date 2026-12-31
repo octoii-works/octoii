@@ -1,6 +1,7 @@
 //! Paid, opt-in OpenRouter probe. No user files, shell or credentials in model input.
 const std = @import("std");
-const oct = @import("octoii");
+const oct = @import("octoii_core");
+const host = @import("octoii_host");
 const base = "https://openrouter.ai/api/v1";
 const target = "deepseek/deepseek-v4.1-flash-1214";
 
@@ -32,7 +33,7 @@ const NativeRun = struct {
     }
 
     fn run(self: *@This(), th: *oct.Thread, io: std.Io, gpa: std.mem.Allocator, provider: oct.Provider) !void {
-        var driver: oct.NativeDriver = .{ .gpa = gpa, .io = io, .model = provider, .store = oct.Store.init(self), .observer = .{ .context = self, .event = observe } };
+        var driver: host.Driver = .{ .gpa = gpa, .io = io, .model = provider, .store = oct.Store.init(self), .observer = .{ .context = self, .event = observe } };
         const start = try th.step(.{ .prompt = .{ .timestamp = 1, .content = &.{.{ .text = .{ .text = "Use read on example.txt, then reply with only the exact code value." } }} } });
         try driver.drive(th, start, null);
         if (self.calls == 0 or self.updates == 0 or th.status() != .idle) return error.MissingStream;
@@ -63,8 +64,8 @@ pub fn main(init: std.process.Init) !void {
     defer dir.close(io);
     const user = try dir.openDir(io, ".octoii", .{});
     defer user.close(io);
-    const config_bytes = try oct.native_config.readOptional(a, io, user, "config.json");
-    const choice = try (try oct.native_config.parse(a, config_bytes, "{}")).select(null);
+    const config_bytes = try host.config.readOptional(a, io, user, "config.json");
+    const choice = try (try host.config.parse(a, config_bytes, "{}")).select(null);
     const ref = choice.ref;
     if (!std.mem.eql(u8, ref.provider, "openrouter") or !std.mem.eql(u8, ref.id, target)) return error.UnexpectedModel;
     if (!std.mem.eql(u8, choice.provider.base_url, base)) return error.UnexpectedEndpoint;
@@ -79,9 +80,9 @@ pub fn main(init: std.process.Init) !void {
     if (!native and !code and !compact and !chat and !snapshot and !std.mem.eql(u8, mode, "responses")) return error.UnknownCase;
     var client: std.http.Client = .{ .allocator = init.gpa, .io = io };
     defer client.deinit();
-    const file: oct.native_config.FileCredentials = .{ .store = .{ .io = io, .dir = user }, .client = &client };
+    const file: host.config.FileCredentials = .{ .store = .{ .io = io, .dir = user }, .client = &client };
     const credentials = try choice.resolveCredentials(a, null, file, null) orelse return error.MissingCredentials;
-    var adapter: oct.HttpProvider = .{ .client = &client, .credentials = credentials, .definition = .{ .id = "openrouter", .base_url = base, .models = &.{.{ .id = target, .context_window = window }} } };
+    var adapter: host.HttpProvider = .{ .client = &client, .credentials = credentials, .definition = .{ .id = "openrouter", .base_url = base, .models = &.{.{ .id = target, .context_window = window }} } };
     if (chat) adapter.definition.protocol = .completions;
     adapter.streaming = !snapshot;
     var fs: oct.MemoryFS = .{ .gpa = init.gpa };
