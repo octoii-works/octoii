@@ -35,6 +35,7 @@ test {
     _ = thread;
     _ = embedding;
     _ = extensions.skills;
+    _ = extensions.heuristics;
     _ = @import("tools.zig");
     _ = @import("storage.zig");
 }
@@ -132,6 +133,7 @@ pub const Skill = discovery.Skill;
 pub const discover = discovery.discover;
 pub const extensions = struct {
     pub const skills = @import("extensions/skills.zig");
+    pub const heuristics = @import("extensions/heuristics.zig");
 };
 
 pub const ContextBudget = @import("context.zig").Budget;

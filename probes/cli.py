@@ -777,9 +777,53 @@ def closed_stdout():
                 proc.kill()
 
 
+def heuristics_extension(prompt):
+    """Heuristics stay off by default, curate via Code Mode, preload on new Threads, and survive resume."""
+    assert "disabled" in prompt("/heuristics")
+    # Default off: no heuristics section or tool namespace exposed.
+    answers.append("baseline")
+    assert "baseline" in run("-p", "check default heuristics")
+    assert "Workspace heuristics" not in requests[-1]["instructions"]
+    assert "heuristics" not in requests[-1]["instructions"]
+
+    # Opt-in via --heuristics: model adds an item via Code Mode, next Thread preloads it,
+    # and resuming the first Thread keeps its frozen baseline without BindingMismatch.
+    code = (
+        'const r = await tools.heuristics.update({ops:[{op:"add",text:"Run zig fmt before build"}]});'
+        'return r.structuredContent.entries[0].id;'
+    )
+    answers.extend([call("execute", code=code), "saved"])
+    assert "saved" in run("-p", "--heuristics", "learn gotcha")
+    first_req = requests[-2]
+    assert "Workspace heuristics" in first_req["instructions"]
+    assert "Run zig fmt before build" not in first_req["instructions"]
+
+    # Next fresh Thread preloads [h1] automatically.
+    answers.append("recalled")
+    assert "recalled" in run("-p", "--heuristics", "use gotcha")
+    second_req = requests[-1]
+    assert "- [h1] Run zig fmt before build" in second_req["instructions"]
+
+    # Interactive /heuristics lists, drops, and clears; resuming after disk changes succeeds.
+    listed = prompt("/heuristics")
+    assert "h1  Run zig fmt before build" in listed, listed
+    assert "Dropped h1." in prompt("/heuristics drop h1")
+    assert "No heuristics recorded" in prompt("/heuristics")
+
+    # Add again and test clear + resume preservation across changes.
+    answers.extend([call("execute", code=code), "saved2"])
+    assert "saved2" in run("-p", "--heuristics", "learn again")
+    assert "Workspace heuristics cleared." in prompt("/heuristics clear")
+    assert "No heuristics recorded" in prompt("/heuristics")
+    # Resume the previous heuristics-enabled Thread after its disk store was cleared.
+    answers.append("continued")
+    assert "continued" in run("-p", "-c", "continue safely")
+
+
 def interactive():
     with terminal("--shell") as prompt:
         file_roundtrip(prompt)
+        heuristics_extension(prompt)
         assert "32768" in prompt("/model")
         answers.append("terminal reply")
         assert "terminal reply" in prompt("hello")

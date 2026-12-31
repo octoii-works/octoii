@@ -8,7 +8,7 @@ const eq = std.mem.eql;
 pub const help =
     \\Octoii — coding agent
     \\
-    \\Usage: octoii [-p [--json]] [-m provider/model] [-c | -r [id]] [--shell] [--project-mcp] [--skills] [prompt]
+    \\Usage: octoii [-p [--json]] [-m provider/model] [-c | -r [id]] [--shell] [--project-mcp] [--skills] [--heuristics] [prompt]
     \\       octoii --list-providers | --check-config | --help | --version
     \\
     \\  --list-providers  List built-in connection presets offline.
@@ -22,6 +22,7 @@ pub const help =
     \\  --shell      Allow shell commands with your environment and permissions.
     \\  --project-mcp  Use the current project's trusted .octoii/mcp.json for this run.
     \\  --skills     Enable the optional SKILL.md discovery extension for this run.
+    \\  --heuristics Enable the optional workspace heuristics extension for this run.
     \\  --verbose    Expand tool details on stderr. Toggle with Ctrl+O in the terminal.
     \\
     \\File tools can read and modify files with your user permissions.
@@ -36,6 +37,7 @@ pub const Options = struct {
     shell: bool = false,
     project_mcp: bool = false,
     skills: bool = false,
+    heuristics: bool = false,
     latest: bool = false,
     pick: bool = false,
     id: ?oct.ThreadId = null,
@@ -51,7 +53,7 @@ pub fn parse(args: []const Text) !Options {
         if (literal or !std.mem.startsWith(u8, arg, "-")) {
             if (opts.task != null) return error.MultiplePrompts;
             opts.task = arg;
-        } else if (eq(u8, arg, "--")) literal = true else if (eq(u8, arg, "-p")) opts.print = true else if (eq(u8, arg, "--json")) opts.json = true else if (eq(u8, arg, "--verbose")) opts.verbose = true else if (eq(u8, arg, "--project-mcp")) opts.project_mcp = true else if (eq(u8, arg, "--skills")) opts.skills = true else if (eq(u8, arg, "--shell")) opts.shell = true else if (eq(u8, arg, "-c")) opts.latest = true else if (eq(u8, arg, "-r")) {
+        } else if (eq(u8, arg, "--")) literal = true else if (eq(u8, arg, "-p")) opts.print = true else if (eq(u8, arg, "--json")) opts.json = true else if (eq(u8, arg, "--verbose")) opts.verbose = true else if (eq(u8, arg, "--project-mcp")) opts.project_mcp = true else if (eq(u8, arg, "--skills")) opts.skills = true else if (eq(u8, arg, "--heuristics")) opts.heuristics = true else if (eq(u8, arg, "--shell")) opts.shell = true else if (eq(u8, arg, "-c")) opts.latest = true else if (eq(u8, arg, "-r")) {
             if (opts.pick or opts.id != null) return error.ConflictingResume;
             if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "-")) {
                 i += 1;
@@ -266,10 +268,13 @@ test "argument conflicts, literal prompts and scoped overrides" {
     const t = std.testing;
     try t.expect(!(try parse(&.{})).project_mcp);
     try t.expect(!(try parse(&.{})).skills);
-    try t.expect((try parse(&.{ "--project-mcp", "--skills", "-p", "task" })).project_mcp);
+    try t.expect(!(try parse(&.{})).heuristics);
+    try t.expect((try parse(&.{ "--project-mcp", "--skills", "--heuristics", "-p", "task" })).project_mcp);
     try t.expect((try parse(&.{ "--skills", "-p", "task" })).skills);
+    try t.expect((try parse(&.{ "--heuristics", "-p", "task" })).heuristics);
     try t.expect(!(try parse(&.{ "--", "--project-mcp" })).project_mcp);
     try t.expect(!(try parse(&.{ "--", "--skills" })).skills);
+    try t.expect(!(try parse(&.{ "--", "--heuristics" })).heuristics);
     try t.expectError(error.ConflictingResume, parse(&.{ "-r", "-c" }));
     try t.expectError(error.MissingThreadId, parse(&.{ "-r", "-p" }));
     try t.expectError(error.JsonRequiresPrint, parse(&.{"--json"}));

@@ -12,6 +12,7 @@
     "shellLogRetentionDays": {"type": ["integer", "null"], "minimum": 1, "maximum": 36500},
     "oauthBackgroundRefresh": {"type": "boolean", "default": false},
     "skills": {"type": "boolean", "default": false},
+    "heuristics": {"type": "boolean", "default": false},
     "providers": {
       "type": ["object", "null"],
       "propertyNames": {"type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^[^/]+$"},

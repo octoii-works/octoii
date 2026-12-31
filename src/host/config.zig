@@ -20,6 +20,7 @@ const File = struct {
     shellLogRetentionDays: ?u32 = null,
     oauthBackgroundRefresh: bool = false,
     skills: bool = false,
+    heuristics: bool = false,
 };
 const Provider = struct {
     baseUrl: ?Text = null,
@@ -106,6 +107,7 @@ pub const Config = struct {
     output_retention_days: ?u32 = null,
     oauth_background_refresh: bool = false,
     skills: bool = false,
+    heuristics: bool = false,
     selected: ?Text,
     compaction_model: ?model.ModelRef = null,
     reasoning: ?model.Reasoning,
@@ -171,7 +173,7 @@ pub fn parseChecked(a: A, user: Text, project: Text, path: *Text) !Config {
     var v = try object(a, user);
     const original = try settings.typed(File, a, v, "", path);
     const local = try object(a, project);
-    inline for (.{ "shellLogRetentionDays", "oauthBackgroundRefresh", "skills" }) |key| {
+    inline for (.{ "shellLogRetentionDays", "oauthBackgroundRefresh", "skills", "heuristics" }) |key| {
         if (local.object.contains(key)) {
             path.* = key;
             return error.UserOnlySetting;
@@ -251,7 +253,7 @@ pub fn parseChecked(a: A, user: Text, project: Text, path: *Text) !Config {
         }
     }
     path.* = "";
-    return .{ .output_retention_days = original.shellLogRetentionDays, .compaction_model = compaction_model, .oauth_background_refresh = original.oauthBackgroundRefresh, .skills = original.skills, .choices = choices.items, .selected = file.model, .reasoning = file.reasoning, .disabled = disabled, .reserve = file.compaction.reserveTokens, .keep = file.compaction.keepRecentTokens };
+    return .{ .output_retention_days = original.shellLogRetentionDays, .compaction_model = compaction_model, .oauth_background_refresh = original.oauthBackgroundRefresh, .skills = original.skills, .heuristics = original.heuristics, .choices = choices.items, .selected = file.model, .reasoning = file.reasoning, .disabled = disabled, .reserve = file.compaction.reserveTokens, .keep = file.compaction.keepRecentTokens };
 }
 
 pub fn readOptional(a: A, io: std.Io, dir: std.Io.Dir, path: Text) !Text {
@@ -297,8 +299,11 @@ test "configuration scopes provider defaults, preserves user exclusions and reje
     try std.testing.expectError(error.UnknownModel, config.select("openrouter/missing"));
     try std.testing.expectError(error.UntrustedProvider, parse(a, bytes, "{\"providers\":{\"openrouter\":{\"baseUrl\":\"https://other.invalid\"}}}"));
     try std.testing.expect(!config.skills);
-    try std.testing.expect((try parse(a, "{\"skills\":true}", "{}")).skills);
+    try std.testing.expect(!config.heuristics);
+    try std.testing.expect((try parse(a, "{\"skills\":true,\"heuristics\":true}", "{}")).skills);
+    try std.testing.expect((try parse(a, "{\"heuristics\":true}", "{}")).heuristics);
     try std.testing.expectError(error.UserOnlySetting, parse(a, bytes, "{\"skills\":true}"));
+    try std.testing.expectError(error.UserOnlySetting, parse(a, bytes, "{\"heuristics\":true}"));
     try std.testing.expectError(error.UnknownField, parse(a, "{\"apiKey\":\"never\"}", "{}"));
     try std.testing.expectError(error.DuplicateField, parse(a, "{\"model\":1,\"model\":2}", "{}"));
 }

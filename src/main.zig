@@ -107,6 +107,9 @@ const Session = struct {
     driver: oct.NativeDriver,
     config: cfg.Config,
     mcp: oct.McpClient,
+    heuristics: oct.extensions.heuristics.FileStore,
+    heuristics_enabled: bool = false,
+    heuristic_defs: []const oct.ToolDefinition = &.{},
     attempted: bool,
     refresh: oct.CredentialRefresh,
 
@@ -232,6 +235,9 @@ const Session = struct {
 
     fn external(ctx: *anyopaque, io: Io, a: A, call: oct.Invocation, timestamp: u64) !oct.ToolResult {
         const self: *Session = @ptrCast(@alignCast(ctx));
+        if (self.heuristics_enabled and std.mem.startsWith(u8, call.name, oct.extensions.heuristics.namespace ++ ".")) {
+            return oct.extensions.heuristics.call(self.heuristics.interface(), io, a, call, timestamp);
+        }
         return oct.McpClient.call(&self.mcp, io, a, call, timestamp);
     }
 
@@ -251,10 +257,65 @@ const Session = struct {
         if (!self.mcp.changed) return;
         var visible: std.ArrayList(oct.ToolDefinition) = .empty;
         defer visible.deinit(self.app.init.gpa);
-        for (self.mcp.definitions) |tool| if (self.config.enabled(tool.name)) try visible.append(self.app.init.gpa, tool);
+        for (self.heuristic_defs) |tool| if (self.config.enabled(tool.name)) try visible.append(self.app.init.gpa, tool);
+        for (self.mcp.definitions) |tool| {
+            if (self.heuristics_enabled and std.mem.startsWith(u8, tool.name, oct.extensions.heuristics.namespace ++ ".")) continue;
+            if (self.config.enabled(tool.name)) try visible.append(self.app.init.gpa, tool);
+        }
         var offline: [16]Text = undefined;
         try self.thread.replaceBindings(visible.items, self.mcp.offlineNamespaces(&offline));
         self.mcp.changed = false;
+    }
+
+    fn savedInstructions(a: A, gpa: A, disk: *oct.DiskStore, id: oct.ThreadId) !?Text {
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const s = scratch.allocator();
+        const loaded = disk.load(s, .{ .id = id, .ticket = .{ .id = @fromBackingInt(1) } }) catch return null;
+        if (loaded.result != .snapshot) return null;
+        for (loaded.result.snapshot.segments) |segment| {
+            var lines = std.mem.splitScalar(u8, segment, '\n');
+            while (lines.next()) |line| {
+                if (line.len == 0) continue;
+                const entry = std.json.parseFromSliceLeaky(std.json.Value, s, line, .{}) catch continue;
+                if (entry != .object) continue;
+                const kind = entry.object.get("type") orelse continue;
+                if (kind != .string or !eq(u8, kind.string, "message")) continue;
+                const m = entry.object.get("message") orelse continue;
+                if (m != .object) continue;
+                const role = m.object.get("role") orelse continue;
+                if (role != .string or !eq(u8, role.string, "system")) continue;
+                const content = m.object.get("content") orelse continue;
+                if (content == .string) return try a.dupe(u8, content.string);
+            }
+        }
+        return null;
+    }
+
+    fn heuristicsCommand(self: *Session, a: A, arg: Text) !void {
+        const io = self.app.init.io;
+        const store = self.heuristics.interface();
+        if (eq(u8, arg, "clear")) {
+            try store.clear(io);
+            return cli.write(io, "Workspace heuristics cleared.\n");
+        }
+        if (std.mem.startsWith(u8, arg, "drop ")) {
+            const target = std.mem.trim(u8, arg["drop ".len..], " ");
+            if (target.len == 0) return cli.write(io, "Use /heuristics, /heuristics drop ID or /heuristics clear.\n");
+            _ = store.apply(io, a, &.{.{ .drop = target }}, now(io)) catch |err| switch (err) {
+                error.HeuristicNotFound, error.InvalidHeuristicId => return cli.write(io, "Heuristic ID not found.\n"),
+                else => return err,
+            };
+            return cli.write(io, try cli.safe(a, try std.fmt.allocPrint(a, "Dropped {s}.\n", .{target})));
+        }
+        if (arg.len != 0) return cli.write(io, "Use /heuristics, /heuristics drop ID or /heuristics clear.\n");
+        const doc = try store.load(io, a);
+        const status = if (self.heuristics_enabled) "enabled" else "disabled (pass --heuristics or set \"heuristics\": true in ~/.octoii/config.json)";
+        try cli.write(io, try std.fmt.allocPrint(a, "Heuristics  {s}  ({d}/{d})\n", .{ status, doc.entries.len, oct.extensions.heuristics.max_entries }));
+        if (doc.entries.len == 0) return cli.write(io, "No heuristics recorded for this workspace.\n");
+        for (doc.entries) |item| {
+            try cli.write(io, try cli.safe(a, try std.fmt.allocPrint(a, "{s}  {s}\n", .{ item.id, item.text })));
+        }
     }
 
     fn reconnectBinding(ctx: *anyopaque) !void {
@@ -353,6 +414,10 @@ const Session = struct {
             env.shell = self.shell.interface();
         }
         const use_mcp = choice.def.tools and config.enabled("execute");
+        const use_heuristics = app.options.heuristics or config.heuristics;
+        self.heuristics = oct.extensions.heuristics.FileStore.init(app.user, app.root);
+        self.heuristics_enabled = use_heuristics and use_mcp;
+        self.heuristic_defs = if (self.heuristics_enabled) try oct.extensions.heuristics.definitions(a) else &.{};
         self.mcp = if (use_mcp)
             try oct.McpClient.initLayers(a, gpa, io, try cfg.readOptional(a, io, app.user, "mcp.json"), project_mcp)
         else
@@ -369,12 +434,26 @@ const Session = struct {
         self.attempted = false;
         self.mcp.changed = false;
         var visible: std.ArrayList(oct.ToolDefinition) = .empty;
-        for (self.mcp.definitions) |tool| if (config.enabled(tool.name)) try visible.append(a, tool);
+        for (self.heuristic_defs) |tool| if (config.enabled(tool.name)) try visible.append(a, tool);
+        for (self.mcp.definitions) |tool| {
+            if (self.heuristics_enabled and std.mem.startsWith(u8, tool.name, oct.extensions.heuristics.namespace ++ ".")) continue;
+            if (config.enabled(tool.name)) try visible.append(a, tool);
+        }
         var offline: [16]Text = undefined;
+        const base_instructions = (@as(oct.ThreadOptions, .{ .id = id, .model = choice.ref })).instructions;
+        const instructions = if (resuming) blk: {
+            if (existing) |old| break :blk old.thread.instructions;
+            if (try savedInstructions(a, gpa, self.disk, id)) |saved_base| break :blk saved_base;
+            break :blk if (use_heuristics) try oct.extensions.heuristics.renderInstructions(a, base_instructions, try self.heuristics.interface().load(io, a)) else base_instructions;
+        } else if (use_heuristics)
+            try oct.extensions.heuristics.renderInstructions(a, base_instructions, try self.heuristics.interface().load(io, a))
+        else
+            base_instructions;
         self.thread = try oct.Thread.init(gpa, .{
             .offline_namespaces = self.mcp.offlineNamespaces(&offline),
             .id = id,
             .model = choice.ref,
+            .instructions = instructions,
             .context_window = choice.def.context_window,
             .max_output_tokens = choice.def.max_output_tokens,
             .model_options = .{ .reasoning = config.reasoning },
@@ -680,7 +759,7 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
         }
         if (eq(u8, line, "/exit") or eq(u8, line, "/quit")) break;
         if (eq(u8, line, "/help")) {
-            try cli.write(io, "/new  /resume [id]  /fork  /gc  /context  /compact  /model [provider/model|default]  /reasoning [level|default]  /mcp [reconnect|enable NAME|disable NAME|login NAME|logout NAME]  /cancel  /login [provider]  /logout [provider]  /reload  /unprocessed [next|ID]  /exit\nEnter sends or steers, Shift+Enter inserts a newline, Esc cancels. Ctrl+C clears first, Ctrl+D exits, Ctrl+O toggles tool details.\n");
+            try cli.write(io, "/new  /resume [id]  /fork  /gc  /context  /compact  /heuristics [drop ID|clear]  /model [provider/model|default]  /reasoning [level|default]  /mcp [reconnect|enable NAME|disable NAME|login NAME|logout NAME]  /cancel  /login [provider]  /logout [provider]  /reload  /unprocessed [next|ID]  /exit\nEnter sends or steers, Shift+Enter inserts a newline, Esc cancels. Ctrl+C clears first, Ctrl+D exits, Ctrl+O toggles tool details.\n");
             continue;
         }
         var scratch = std.heap.ArenaAllocator.init(init.gpa);
@@ -744,6 +823,12 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
                     if (s.failure) |err| try std.fmt.allocPrint(temp, "  {s}", .{@errorName(err)}) else "",
                 }));
             }
+            continue;
+        }
+        if (eq(u8, line, "/heuristics") or std.mem.startsWith(u8, line, "/heuristics ")) {
+            session.heuristicsCommand(temp, std.mem.trim(u8, line["/heuristics".len..], " ")) catch |err| {
+                _ = try report.fail(err);
+            };
             continue;
         }
         if (eq(u8, line, "/unprocessed") or std.mem.startsWith(u8, line, "/unprocessed ")) {
