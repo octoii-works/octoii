@@ -1668,36 +1668,65 @@ test "multiple slow MCP services share one remaining startup window" {
         \\read -r line || exit
         \\echo '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}}'
         \\read -r line || exit
-        \\if [ "$0" = ready ]; then /bin/sleep 0.18; else read -r line || exit; fi
+        \\case "$0" in
+        \\  ready) ;;
+        \\  delayed) /bin/sleep 0.25 ;;
+        \\  *) read -r line || exit ;;
+        \\esac
         \\echo '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}'
         \\read -r line
     ;
     const slow = .{ .command = "/bin/sh", .args = &[_]Text{ "-c", script, "pending" } };
-    const config = try json.Stringify.valueAlloc(a, .{ .mcpServers = .{
-        .fast = .{ .command = "/bin/sh", .args = &[_]Text{ "-c", script, "ready" } },
-        .left = slow,
-        .right = slow,
-    } }, .{});
-    var client = try Client.init(a, t.allocator, io, config);
-    defer client.deinit();
     const base: std.process.Environ.Map = .init(a);
-    client.grace_ms = 300;
-    const start = Io.Clock.Timestamp.now(io, .awake);
-    try client.connect(io, &base);
-    const elapsed = start.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds();
-    // Allow scheduling overhead but not a second grace period after fast.
-    try t.expect(elapsed >= 299 and elapsed < 460);
-    try t.expectEqual(1, client.definitions.len);
-    try t.expectEqualStrings("fast.echo", client.definitions[0].name);
-    for (client.servers[1..]) |server| try t.expect(server.pending != null and !server.connected);
-    client.grace_ms = 2000;
-    client.servers[1].stop();
-    const retry = Io.Clock.Timestamp.now(io, .awake);
-    try client.reconnectBackground(io, &base);
-    try client.poll();
-    try t.expect(retry.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds() < 1000);
-    try t.expectEqual(1, client.definitions.len);
-    for (client.servers[1..]) |server| try t.expect(server.pending != null and !server.connected);
+
+    // Part 1: exact 300 ms shared grace window across fast + two stalled services.
+    {
+        const config = try json.Stringify.valueAlloc(a, .{ .mcpServers = .{
+            .fast = .{ .command = "/bin/sh", .args = &[_]Text{ "-c", script, "ready" } },
+            .left = slow,
+            .right = slow,
+        } }, .{});
+        var client = try Client.init(a, t.allocator, io, config);
+        defer client.deinit();
+        client.grace_ms = 300;
+        const start = Io.Clock.Timestamp.now(io, .awake);
+        try client.connect(io, &base);
+        const elapsed = start.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds();
+        // Allow scheduling overhead, but never a separate 300 ms wait per stalled service (>= 600 ms).
+        try t.expect(elapsed >= 295 and elapsed < 520);
+        try t.expectEqual(1, client.definitions.len);
+        try t.expectEqualStrings("fast.echo", client.definitions[0].name);
+        for (client.servers[1..]) |server| try t.expect(server.pending != null and !server.connected);
+        client.grace_ms = 2000;
+        client.servers[1].stop();
+        const retry = Io.Clock.Timestamp.now(io, .awake);
+        try client.reconnectBackground(io, &base);
+        try client.poll();
+        try t.expect(retry.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds() < 1000);
+        try t.expectEqual(1, client.definitions.len);
+        for (client.servers[1..]) |server| try t.expect(server.pending != null and !server.connected);
+    }
+
+    // Part 2: a service finishing partway through the grace period consumes from
+    // the same absolute deadline instead of granting stalled peers a fresh window.
+    {
+        const config = try json.Stringify.valueAlloc(a, .{ .mcpServers = .{
+            .fast = .{ .command = "/bin/sh", .args = &[_]Text{ "-c", script, "delayed" } },
+            .left = slow,
+            .right = slow,
+        } }, .{});
+        var client = try Client.init(a, t.allocator, io, config);
+        defer client.deinit();
+        client.grace_ms = 700;
+        const start = Io.Clock.Timestamp.now(io, .awake);
+        try client.connect(io, &base);
+        const elapsed = start.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds();
+        // Allow spawn and scheduling overhead, but not a fresh 700 ms grace period after fast (>= 250 + 700 ms).
+        try t.expect(elapsed >= 695 and elapsed < 920);
+        try t.expectEqual(1, client.definitions.len);
+        try t.expectEqualStrings("fast.echo", client.definitions[0].name);
+        for (client.servers[1..]) |server| try t.expect(server.pending != null and !server.connected);
+    }
 }
 
 test "stopping slow stdio MCP servers during probe and tools discovery completes promptly" {
