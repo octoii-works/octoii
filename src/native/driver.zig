@@ -324,9 +324,9 @@ const Reads = struct {
             if (w.future != null) continue;
             const job = jobs.items[0];
             if (job.cancelled or job.action != .tool) break;
-            const kind = th.catalog.find(job.action.tool.name) orelse break;
+            const kind = th.caps.catalog.find(job.action.tool.name) orelse break;
             if (kind.replay() != .safe) break;
-            const env = try (th.env orelse return error.MissingEnvironment).clone(jobs.items[0].arena.allocator());
+            const env = try (th.caps.env orelse return error.MissingEnvironment).clone(jobs.items[0].arena.allocator());
             w.job = jobs.items[0];
             w.future = driver.io.concurrent(Worker.run, .{ w, pool, driver, env }) catch {
                 // No worker available. Retain the job and use the serial path
@@ -457,20 +457,6 @@ pub const Driver = struct {
         return out;
     }
 
-    pub fn replaceEnv(self: *Driver, th: *kernel.Thread, next: ?Env) !void {
-        if (self.notifying) return error.Busy;
-        const out = try th.replaceEnv(next);
-        if (out.len == 0) return;
-        const q = out[0].effect.discover;
-        errdefer th.cancelEnvChange(q.ticket);
-        const env = next.?;
-        if ((try env.fs.stat(env.fs.context, self.io, env.cwd)).kind != .directory) return error.NotDir;
-        var arena = Arena.init(self.gpa);
-        defer arena.deinit();
-        const reply = try self.runDiscovery(env, arena.allocator(), q);
-        _ = try th.step(.{ .discovered = reply });
-    }
-
     pub fn configure(self: *Driver, th: *kernel.Thread, selection: @FieldType(Input, "configure")) !void {
         if (self.notifying) return error.Busy;
         const out = try self.control(th, .{ .configure = selection });
@@ -549,7 +535,7 @@ pub const Driver = struct {
             .model => |name| {
                 const models = self.models orelse return error.MissingProvider;
                 models.select(models.context, name) catch |err| {
-                    if (th.pending != null or err == error.OutOfMemory) return err;
+                    if (th.hasPendingCommit() or err == error.OutOfMemory) return err;
                     try ui.notice(ui.context, @errorName(err));
                     return null;
                 };
@@ -571,17 +557,17 @@ pub const Driver = struct {
                 }
             },
             .compact => {
-                if (th.summary != null) {
+                if (th.summaryJob() != null) {
                     try ui.notice(ui.context, "Already summarizing history.");
                     return null;
                 }
-                try self.submit(th, .{ .compact = .{ .timestamp = ts, .keep_recent_tokens = th.limits.keep_recent_tokens } });
+                try self.submit(th, .{ .compact = .{ .timestamp = ts, .keep_recent_tokens = th.settings.limits.keep_recent_tokens } });
                 try ui.notice(ui.context, "Compaction requested.");
             },
             .cancel => {
                 const out = try self.control(th, if (th.currentTurn()) |turn|
                     .{ .cancel = .{ .turn = turn, .timestamp = ts } }
-                else if (th.summary) |job|
+                else if (th.summaryJob()) |job|
                     .{ .cancel_compaction = .{ .id = job.first_id orelse job.ticket.id, .timestamp = ts } }
                 else
                     return null);
@@ -747,7 +733,7 @@ pub const Driver = struct {
                     },
                 },
             };
-            if (th.pending == null and th.currentTurn() != null and extra != null) {
+            if (!th.hasPendingCommit() and th.currentTurn() != null and extra != null) {
                 // The rejection belongs to the additional prompt. Finish the
                 // current turn's outstanding effects before returning it.
                 self.submit(th, .{ .prompt = extra.? }) catch |err| switch (err) {
@@ -772,15 +758,15 @@ pub const Driver = struct {
                 defer job.arena.deinit();
                 switch (job.action) {
                     .hook => |hook| out = try self.perform(th, a, .{ .hook = hook }, &jobs),
-                    .discover => |q| out = try th.step(.{ .discovered = try self.runDiscovery(th.env orelse return error.MissingEnvironment, a, q) }),
+                    .discover => |q| out = try th.step(.{ .discovered = try self.runDiscovery(th.caps.env orelse return error.MissingEnvironment, a, q) }),
                     .tool => |call| {
                         if (!job.cancelled and th.available().lookup(call.name, true) == null) {
                             out = try th.step(.{ .tool_result = .{ .ticket = call.ticket, .status = .failed, .timestamp = now(self.io), .output = &.{}, .diagnostics = &.{.{ .severity = .@"error", .code = "unavailable", .message = "Disabled before execution." }} } });
                         } else if (job.cancelled) {
                             out = try th.step(.{ .tool_result = .{ .ticket = call.ticket, .status = .cancelled, .timestamp = now(self.io), .output = &.{} } });
                         } else {
-                            const env = if (th.env) |env| if (self.controls != null) try env.clone(a) else env else null;
-                            out = try self.perform(th, a, .{ .tool = .{ .call = call, .env = env, .builtin = th.catalog.find(call.name) != null } }, &jobs);
+                            const env = if (th.caps.env) |env| if (self.controls != null) try env.clone(a) else env else null;
+                            out = try self.perform(th, a, .{ .tool = .{ .call = call, .env = env, .builtin = th.caps.catalog.find(call.name) != null } }, &jobs);
                         }
                     },
                 }

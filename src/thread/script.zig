@@ -82,8 +82,8 @@ fn matchesReplay(th: anytype, parent: Frame) !bool {
     var scratch = std.heap.ArenaAllocator.init(th.gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const input: cm.Input = .{ .code = parent.arguments.object.get("code").?.string, .now = script.now, .seed = script.seed, .directory = script.directory.?, .store = th.code_store };
-    const out = th.vm.advance(th.gpa, a, parent.ticket.id, input, script.deliveries) catch |err| switch (err) {
+    const input: cm.Input = .{ .code = parent.arguments.object.get("code").?.string, .now = script.now, .seed = script.seed, .directory = script.directory.?, .store = th.store.code_store };
+    const out = th.runtime.vm.advance(th.gpa, a, parent.ticket.id, input, script.deliveries) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     };
@@ -91,7 +91,7 @@ fn matchesReplay(th: anytype, parent: Frame) !bool {
         for (out.calls) |call| {
             if (same(slot.call, call)) break;
         } else return false;
-        if (!th.hooks.before_tool_call or slot.frame.stage == .before or slot.frame.stage == .binding_before) {
+        if (!th.settings.hooks.before_tool_call or slot.frame.stage == .before or slot.frame.stage == .binding_before) {
             try @import("../message/wire.zig").checkJsonBounds(a, slot.call.args, 1024 * 1024, 16384);
             const original = try std.json.parseFromSliceLeaky(std.json.Value, a, slot.call.args, .{ .parse_numbers = false });
             const left = try std.json.Stringify.valueAlloc(a, original, .{});
@@ -104,10 +104,10 @@ fn matchesReplay(th: anytype, parent: Frame) !bool {
 
 fn launch(th: anytype, a: Allocator, seq: *ids.IdSequence, parent: *Frame) !Update {
     const state = &parent.script.?;
-    const input: cm.Input = .{ .code = parent.arguments.object.get("code").?.string, .now = state.now, .seed = state.seed, .directory = state.directory.?, .store = th.code_store };
+    const input: cm.Input = .{ .code = parent.arguments.object.get("code").?.string, .now = state.now, .seed = state.seed, .directory = state.directory.?, .store = th.store.code_store };
     var scratch = std.heap.ArenaAllocator.init(th.gpa);
     defer scratch.deinit();
-    const out = try th.vm.advance(th.gpa, scratch.allocator(), parent.ticket.id, input, state.deliveries);
+    const out = try th.runtime.vm.advance(th.gpa, scratch.allocator(), parent.ticket.id, input, state.deliveries);
     if (out.calls.len == 0) {
         if (state.slots.len != 0) return stopChildren(a, parent);
         return finish(th, a, parent.*, out);
@@ -139,12 +139,12 @@ fn launch(th: anytype, a: Allocator, seq: *ids.IdSequence, parent: *Frame) !Upda
         const owned: cm.Call = .{ .name = try a.dupe(u8, call.name), .index = call.index, .args = try a.dupe(u8, call.args) };
         try @import("../message/wire.zig").checkJsonBounds(a, owned.args, 1024 * 1024, 16384);
         const args = try std.json.parseFromSliceLeaky(std.json.Value, a, owned.args, .{ .parse_numbers = false });
-        var f: Frame = .{ .ticket = .{ .id = try seq.take(ids.CallId) }, .name = owned.name, .arguments = args, .stage = if (th.hooks.before_tool_call) .before else .running, .replay = if (def) |d| d.replay else .unsafe };
+        var f: Frame = .{ .ticket = .{ .id = try seq.take(ids.CallId) }, .name = owned.name, .arguments = args, .stage = if (th.settings.hooks.before_tool_call) .before else .running, .replay = if (def) |d| d.replay else .unsafe };
         const structured = if (def) |d| d.output_schema != null or th.available().find(d.name) != null else false;
         if (!permitted and f.arguments == .object and th.isOffline(f.name) and
             try @import("../codemode/catalog.zig").declared(th.gpa, state.directory.?, f.name))
         {
-            f.stage = if (th.hooks.before_tool_call) .binding_before else .binding;
+            f.stage = if (th.settings.hooks.before_tool_call) .binding_before else .binding;
             try slots.append(a, .{ .call = owned, .frame = f, .serial = true, .structured = false });
             try actions.append(a, f);
             break;
@@ -215,7 +215,7 @@ pub fn advance(th: anytype, a: Allocator, seq: *ids.IdSequence, parent: *Frame, 
     if (action == .cancel) parent.cancelling = true;
     for (state.slots) |slot| {
         var f = slot.frame;
-        if (action == .restrict and !dispatch.withdrawn(th.config, f, true)) {
+        if (action == .restrict and !dispatch.withdrawn(th.settings.config, f, true)) {
             try slots.append(a, slot);
             continue;
         }
@@ -259,7 +259,7 @@ pub fn advance(th: anytype, a: Allocator, seq: *ids.IdSequence, parent: *Frame, 
                 var delivery = try deliver(a, updated, r);
                 if (eql(u8, r.name, "shell") and try @import("../storage/outputs.zig").managed(r) != null) {
                     var saved = r;
-                    try @import("../storage/outputs.zig").stamp(a, &saved, timestamp, th.output_retention_days);
+                    try @import("../storage/outputs.zig").stamp(a, &saved, timestamp, th.settings.output_retention_days);
                     delivery.shell_output = saved.details;
                 }
                 try delivered.append(a, delivery);

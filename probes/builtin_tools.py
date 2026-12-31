@@ -142,7 +142,6 @@ def parity(binary):
 
             with closing(ProcessHost(binary, env=ENV, codeMode=True)) as h:
                 _, (invocation,) = dispatch(h, name, valid, scripted)
-                # Force a durable boundary even for provisional read-only calls.
                 h.step("prompt", content=[text("continue")])
                 rows = h.restart()
                 if safe:

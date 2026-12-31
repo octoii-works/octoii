@@ -80,12 +80,12 @@ fn redact(m: msg.Message, ref: model.ModelRef, source: ?Text) bool {
 
 pub fn prepare(th: anytype, change: *Change) !void {
     if (change.next == null or change.retry_at != null) return;
-    const ref = if (change.resuming) th.active.?.model else th.model;
-    const source = if (change.resuming) th.active.?.source else th.source;
-    const a = th.request_arena.allocator();
+    const ref = if (change.resuming) th.phase.active.model else th.settings.model;
+    const source = if (change.resuming) th.phase.active.source else th.settings.source;
+    const a = th.runtime.request_arena.allocator();
     // An existing preview or a replacement window already includes the
     // pending suffix. Allocate a separate view only for a foreign binding.
-    const prior: []const msg.Message = if (change.window == null and change.request_items == null) th.context.items else &.{};
+    const prior: []const msg.Message = if (change.window == null and change.request_items == null) th.store.context.items else &.{};
     const suffix = change.request_items orelse change.items;
     var copy: ?[]msg.Message = null;
     for ([_][]const msg.Message{ prior, suffix }, [_]usize{ 0, prior.len }) |items, offset| {

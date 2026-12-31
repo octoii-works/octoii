@@ -50,11 +50,11 @@ test "receipts survive buffer reuse, conflicting input and later turns" {
     try t.expectEqual(.running, th.status());
     const done = try answer(&th, ticket, "ok");
     try t.expectEqual(1, done[1].event.message_end.message.assistant.usage.?.output.?);
-    const pos = th.position;
+    const pos = th.store.position;
     const again = try prompt(&th, "one", "question");
     try t.expectEqual(1, again.len);
     try t.expectEqual(receipt, again[0].event.input_accepted);
-    try t.expectEqual(pos, th.position);
+    try t.expectEqual(pos, th.store.position);
     try t.expectEqual(.idle, th.status());
     const next = try prompt(&th, null, "question");
     try t.expect(receipt.turn != next[1].event.input_accepted.turn);
@@ -91,11 +91,11 @@ test "steering after the last delta is injected once before the next model effec
     const ticket = first[4].effect.model.ticket;
     _ = try send(&th, ticket, .{ .began = .{ .index = 0, .part = .text } });
     _ = try send(&th, ticket, .{ .delta = .{ .index = 0, .part = .text, .text = "done" } });
-    const offset = th.position.offset;
+    const offset = th.store.position.offset;
     const steering = try prompt(&th, "B", "second");
     try t.expectEqual(2, steering.len);
     try t.expectEqual(0, steering[0].event.committed.entries.len);
-    try t.expectEqual(offset, th.position.offset);
+    try t.expectEqual(offset, th.store.position.offset);
     const receipt = steering[1].event.input_accepted;
     try t.expectEqual(turn, receipt.turn);
     try t.expectEqual(receipt, (try prompt(&th, "B", "second"))[0].event.input_accepted);
@@ -198,12 +198,12 @@ test "a failed terminal allocation leaves the same input retryable" {
     defer th.deinit();
     const request = (try prompt(&th, null, "hello"))[4].effect.model;
     const receipt = (try prompt(&th, "more", "second"))[1].event.input_accepted;
-    const pos = th.position;
-    const id = th.sequence.next;
+    const pos = th.store.position;
+    const id = th.store.sequence.next;
     failing.fail_index = failing.alloc_index;
     try t.expectError(error.OutOfMemory, answer(&th, request.ticket, "response"));
-    try t.expectEqual(pos, th.position);
-    try t.expectEqual(id, th.sequence.next);
+    try t.expectEqual(pos, th.store.position);
+    try t.expectEqual(id, th.store.sequence.next);
     try t.expectEqual(2, th.history().len);
     try t.expectEqual(receipt.turn, th.currentTurn().?);
     failing.fail_index = std.math.maxInt(usize);
@@ -220,7 +220,7 @@ test "oversized encoded input and unsupported calls do not escape the memory dri
     defer t.allocator.free(bytes);
     @memset(bytes, 0);
     try t.expectEqual(.input_too_large, (try prompt(&th, null, bytes))[0].event.input_rejected.kind);
-    try t.expectEqual(1, th.sequence.next);
+    try t.expectEqual(1, th.store.sequence.next);
     const ticket = (try prompt(&th, null, "hello"))[4].effect.model.ticket;
     const output = try send(&th, ticket, .{ .finished = .{ .content = &.{.{ .tool_call = .{
         .id = try ids.CallId.parse("5"),
@@ -251,7 +251,7 @@ test "fuzz stream ordering and terminal delivery" {
             }
             _ = try send(&th, ticket, .{ .finished = .{} });
             try t.expectEqual(.idle, th.status());
-            try t.expectEqual(2, th.position.revision);
+            try t.expectEqual(2, th.store.position.revision);
         }
     }.check, .{});
 }
@@ -286,9 +286,9 @@ test "backoff keeps one frozen request, charges attempts and does not consume st
     try t.expectEqual(next.ticket, out[0].event.retry_end);
     const follow = out[out.len - 1].effect.model;
     try t.expectEqualStrings("guidance", follow.items[2].user.content[0].text.text);
-    try t.expectEqual(11, th.usage.total.?);
-    try t.expectEqual(0.01, th.usage.provider_usd.?);
-    try t.expectEqual(0.02, th.usage.estimated_usd.?);
+    try t.expectEqual(11, th.store.usage.total.?);
+    try t.expectEqual(0.01, th.store.usage.provider_usd.?);
+    try t.expectEqual(0.02, th.store.usage.estimated_usd.?);
 }
 
 test "cancel stops a retry timer and a late wake cannot start another attempt" {
@@ -324,12 +324,12 @@ test "a cancelled or invalid summary cannot move the window or execute tools" {
         const ticket = (try th.step(compact))[2].effect.model.ticket;
         const end = try send(&th, ticket, .{ .finished = .{ .content = &.{part} } });
         try t.expectEqual(.failed, end[end.len - 1].event.compaction_end);
-        try t.expectEqual(null, th.compaction);
-        try t.expectEqual(2, th.context.items.len);
+        try t.expectEqual(null, th.store.compaction);
+        try t.expectEqual(2, th.store.context.items.len);
     }
     const ticket = (try th.step(compact))[2].effect.model.ticket;
     _ = try answer(&th, ticket, "No mandatory headings");
-    try t.expectEqual(1, th.context.items.len);
+    try t.expectEqual(1, th.store.context.items.len);
     try t.expectEqual(receipt, (try prompt(&th, "first", "Original"))[0].event.input_accepted);
     try t.expectEqual(.request_conflict, (try prompt(&th, "first", "Other"))[0].event.input_rejected.kind);
     const next = try prompt(&th, null, "Next");
@@ -346,10 +346,10 @@ fn compactAndFork(gpa: Allocator) !void {
     }
     const summary = try parent.step(.{ .compact = .{ .timestamp = 50, .keep_recent_tokens = 1 } });
     _ = try answer(&parent, summary[2].effect.model.ticket, "completed old");
-    var child = try Thread.init(gpa, .{ .id = ids.ThreadId.init(0, 2), .model = parent.model });
+    var child = try Thread.init(gpa, .{ .id = ids.ThreadId.init(0, 2), .model = parent.settings.model });
     defer child.deinit();
     _ = try child.forkFrom(&parent, 52);
-    try t.expectEqual(3, child.context.items.len);
+    try t.expectEqual(3, child.store.context.items.len);
 }
 
 test "allocation failure drops the unpublished window and all fork copies" {
@@ -384,14 +384,14 @@ test "standalone summary freezes its prefix and accepts the next turn and guidan
             try t.expectEqual(.cancelled, terminal.status);
             try t.expectEqual(guidance.entry, terminal.unprocessed[0]);
             try t.expectEqual(.idle, th.status());
-            try t.expectEqual(3, th.context.items.len);
+            try t.expectEqual(3, th.store.context.items.len);
         } else {
             const req = outputs[outputs.len - 1].effect.model;
             try t.expectEqual(.conversation, req.purpose);
             try t.expectEqual(if (choice == 0) @as(usize, 3) else 4, req.items.len);
             try t.expectEqualStrings("A", req.items[req.items.len - 2].user.content[0].text.text);
             try t.expectEqualStrings("B", req.items[req.items.len - 1].user.content[0].text.text);
-            try t.expectEqual(0, th.steering.items.len);
+            try t.expectEqual(0, th.store.steering.items.len);
             try t.expectEqual(turn, th.currentTurn().?);
             _ = try answer(&th, req.ticket, "completed");
         }
@@ -414,7 +414,7 @@ test "manual compaction is coalesced and runs before steering enters the next co
     const summary = start[start.len - 1].effect.model;
     try t.expectEqual(.summary, summary.purpose);
     try t.expectEqual(2, summary.items.len);
-    try t.expectEqual(2, th.steering.items.len);
+    try t.expectEqual(2, th.store.steering.items.len);
     try t.expectEqual(0, (try th.step(.{ .cancel_compaction = .{ .id = summary.ticket.id, .timestamp = 45 } })).len);
     _ = try prompt(&th, null, "three");
     const out = try answer(&th, summary.ticket, "earlier steps");
@@ -460,28 +460,28 @@ test "chunk candidates remain private and cancellation uses the original call ID
             const req = (try prompt(&th, null, &body))[4].effect.model;
             _ = try answer(&th, req.ticket, "done");
         }
-        th.limits.context_window = 900;
+        th.settings.limits.context_window = 900;
         const first = (try th.step(.{ .compact = .{ .timestamp = 50, .keep_recent_tokens = 0 } }))[2].effect.model;
         try t.expectEqual(2, first.items.len);
         const next = try answer(&th, first.ticket, "candidate 1");
         const second = next[1].effect.model;
         try t.expectEqual(3, second.items.len);
         try t.expectEqualStrings("<summary>\ncandidate 1\n</summary>", second.items[0].user.content[0].text.text);
-        try t.expectEqual(null, th.compaction);
-        try t.expectEqual(6, th.context.items.len);
+        try t.expectEqual(null, th.store.compaction);
+        try t.expectEqual(6, th.store.context.items.len);
         try t.expectEqual(0, (try th.step(.{ .cancel_compaction = .{ .id = second.ticket.id, .timestamp = 60 } })).len);
         if (mode == 0) {
             const third = (try answer(&th, second.ticket, "candidate 2"))[1].effect.model;
             try t.expectEqualStrings("<summary>\ncandidate 2\n</summary>", third.items[0].user.content[0].text.text);
             const done = try answer(&th, third.ticket, "complete");
             try t.expectEqual(.completed, done[1].event.compaction_end);
-            try t.expectEqual(1, th.context.items.len);
-            try t.expectEqualStrings("<summary>\ncomplete\n</summary>", th.context.items[0].user.content[0].text.text);
+            try t.expectEqual(1, th.store.context.items.len);
+            try t.expectEqualStrings("<summary>\ncomplete\n</summary>", th.store.context.items[0].user.content[0].text.text);
         } else {
             const end = if (mode == 1) try th.step(.{ .cancel_compaction = .{ .id = first.ticket.id, .timestamp = 64 } }) else try answer(&th, second.ticket, " ");
             if (mode == 1) try t.expectEqual(second.ticket, end[1].effect.cancel);
-            try t.expectEqual(null, th.compaction);
-            try t.expectEqual(6, th.context.items.len);
+            try t.expectEqual(null, th.store.compaction);
+            try t.expectEqual(6, th.store.context.items.len);
             try t.expectEqual(.idle, th.status());
         }
     }
@@ -490,7 +490,7 @@ test "chunk candidates remain private and cancellation uses the original call ID
 test "a low-return summary suppresses soft triggering until sufficient growth" {
     var th = try init(t.allocator);
     defer th.deinit();
-    th.limits.context_window = 1000;
+    th.settings.limits.context_window = 1000;
     const req = (try prompt(&th, null, "old"))[4].effect.model;
     _ = try send(&th, req.ticket, .{ .finished = .{ .content = &.{.{ .text = .{ .text = "answer" } }}, .usage = .{ .total = 780, .output = 500 } } });
     const next = try prompt(&th, null, "new");
@@ -498,7 +498,7 @@ test "a low-return summary suppresses soft triggering until sufficient growth" {
     try t.expectEqual(.summary, summary.purpose);
     const large: [2800]u8 = @splat('y');
     const resumed = try answer(&th, summary.ticket, &large);
-    try t.expectEqual(1, th.control.low_returns);
+    try t.expectEqual(1, th.settings.control.low_returns);
     const ticket = resumed[resumed.len - 1].effect.model.ticket;
     _ = try prompt(&th, null, "guidance");
     const out = try send(&th, ticket, .{ .finished = .{ .content = &.{.{ .text = .{ .text = "answer" } }}, .usage = .{ .total = 780, .output = 20 } } });
@@ -530,12 +530,12 @@ test "model selection during backoff preserves the frozen retry and attributes b
     try t.expectEqual(500, second.options.max_output_tokens.?);
     try t.expectEqual(null, second.measured_after);
     _ = try answer(&th, second.ticket, "second");
-    try t.expectEqualStrings("other", th.context.items[3].assistant.model.id);
+    try t.expectEqualStrings("other", th.store.context.items[3].assistant.model.id);
     const compact = (try th.step(.{ .compact = .{ .timestamp = 55, .keep_recent_tokens = 0 } }))[2].effect.model;
     _ = try answer(&th, compact.ticket, "summary");
-    try t.expectEqualStrings("other", th.config.model.?.id);
-    try t.expectEqualStrings("other", th.model.id);
-    try t.expectEqualStrings("next", th.source.?);
+    try t.expectEqualStrings("other", th.settings.config.model.?.id);
+    try t.expectEqualStrings("other", th.settings.model.id);
+    try t.expectEqualStrings("next", th.settings.source.?);
     try t.expectEqualStrings("other", th.history()[0].data.usage.model.id);
 }
 
@@ -594,11 +594,11 @@ test "a small summary model cannot shrink the conversation window or split a ste
     defer th.deinit();
     const request = (try prompt(&th, null, &@as([1100]u8, @splat('b'))))[4].effect.model;
     _ = try answer(&th, request.ticket, "done");
-    const before = th.position;
+    const before = th.store.position;
     try t.expectError(error.SummaryStepTooLarge, th.step(.{ .compact = .{ .timestamp = 50, .keep_recent_tokens = 0 } }));
-    try t.expectEqual(before, th.position);
+    try t.expectEqual(before, th.store.position);
     try t.expectEqual(.idle, th.status());
-    try t.expectEqual(32000, th.limits.context_window.?);
+    try t.expectEqual(32000, th.settings.limits.context_window.?);
     try t.expectEqual(.conversation, (try prompt(&th, null, "continue"))[4].effect.model.purpose);
 }
 
@@ -630,8 +630,8 @@ test "a summary overflow retries a smaller whole step without nested compaction"
         else
             try send(&th, retry.ticket, .{ .finished = failure });
         try t.expectEqual(if (cancel) @as(@import("../storage.zig").TurnStatus, .cancelled) else .failed, final[final.len - 1].event.compaction_end);
-        try t.expectEqual(4, th.context.items.len);
-        try t.expectEqual(null, th.compaction);
+        try t.expectEqual(4, th.store.context.items.len);
+        try t.expectEqual(null, th.store.compaction);
     }
 }
 
@@ -672,7 +672,7 @@ test "streamed tool arguments stay private until a matching terminal response" {
         var name = "read".*;
         _ = try send(&th, ticket, .{ .began = .{ .index = 0, .part = .arguments, .name = &name } });
         @memset(&name, 'x');
-        var expected = th.sequence;
+        var expected = th.store.sequence;
         const guide = try expected.take(ids.EntryId);
         try t.expectEqual(guide, (try prompt(&th, null, "guide"))[1].event.input_accepted.entry);
         try t.expectEqual(0, (try send(&th, ticket, .{ .delta = .{ .index = 0, .part = .arguments, .text = "{\"path\":\"a\"" } })).len);
@@ -705,11 +705,11 @@ test "default retention counts complete steps and yields to the required suffix 
             .context_window = 32000,
         });
         defer th.deinit();
-        const budget = th.limits.budget(null).?;
-        try t.expectEqual(20000, th.limits.keep_recent_tokens);
+        const budget = th.settings.limits.budget(null).?;
+        try t.expectEqual(20000, th.settings.limits.keep_recent_tokens);
         try t.expect(!budget.needsCompaction(24000));
         try t.expect(budget.needsCompaction(24001));
-        const empty: msg.Message = .{ .assistant = .{ .model = th.model, .stop_reason = .stop, .content = &.{.{ .text = .{ .text = "" } }} } };
+        const empty: msg.Message = .{ .assistant = .{ .model = th.settings.model, .stop_reason = .stop, .content = &.{.{ .text = .{ .text = "" } }} } };
         const overhead = try wire.encodedSize(empty);
         // Account for the wire envelope and round each message separately.
         for ([_]usize{ 5000, 12000, 8000 }, [_][]const u8{ "oldest", "middle", "recent" }) |target, name| {
@@ -719,9 +719,9 @@ test "default retention counts complete steps and yields to the required suffix 
             defer t.allocator.free(body);
             @memset(body, 'x');
             _ = try send(&th, req.ticket, .{ .finished = .{ .content = &.{.{ .text = .{ .text = body } }} } });
-            try t.expectEqual(target, user + try ctx.tokens(th.context.items[th.context.items.len - 1]));
+            try t.expectEqual(target, user + try ctx.tokens(th.store.context.items[th.store.context.items.len - 1]));
         }
-        try t.expectEqual(2, try ctx.cut(th.context.items, false, th.limits.keep_recent_tokens));
+        try t.expectEqual(2, try ctx.cut(th.store.context.items, false, th.settings.limits.keep_recent_tokens));
         const required = try t.allocator.alloc(u8, if (pressure) 48000 else 16);
         defer t.allocator.free(required);
         @memset(required, 'q');
@@ -766,8 +766,8 @@ test "three low-return summaries stop automatic compaction but never waive the h
         try t.expectEqual(.summary, req.purpose);
         const body: [1650]u8 = @splat('s');
         const next = try answer(&th, req.ticket, body[0 .. (i + 1) * 550]);
-        try t.expectEqual(i + 1, th.control.low_returns);
-        try t.expect(th.control.pause_until < 2550);
+        try t.expectEqual(i + 1, th.settings.control.low_returns);
+        try t.expect(th.settings.control.pause_until < 2550);
         ticket = next[next.len - 1].effect.model.ticket;
     }
     _ = try prompt(&th, null, "last");

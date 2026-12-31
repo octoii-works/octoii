@@ -21,16 +21,16 @@ pub const Action = union(enum) {
 };
 
 pub fn advance(th: anytype, a: Allocator, seq: *ids.IdSequence, change: *Change, action: Action) !void {
-    const turn = th.preparing orelse return;
+    const turn = th.phase.preparingTurn() orelse return;
     const replacing = change.window != null;
     // A new window retires every previous payload arena, including guidance.
-    var pending: []const Entry = th.steering.items;
+    var pending: []const Entry = th.store.steering.items;
     if (replacing) {
         const copies = try a.alloc(Entry, pending.len);
         for (pending, copies) |item, *copy| copy.* = try window.clone(a, item);
         pending = copies;
     }
-    if (action == .start and th.env != null) {
+    if (action == .start and th.caps.env != null) {
         change.preparation = .{ .turn = turn, .steering = pending };
         change.discover = .{ .id = try seq.take(ids.CallId) };
         return;
@@ -45,8 +45,8 @@ pub fn advance(th: anytype, a: Allocator, seq: *ids.IdSequence, change: *Change,
         try entries.append(a, .{ .id = try seq.take(ids.EntryId), .timestamp = change.timestamp, .turn = turn, .data = .{ .turn_end = end } });
         change.end = end;
     } else {
-        const first = replacing or !th.baseline;
-        const system = if (action == .discovered) try projection.System.initial(a, th.env.?, th.available(), action.discovered) else if (first) projection.System{ .codemode = th.available().code_prompt } else th.system;
+        const first = replacing or !th.caps.baseline;
+        const system = if (action == .discovered) try projection.System.initial(a, th.caps.env.?, th.available(), action.discovered) else if (first) projection.System{ .codemode = th.available().code_prompt } else th.caps.system;
         if (try environment.declaration(th, a, system, first)) |declaration| {
             _ = try wire.encodedSize(declaration);
             try entries.append(a, .{ .id = try seq.take(ids.EntryId), .timestamp = change.timestamp, .turn = null, .data = .{ .message = declaration } });
@@ -74,12 +74,12 @@ pub fn cutoff(rows: []const Entry) ?ids.EntryId {
 /// Reuse the last declaration when the namespace list did not change.
 pub fn refreshDirectory(th: anytype, a: Allocator, seq: *ids.IdSequence, change: *Change) !void {
     const catalog = th.available();
-    const first = change.window != null or !th.baseline;
-    const changed = first or !projection.same(catalog.code_prompt, th.system.codemode);
-    var system = change.system orelse th.system;
-    system.codemode = if (catalog.code_prompt) |prompt| if (changed) try a.dupe(u8, prompt) else th.system.codemode else null;
+    const first = change.window != null or !th.caps.baseline;
+    const changed = first or !projection.same(catalog.code_prompt, th.caps.system.codemode);
+    var system = change.system orelse th.caps.system;
+    system.codemode = if (catalog.code_prompt) |prompt| if (changed) try a.dupe(u8, prompt) else th.caps.system.codemode else null;
     if (changed) system.rendered = null;
-    if (th.env != null) {
+    if (th.caps.env != null) {
         const guidelines = try projection.System.guidance(a, catalog);
         if (!projection.same(system.guidelines, guidelines)) {
             system.guidelines = guidelines;

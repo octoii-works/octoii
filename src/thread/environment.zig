@@ -1,21 +1,11 @@
-//! Build a candidate without modifying live capabilities or the previous declaration.
+//! Build immutable thread capabilities and track declared system toolsets.
 const std = @import("std");
 const Env = @import("../env.zig").ExecutionEnv;
 const tools = @import("../tools.zig");
 const msg = @import("../message.zig");
 const projection = @import("../context.zig");
-const discovery = @import("../env/discovery.zig");
-const ids = @import("../ids.zig");
-const Arena = std.heap.ArenaAllocator;
 const A = std.mem.Allocator;
 const Text = []const u8;
-
-pub const Candidate = struct {
-    arena: Arena,
-    env: ?Env,
-    catalog: tools.Catalog,
-    ticket: ids.Ticket,
-};
 
 pub fn copyOffline(a: A, namespaces: []const Text, defs: []const tools.ToolDefinition) ![]const Text {
     if (namespaces.len > 1024) return error.InvalidTools;
@@ -36,15 +26,15 @@ pub fn copyOffline(a: A, namespaces: []const Text, defs: []const tools.ToolDefin
 
 pub fn externalFor(th: anytype, a: A, defs: []const tools.ToolDefinition) ![]const tools.ToolDefinition {
     if (defs.len > 1024) return error.DirectoryLimit;
-    if (th.disabled_tools.len == 0) return defs;
+    if (th.settings.disabled_tools.len == 0) return defs;
     var kept: std.ArrayList(tools.ToolDefinition) = .empty;
     for (defs) |def| if (!disabled(th, def.name)) try kept.append(a, def);
     return kept.items;
 }
 
 pub fn catalogFor(th: anytype, a: A, env: ?Env, code: bool, external: []const tools.ToolDefinition) !tools.Catalog {
-    var catalog: tools.Catalog = if (env) |e| try tools.Catalog.init(a, e, th.hooks) else .{};
-    if (th.disabled_tools.len != 0) {
+    var catalog: tools.Catalog = if (env) |e| try tools.Catalog.init(a, e, th.settings.hooks) else .{};
+    if (th.settings.disabled_tools.len != 0) {
         var filtered: std.ArrayList(tools.ToolDefinition) = .empty;
         for (catalog.definitions) |def| if (!disabled(th, def.name)) try filtered.append(a, def);
         catalog.definitions = filtered.items;
@@ -62,7 +52,7 @@ pub fn catalogFor(th: anytype, a: A, env: ?Env, code: bool, external: []const to
 }
 
 fn disabled(th: anytype, name: Text) bool {
-    for (th.disabled_tools) |s| if (std.mem.eql(u8, s, name)) return true;
+    for (th.settings.disabled_tools) |s| if (std.mem.eql(u8, s, name)) return true;
     return false;
 }
 
@@ -81,34 +71,6 @@ pub fn filter(a: A, base: tools.Catalog, config: @import("../storage.zig").Threa
         try @import("../codemode/catalog.zig").enable(&result, a, external.items);
     }
     result.binding = base.binding;
-    return result;
-}
-
-pub fn install(th: anytype, candidate: *Candidate, materials: discovery.Materials) !void {
-    const a = candidate.arena.allocator();
-    const offline = try copyOffline(a, th.offline_namespaces, candidate.catalog.external);
-    const filtered = try filter(a, candidate.catalog, th.config);
-    const visible = filtered orelse candidate.catalog;
-    var system = if (candidate.env) |e| try projection.System.initial(a, e, visible, materials) else projection.System{ .codemode = visible.code_prompt };
-    try system.render(a, th.instructions);
-    if (th.registry) |*old| old.deinit();
-    th.registry = null;
-    th.environment_arena.deinit();
-    th.environment_arena = candidate.arena;
-    th.offline_namespaces = offline;
-    th.catalog = candidate.catalog;
-    th.filtered = filtered;
-    th.env = candidate.env;
-    th.ready_system = system;
-    th.refresh = false;
-}
-
-// A history entry must outlive both the environment and the external registry.
-pub fn copySystem(a: A, source: projection.System) !projection.System {
-    var result = source;
-    inline for (@typeInfo(projection.System).@"struct".field_names) |name| {
-        if (@field(source, name)) |value| @field(result, name) = try a.dupe(u8, value);
-    }
     return result;
 }
 
@@ -148,19 +110,19 @@ pub const Declared = struct {
 };
 
 pub fn declaration(th: anytype, a: A, system: projection.System, first: bool) !?msg.Message {
-    const sections = try system.delta(a, th.system, first);
+    const sections = try system.delta(a, th.caps.system, first);
     var added: std.ArrayList(tools.ToolDefinition) = .empty;
     var removed: std.ArrayList(Text) = .empty;
     for (th.available().definitions) |def| {
-        if (!first and th.declared.present[Declared.index(def.name).?]) continue;
+        if (!first and th.caps.declared.present[Declared.index(def.name).?]) continue;
         // Direct tool names and descriptions are static. Schemas belong to the catalog.
         var copy = def;
         copy.input_schema = try tools.cloneJson(a, def.input_schema);
         try added.append(a, copy);
     }
-    if (!first) for (names, th.declared.present) |name, present| {
+    if (!first) for (names, th.caps.declared.present) |name, present| {
         if (present and th.available().lookup(name, false) == null) try removed.append(a, name);
     };
     if (!first and sections.len == 0 and added.items.len == 0 and removed.items.len == 0) return null;
-    return .{ .system = .{ .content = if (first) th.instructions else null, .sections = sections, .tools_added = added.items, .tools_removed = removed.items } };
+    return .{ .system = .{ .content = if (first) th.settings.instructions else null, .sections = sections, .tools_added = added.items, .tools_removed = removed.items } };
 }

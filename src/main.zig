@@ -116,7 +116,7 @@ const Session = struct {
     fn observe(ctx: *anyopaque, e: oct.Event) !void {
         const self: *Session = @ptrCast(@alignCast(ctx));
         try cli.Reporter.event(self.app.reporter, e);
-        const control = self.thread.control;
+        const control = self.thread.settings.control;
         if (e == .compaction_end and e.compaction_end == .completed and control.low_returns == @TypeOf(control).low_return_limit)
             try self.app.reporter.notice("Automatic compaction paused for this turn. The last three summaries saved too little space.");
     }
@@ -161,11 +161,11 @@ const Session = struct {
 
     fn reasoning(self: *Session, a: A, arg: Text) !void {
         const io = self.app.init.io;
-        const choice = try self.config.lookup(self.thread.model);
+        const choice = try self.config.lookup(self.thread.settings.model);
         if (arg.len == 0) {
             if (!choice.supportsReasoning()) return cli.write(io, "This model does not support reasoning selection.\n");
-            const level = if (self.thread.model_options.reasoning) |value| @tagName(value) else "model default";
-            const inherited = self.thread.config.reasoning == null;
+            const level = if (self.thread.settings.model_options.reasoning) |value| @tagName(value) else "model default";
+            const inherited = self.thread.settings.config.reasoning == null;
             return cli.write(io, try std.fmt.allocPrint(a, "Reasoning {s}{s}\nLevels  off minimal low medium high xhigh max default\n", .{ level, if (inherited) " (inherited)" else "" }));
         }
         const clear = eq(u8, arg, "default");
@@ -179,7 +179,7 @@ const Session = struct {
         const self: *Session = @ptrCast(@alignCast(ctx));
         const inherit = eq(u8, name, "default");
         const choice = try self.config.select(if (inherit) null else name);
-        if (self.thread.config.reasoning != null and !choice.supportsReasoning()) return error.UnsupportedReasoning;
+        if (self.thread.settings.config.reasoning != null and !choice.supportsReasoning()) return error.UnsupportedReasoning;
         if (choice.def.tools != self.tools_enabled) return error.ToolSetMismatch;
         var scratch = std.heap.ArenaAllocator.init(self.app.init.gpa);
         defer scratch.deinit();
@@ -196,7 +196,7 @@ const Session = struct {
     fn auth(self: *Session, a: A, login: bool, name: Text) !void {
         const app = self.app;
         const io = app.init.io;
-        const id = if (name.len == 0) self.thread.model.provider else name;
+        const id = if (name.len == 0) self.thread.settings.model.provider else name;
         const choice = for (self.config.choices) |item| {
             if (eq(u8, item.provider.id, id)) break item;
         } else return error.UnknownProvider;
@@ -442,7 +442,7 @@ const Session = struct {
         var offline: [16]Text = undefined;
         const base_instructions = (@as(oct.ThreadOptions, .{ .id = id, .model = choice.ref })).instructions;
         const instructions = if (resuming) blk: {
-            if (existing) |old| break :blk old.thread.instructions;
+            if (existing) |old| break :blk old.thread.settings.instructions;
             if (try savedInstructions(a, gpa, self.disk, id)) |saved_base| break :blk saved_base;
             break :blk if (use_heuristics) try oct.extensions.heuristics.renderInstructions(a, base_instructions, try self.heuristics.interface().load(io, a)) else base_instructions;
         } else if (use_heuristics)
@@ -544,7 +544,7 @@ const Session = struct {
         if (!restore and prompt != null) {
             var scratch = std.heap.ArenaAllocator.init(self.app.init.gpa);
             defer scratch.deinit();
-            _ = try resolve(self, scratch.allocator(), self.thread.model);
+            _ = try resolve(self, scratch.allocator(), self.thread.settings.model);
         }
         if (!restore) {
             if (self.attempted) try self.mcp.reconnectBackground(self.app.init.io, self.app.init.environ_map);
@@ -602,12 +602,15 @@ fn changeSession(slot: **Session, line: Text, reader: *Io.Reader) !void {
     errdefer app.reporter.thread = old.thread.id;
     const next = try gpa.create(Session);
     errdefer gpa.destroy(next);
-    const restoring = if (reload) old.thread.position.revision != 0 else !fork and !eq(u8, line, "/new");
-    try next.open(app, id, restoring, if (reload) old else null, if (fork) old.thread.config.model else null);
+    const restoring = if (reload) old.thread.store.position.revision != 0 else !fork and !eq(u8, line, "/new");
+    try next.open(app, id, restoring, if (reload) old else null, if (fork) old.thread.settings.config.model else null);
     errdefer next.close(!reload);
     if (fork) {
         const out = try next.thread.forkFrom(&old.thread, now(init.io));
         try next.disk.copyImports(old.disk, out[0].effect.commit);
+        const observer = next.driver.observer;
+        next.driver.observer = null;
+        defer next.driver.observer = observer;
         try next.driver.drive(&next.thread, out, null);
     } else if (restoring) try next.run(true, null);
     old.close(!reload);
@@ -866,7 +869,7 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
             continue;
         }
         if (eq(u8, line, "/gc")) {
-            const removed = session.disk.collectOutputs(init.gpa, session.thread.position, now(io)) catch |err| {
+            const removed = session.disk.collectOutputs(init.gpa, session.thread.store.position, now(io)) catch |err| {
                 _ = try report.fail(err);
                 continue;
             };
@@ -882,7 +885,7 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
                 _ = try report.fail(err);
                 continue;
             };
-            const out = session.thread.step(.{ .compact = .{ .timestamp = now(io), .keep_recent_tokens = session.thread.limits.keep_recent_tokens } }) catch |err| switch (err) {
+            const out = session.thread.step(.{ .compact = .{ .timestamp = now(io), .keep_recent_tokens = session.thread.settings.limits.keep_recent_tokens } }) catch |err| switch (err) {
                 error.SummaryStepTooLarge => {
                     _ = try report.fail(err);
                     continue;
@@ -911,8 +914,8 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
         if (eq(u8, line, "/context")) {
             var buf: [6200]u8 = undefined;
             const th = &session.thread;
-            try cli.write(io, try cli.safe(temp, try std.fmt.bufPrint(&buf, "{s}  {s}/{s}  {d} messages  {d} token window  {?d} reported tokens\n", .{ &th.id.hex(), th.model.provider, th.model.id, th.context.items.len, th.limits.context_window.?, th.usage.total })));
-            if (th.compaction_model) |target| {
+            try cli.write(io, try cli.safe(temp, try std.fmt.bufPrint(&buf, "{s}  {s}/{s}  {d} messages  {d} token window  {?d} reported tokens\n", .{ &th.id.hex(), th.settings.model.provider, th.settings.model.id, th.store.context.items.len, th.settings.limits.context_window.?, th.store.usage.total })));
+            if (th.settings.compaction_model) |target| {
                 try cli.write(io, try cli.safe(temp, try std.fmt.bufPrint(&buf, "Summary model  {s}/{s}  {d} token window\n", .{ target.ref.provider, target.ref.id, target.context_window.? })));
             }
             continue;

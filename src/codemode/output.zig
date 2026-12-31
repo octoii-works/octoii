@@ -72,7 +72,7 @@ fn push(a: Allocator, items: *Content, text: Text) !void {
 }
 
 pub fn project(th: anytype, a: Allocator, script: cm.Script, out: cm.Result) !Projection {
-    const files = th.attachment_arena.allocator();
+    const files = th.runtime.attachment_arena.allocator();
     var list: Files = .empty;
     var content: Content = .empty;
     var joined: std.ArrayList(u8) = .empty;
@@ -91,7 +91,7 @@ pub fn project(th: anytype, a: Allocator, script: cm.Script, out: cm.Result) !Pr
     if (raw.len > cap or std.mem.countScalar(u8, raw, '\n') >= 2000) {
         var file = Attachment.init(.output, raw);
         const hex = std.fmt.bytesToHex(file.digest, .lower);
-        if (th.output_directory) |dir| file.path = try std.fs.path.join(a, &.{ dir, &hex });
+        if (th.settings.output_directory) |dir| file.path = try std.fs.path.join(a, &.{ dir, &hex });
         try list.append(a, file);
         marker = try @import("../storage/outputs.zig").marker(a, file.path, "No file path available.");
         const half = (cap - marker.?.len) / 2;

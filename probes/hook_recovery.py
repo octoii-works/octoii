@@ -442,24 +442,17 @@ def admission_and_summary(program):
         assert not req["tools"] and "Namespaces:" not in req["instructions"] and "## codemode" not in req["instructions"]
 
 
-def locked_environment(program):
-    def reject(host):
-        assert host.send(input=dict(type="replace_env", env=dict(ENV, id="other"))) == {"error": 4}
-
+def immutable_environment(program):
     with closing(ProcessHost(program, env=ENV)) as h:
         h.hold_discovery = True
         query = find(h.step("prompt", content=[text("start")]), "discover")
-        reject(h)
         first = find(h.step("discovered", ticket=query["ticket"], binding=query["binding"],
                             result=dict(type="found")), "model")
-        reject(h)
         h.stop = lambda c: '"type":"turn_end"' in c["history"]
         h.finish(first, content=[text("done")])
         assert h.stop is None
-        reject(h)
         assert not h.restart()
         summary = find(h.step("compact", keepRecentTokens=0), "model")
-        reject(h)
         assert find(h.finish(summary, content=[text("recap")]), "compaction_end")["value"] == "completed"
         resumed = find(h.step("prompt", content=[text("next")]), "discover")
         assert resumed["binding"] == query["binding"]
@@ -506,6 +499,6 @@ if __name__ == "__main__":
     for case in (running_write, after_restart, cancelled_external, unsafe_intent, offline_hook, repeated_write,
                  transformed_delivery, namespace_hooks, default_replay, store_publication,
                  progress_is_transient, unavailable_output, changed_policy, admission_and_summary,
-                 locked_environment, readonly_discovery):
+                 immutable_environment, readonly_discovery):
         case(program)
         print("PASS", case.__name__)

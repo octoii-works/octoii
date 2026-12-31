@@ -17,27 +17,27 @@ const Run = struct {
 
     fn step(self: *Run, input: kernel.Input) ![]const kernel.Output {
         const th = self.th;
-        const position = th.position;
-        const sequence = th.sequence.next;
+        const position = th.store.position;
+        const sequence = th.store.sequence.next;
         const len = th.history().len;
         const status = th.status();
         const batch = th.step(input) catch |err| blk: {
             if (err != error.OutOfMemory or !self.allocator.has_induced_failure) return err;
             self.allocator.fail_index = std.math.maxInt(usize);
-            if (th.pump == null) {
-                try t.expectEqual(position, th.position);
-                try t.expectEqual(sequence, th.sequence.next);
+            if (th.runtime.pump == null) {
+                try t.expectEqual(position, th.store.position);
+                try t.expectEqual(sequence, th.store.sequence.next);
                 try t.expectEqual(len, th.history().len);
                 try t.expectEqual(status, th.status());
             } else {
                 // An acknowledged prefix cannot be undone. Its outputs must
                 // stay private until the continuation succeeds on retry.
                 var confirmed = position;
-                for (th.batch.items) |row| if (row == .event and row.event == .committed) {
+                for (th.runtime.batch.items) |row| if (row == .event and row.event == .committed) {
                     confirmed = row.event.committed.position;
                 };
-                try t.expectEqual(confirmed, th.position);
-                try t.expect(th.batch.items.len != 0);
+                try t.expectEqual(confirmed, th.store.position);
+                try t.expect(th.runtime.batch.items.len != 0);
             }
             break :blk try th.step(input);
         };
@@ -134,7 +134,7 @@ fn exercise(a: A, scenario: Scenario, failure: ?usize, expected: []const Text) !
     if (scenario == .reads) {
         for (final.items[2..4]) |item| try t.expectEqualStrings("transformed", item.tool_result.content[0].text.text);
     } else {
-        try t.expectEqualStrings("{\"pair\":[1,2]}", th.code_store);
+        try t.expectEqualStrings("{\"pair\":[1,2]}", th.store.code_store);
         try t.expect(final.items[2].tool_result.details.?.object.contains("blob"));
     }
     const done = try host.drive(.{ .model_event = .{

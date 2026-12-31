@@ -26,7 +26,7 @@ pub const Update = struct {
 };
 
 pub fn advance(th: anytype, a: A, seq: *ids.IdSequence, blocks: []const msg.AssistantContent, action: dispatch.Action, system: *@import("../context.zig").System, notices: *std.ArrayList(Event)) !Update {
-    const previous = th.active.?.reads;
+    const previous = th.phase.active.reads;
     const cancelling = action == .cancel or (previous != null and previous.?.cancelling);
     const lost = action == .recover and !action.recover;
     const ticket: ?ids.Ticket = switch (action) {
@@ -44,7 +44,7 @@ pub fn advance(th: anytype, a: A, seq: *ids.IdSequence, blocks: []const msg.Assi
         for (slots.items) |*slot| {
             if (slot.* == .done) continue;
             var f = slot.open;
-            if (action == .restrict and !dispatch.withdrawn(th.config, f, false)) {
+            if (action == .restrict and !dispatch.withdrawn(th.settings.config, f, false)) {
                 live += 1;
                 continue;
             }
@@ -58,7 +58,7 @@ pub fn advance(th: anytype, a: A, seq: *ids.IdSequence, blocks: []const msg.Assi
             // Only an after hook needs the second, structured projection
             // of a top-level result. Keep the message content once.
             var input = action;
-            if (input == .result and !th.hooks.after_tool_call) input.result.structured_output = null;
+            if (input == .result and !th.settings.hooks.after_tool_call) input.result.structured_output = null;
             if (try dispatch.transition(th, a, seq, &f, input, system, notices)) |r| {
                 slot.* = .{ .done = r };
             } else {
@@ -83,14 +83,14 @@ pub fn advance(th: anytype, a: A, seq: *ids.IdSequence, blocks: []const msg.Assi
             .ticket = .{ .id = call.id },
             .name = call.name,
             .arguments = call.arguments,
-            .stage = if (th.hooks.before_tool_call) .before else .running,
+            .stage = if (th.settings.hooks.before_tool_call) .before else .running,
             .replay = .safe,
         };
         const invalid = if (cancelling)
             try dispatch.diagnostic(a, f, .cancelled, "cancelled", "Cancelled before dispatch.")
         else if (lost)
             try dispatch.diagnostic(a, f, .failed, "binding_mismatch", "Original tool binding is unavailable.")
-        else if (th.config.disabled(f.name))
+        else if (th.settings.config.disabled(f.name))
             try dispatch.diagnostic(a, f, .failed, "unavailable", "Tool disabled before dispatch.")
         else if (f.arguments != .object or (f.stage == .running and !try dispatch.valid(a, f)))
             try dispatch.diagnostic(a, f, .failed, "invalid_arguments", "Invalid tool arguments.")

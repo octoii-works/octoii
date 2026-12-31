@@ -23,7 +23,6 @@ pub const Change = struct {
     items: []const msg.Message = &.{},
     tool: ?@import("../tools.zig").Frame = null,
     reads: ?@import("../tools.zig").Reads = null,
-    provisional: bool = false,
     revoke: []const ids.Ticket = &.{},
     system: ?@import("../context.zig").System = null,
     next: ?ids.Ticket = null,
@@ -183,24 +182,107 @@ pub fn dropTranscript(th: anytype, pending: *Pending) !void {
     change.entries = rows;
     change.items = items;
     change.attachments = files.items;
-    state.position = try th.position.advance(rows);
-    var offset: u64 = if (state.position.segment == th.position.segment) th.position.offset else 0;
+    state.position = try th.store.position.advance(rows);
+    var offset: u64 = if (state.position.segment == th.store.position.segment) th.store.position.offset else 0;
     for (rows) |*row| {
         row.location = .{ .segment = state.position.segment, .offset = offset };
         offset += try row.lineSize();
     }
     if (change.summary) |*job| {
         const schedule = @import("schedule.zig");
-        job.from = try schedule.boundary(th, rows, job.count, th.context.items.len + items.len);
+        job.from = try schedule.boundary(th, rows, job.count, th.store.context.items.len + items.len);
         state.summary = job.*;
         change.chunk_items = try schedule.chunkItems(th, a, job.*, items);
     }
-    var proposal = try encode(scratch, th.position, state, try pending.commit.ticket.retry(), rows);
-    if (proposal.history.len > storage.codec.max_history - th.history_bytes) return error.HistoryLimit;
+    var proposal = try encode(scratch, th.store.position, state, try pending.commit.ticket.retry(), rows);
+    if (proposal.history.len > storage.codec.max_history - th.store.history_bytes) return error.HistoryLimit;
     proposal.attachments = files.items;
     proposal.execution_log = pending.commit.execution_log;
     proposal.code_store = pending.commit.code_store;
     pending.commit = proposal;
     pending.state = state;
     pending.change = change;
+}
+
+pub fn activeSnapshot(th: anytype) storage.Execution {
+    const active = th.phase.active;
+    return .{ .preview_bytes = active.preview_bytes, .config_revision = active.config_revision, .ticket = active.ticket, .turn = active.turn, .model = active.model, .binding = th.caps.catalog.binding, .tool = active.tool, .reads = active.reads, .cancelling = active.cancelling(), .cutoff = @import("prepare.zig").cutoff(th.store.entries.items).?, .source = active.source, .options = active.options, .retry_policy = active.policy, .retry_at = active.retry_at, .steering = th.store.steering.items };
+}
+
+/// Build the durable commit payload (state snapshot, fork prefix, execution log
+/// append, and encoded commit frame) without mutating live Thread state.
+pub fn buildPending(th: anytype, owner: Arena, scratch: *Arena, seq: *ids.IdSequence, base: storage.Position, state_in: storage.State, change_in: Change, fork: ?Fork, intent: ?storage.Commit) !Pending {
+    const a = scratch.allocator();
+    var state = state_in;
+    var change = change_in;
+    const store_ticket: ids.Ticket = .{ .id = try seq.take(ids.CallId) };
+    state.next_id = seq.next;
+    if (change.queue_compact) {
+        state.execution = activeSnapshot(th);
+    } else if (change.steer) |user| {
+        const pending = try a.alloc(storage.Entry, th.store.steering.items.len + 1);
+        @memcpy(pending[0..th.store.steering.items.len], th.store.steering.items);
+        pending[pending.len - 1] = user;
+        if (th.phase.preparingTurn()) |turn| {
+            state.summary = th.phase.summaryJob();
+            state.preparation = .{ .turn = turn, .steering = pending };
+        } else {
+            var execution = activeSnapshot(th);
+            execution.steering = pending;
+            state.execution = execution;
+        }
+    } else if (change.reads) |batch| {
+        var ex = activeSnapshot(th);
+        if (change.entries.len != 0) ex.cutoff = change.entries[change.entries.len - 1].id;
+        ex.reads = batch;
+        ex.cancelling = batch.cancelling;
+        state.execution = ex;
+    } else if (change.tool) |f| {
+        var ex = activeSnapshot(th);
+        if (change.entries.len != 0) ex.cutoff = change.entries[change.entries.len - 1].id;
+        ex.tool = f;
+        ex.cancelling = f.cancelling;
+        state.execution = ex;
+    } else if (change.next) |ticket| {
+        const prepare = @import("prepare.zig");
+        const cutoff = if (change.resuming) prepare.cutoff(th.store.entries.items).? else prepare.cutoff(change.entries) orelse prepare.cutoff(th.store.entries.items).?;
+        state.execution = .{
+            .preview_bytes = change.preview_bytes,
+            .ticket = ticket,
+            .turn = th.currentTurn() orelse change.entries[0].id,
+            .binding = th.caps.catalog.binding,
+            .cutoff = cutoff,
+            .config_revision = if (change.resuming) th.phase.active.config_revision else th.settings.config.revision,
+            .retry_policy = if (change.resuming) th.phase.active.policy else th.settings.retry_policy,
+            .options = if (change.resuming) th.phase.active.options else th.settings.model_options,
+            .source = if (change.resuming) th.phase.active.source else th.settings.source,
+            .retry_at = change.retry_at,
+            .model = if (change.resuming) th.phase.active.model else th.settings.model,
+            .steering = if (change.resuming) th.store.steering.items else &.{},
+        };
+    }
+
+    var log: ?storage.Append = null;
+    if (state.execution) |*ex| if (ex.tool) |*tool| if (tool.script != null) {
+        if (change.tool != null) {
+            log = try @import("../codemode/log.zig").append(a, tool, th.phase.active.tool, th.caps.catalog.binding.?, state.code_store);
+            change.tool = tool.*;
+        }
+        tool.script.?.directory = null;
+        tool.script.?.deliveries = &.{};
+    };
+    var saved = change;
+    saved.items = try a.dupe(msg.Message, change.items);
+    saved.notices = try a.dupe(Event, change.notices);
+    var candidate = try encode(a, base, state, store_ticket, if (fork) |f| f.tail else change.entries);
+    if (fork) |f| candidate.fork_prefix = f.prefix;
+    candidate.execution_log = log;
+    candidate.imports = change.imports;
+    candidate.attachments = change.attachments;
+    if (change.code_store) |bytes| if (state.code_store != null and !std.mem.eql(u8, bytes, th.store.code_store)) {
+        candidate.code_store = bytes;
+    };
+    if (candidate.history.len > storage.codec.max_history - th.store.history_bytes or
+        change.entries.len > storage.codec.max_rows - th.store.entries.items.len) return error.HistoryLimit;
+    return .{ .payload = owner, .scratch = scratch.*, .change = saved, .state = state, .commit = candidate, .stages = if (fork) |f| f.stages else &.{}, .intent = intent };
 }

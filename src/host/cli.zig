@@ -188,7 +188,7 @@ pub const Reporter = struct {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        const last = th.context.getLastOrNull() orelse return error.MissingAnswer;
+        const last = th.store.context.getLastOrNull() orelse return error.MissingAnswer;
         if (last != .assistant) return error.MissingAnswer;
         var reply: std.ArrayList(u8) = .empty;
         for (last.assistant.content) |part| if (part == .text) {

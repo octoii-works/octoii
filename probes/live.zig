@@ -36,7 +36,7 @@ const NativeRun = struct {
         const start = try th.step(.{ .prompt = .{ .timestamp = 1, .content = &.{.{ .text = .{ .text = "Use read on example.txt, then reply with only the exact code value." } }} } });
         try driver.drive(th, start, null);
         if (self.calls == 0 or self.updates == 0 or th.status() != .idle) return error.MissingStream;
-        const last = th.context.items[th.context.items.len - 1];
+        const last = th.store.context.items[th.store.context.items.len - 1];
         for (last.assistant.content) |part| {
             if (part == .text and std.mem.find(u8, part.text.text, "kestrel-921") != null) {
                 std.debug.print("PASS: native driver, {d} requests, {d} tools, {d} public text updates\n", .{ self.requests, self.calls, self.updates });
@@ -120,7 +120,7 @@ pub fn main(init: std.process.Init) !void {
             const guide = try th.step(.{ .prompt = .{ .timestamp = 62, .content = &.{.{ .text = .{ .text = "Use the handoff only. Do not open files." } }} } });
             if (guide[1].event.input_accepted.turn != receipt.turn) return error.WrongTurn;
             const end = try th.step(.{ .model_event = .{ .ticket = ticket, .timestamp = 63, .data = .{ .finished = response } } });
-            if (end[1].event.compaction_end != .completed or th.context.items.len != 2) return error.SummaryFailed;
+            if (end[1].event.compaction_end != .completed or th.store.context.items.len != 2) return error.SummaryFailed;
             std.debug.print("summary published, total tokens {?d}\n", .{if (response.usage) |u| u.total else null});
             break :blk end;
         } else try th.step(input);
@@ -188,7 +188,7 @@ pub fn main(init: std.process.Init) !void {
         }
         if (!finished) return error.MissingTurnEnd;
         if (code) {
-            if (reads != 1 or !std.mem.eql(u8, th.code_store, if (turn == 0) "{\"code\":\"kestrel-921\"}" else "{}")) return error.WrongStore;
+            if (reads != 1 or !std.mem.eql(u8, th.store.code_store, if (turn == 0) "{\"code\":\"kestrel-921\"}" else "{}")) return error.WrongStore;
         } else if (turn == 0 and chat) {
             if (!found or !matched or !wrote) return error.MissingTools;
             const bytes = try env.fs.readAll(io, a, "/project/result.txt", 1024);

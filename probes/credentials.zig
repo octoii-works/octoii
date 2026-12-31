@@ -128,7 +128,7 @@ pub fn exercise(init: std.process.Init, client: *std.http.Client, root: Text, op
     };
     if (mode == .anthropic_ok) {
         if (th.status() != .idle) return error.UnexpectedResult;
-        const last = th.context.getLastOrNull() orelse return error.MissingAnswer;
+        const last = th.store.context.getLastOrNull() orelse return error.MissingAnswer;
         if (last != .assistant or !std.mem.eql(u8, last.assistant.content[0].text.text, "anthropic ok")) return error.UnexpectedAnswer;
         return;
     }

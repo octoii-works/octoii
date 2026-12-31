@@ -64,7 +64,7 @@ pub const Binding = struct {
         try host.mutex.lock(host.io);
         defer host.mutex.unlock(host.io);
         if (client.workspace_root) |root| {
-            const env = self.thread.env orelse return error.BindingMismatch;
+            const env = self.thread.caps.env orelse return error.BindingMismatch;
             if (!std.mem.eql(u8, env.root orelse env.cwd, root)) return error.BindingMismatch;
         }
         try client.poll();
@@ -81,7 +81,7 @@ pub const Binding = struct {
         if (self.revision == host.revision) return;
         var offline: [16]Text = undefined;
         try self.thread.replaceBindings(client.definitions, client.offlineNamespaces(&offline));
-        const snapshot = try client.gpa.dupe(u8, self.thread.catalog.directory);
+        const snapshot = try client.gpa.dupe(u8, self.thread.caps.catalog.directory);
         client.gpa.free(self.directory);
         self.directory = snapshot;
         self.revision = host.revision;

@@ -102,7 +102,7 @@ test "native commits recover from both sides of the publication boundary" {
     defer th.deinit();
     try t.expectEqual(0, (try restore(&disk, &th)).len);
     try t.expectEqual(4, th.history().len);
-    try t.expectEqual(2, th.usage.input.?);
+    try t.expectEqual(2, th.store.usage.input.?);
     try t.expectEqual(1, (try prompt(&th, "a", "hello")).len);
     try t.expectEqual(.request_conflict, (try prompt(&th, "a", "changed"))[0].event.input_rejected.kind);
     const next = try ack(&disk, &th, (try prompt(&th, null, "continue"))[0].effect.commit);
@@ -121,9 +121,9 @@ test "steering survives restart, stale attempts and abandoned complete lines" {
         var th = try init();
         defer th.deinit();
         original = (try ack(&disk, &th, (try prompt(&th, "a", "first"))[0].effect.commit))[4].effect.model.ticket;
-        const p = th.position;
+        const p = th.store.position;
         queued = (try ack(&disk, &th, (try prompt(&th, "b", "extra"))[0].effect.commit))[1].event.input_accepted.entry;
-        try t.expectEqual(p.offset, th.position.offset);
+        try t.expectEqual(p.offset, th.store.position.offset);
         disk.interrupt = .after_history;
         try t.expectError(error.OutcomeUnknown, ack(&disk, &th, try answer(&th, original, "not published")));
     }
@@ -212,14 +212,14 @@ test "real 8 MiB split rolls a whole commit and recovers the first receipt" {
             const ticket = (try ack(&disk, &th, input))[4].effect.model.ticket;
             _ = try ack(&disk, &th, try answer(&th, ticket, "ok"));
         }
-        try t.expectEqual(2, th.position.segment);
+        try t.expectEqual(2, th.store.position.segment);
     }
     var th = try init();
     defer th.deinit();
     try t.expectEqual(0, (try restore(&disk, &th)).len);
     try t.expectEqual(28, th.history().len);
     try t.expectEqual(1, @backingInt((try prompt(&th, "first", text))[0].event.input_accepted.entry));
-    try t.expectEqual(2, th.position.segment);
+    try t.expectEqual(2, th.store.position.segment);
 
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -432,8 +432,8 @@ test "failed attempt usage survives a reload without replaying the failure" {
         .segments = &.{try std.mem.concat(a, u8, &.{ history, failed.history })},
     } } } });
     try t.expectEqual(0, output.len);
-    try t.expectEqual(15, fresh.usage.input.?);
-    try t.expectEqual(0, fresh.usage.output.?);
+    try t.expectEqual(15, fresh.store.usage.input.?);
+    try t.expectEqual(0, fresh.store.usage.output.?);
     try t.expectEqual(.failed, fresh.history()[3].data.turn_end.status);
 }
 
@@ -452,7 +452,7 @@ test "a definitive storage rejection cannot be acknowledged as the next prompt" 
     const extra = (try prompt(&th, "extra", "guide"))[0].effect.commit;
     _ = try th.step(.{ .commit_failed = .{ .ticket = extra.ticket, .kind = .unpublished, .retry = false } });
     try t.expectEqual(turn, th.currentTurn().?);
-    try t.expectEqual(0, th.steering.items.len);
+    try t.expectEqual(0, th.store.steering.items.len);
 }
 
 test "a persisted retry restores its deadline and frozen options before the next dispatch" {
@@ -492,14 +492,14 @@ test "a persisted retry restores its deadline and frozen options before the next
     const retried = (try fresh.step(.{ .committed = wake.receipt() }))[2].effect.model;
     try t.expectEqual(first.cutoff, retried.cutoff);
     try t.expectEqual(1024, retried.options.max_output_tokens.?);
-    try t.expectEqual(2, fresh.active.?.policy.max_retries);
-    try t.expectEqual(0.01, fresh.usage.provider_usd.?);
+    try t.expectEqual(2, fresh.phase.active.policy.max_retries);
+    try t.expectEqual(0.01, fresh.store.usage.provider_usd.?);
     const complete = try answer(&fresh, retried.ticket, "done");
     _ = try fresh.step(.{ .committed = complete.receipt() });
     const another = (try prompt(&fresh, null, "new"))[0].effect.commit;
     const next = (try fresh.step(.{ .committed = another.receipt() }))[4].effect.model;
     try t.expectEqual(12, next.options.max_output_tokens.?);
-    try t.expectEqual(0, fresh.active.?.policy.max_retries);
+    try t.expectEqual(0, fresh.phase.active.policy.max_retries);
     options.source = "provider-source-b";
     var wrong = try Thread.init(t.allocator, options);
     defer wrong.deinit();
@@ -530,32 +530,32 @@ test "summary marker is atomic, restart reads the suffix and fork owns local coo
     try t.expectEqual(1, interrupted.len);
     try t.expectEqual(.interrupted, interrupted[0].event.committed.entries[0].data.usage.status);
     try t.expectEqual(.idle, resumed.status());
-    try t.expectEqual(6, resumed.context.items.len);
+    try t.expectEqual(6, resumed.store.context.items.len);
     const manual = try ack(&disk, &resumed, (try resumed.step(.{ .compact = .{ .timestamp = 52, .keep_recent_tokens = 1 } }))[0].effect.commit);
     const req = manual[2].effect.model;
     try t.expect(req.ticket.id != launch[2].effect.model.ticket.id);
     const publish = try answer(&resumed, req.ticket, "  ## Progress\nBoth done.  ");
-    try t.expect(resumed.compaction == null);
+    try t.expect(resumed.store.compaction == null);
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     _ = try disk.commit(arena.allocator(), publish);
     const done = try load(&disk, &resumed, try uncertain(&resumed, publish));
     try t.expectEqual(.completed, done[1].event.compaction_end);
-    try t.expectEqual(8, resumed.usage.input.?);
-    try t.expectEqual(3, resumed.context.items.len);
+    try t.expectEqual(8, resumed.store.usage.input.?);
+    try t.expectEqual(3, resumed.store.context.items.len);
     var fresh = try init();
     defer fresh.deinit();
     const loaded = try disk.load(arena.allocator(), (try fresh.restore(52))[0].effect.load);
     try t.expect(loaded.result.snapshot.start.offset > 0);
     try t.expectEqual(0, (try fresh.step(.{ .loaded = loaded })).len);
-    try t.expectEqualStrings("<summary>\n## Progress\nBoth done.\n</summary>", fresh.context.items[0].user.content[0].text.text);
-    try t.expectEqualStrings("third", fresh.context.items[1].user.content[0].text.text);
+    try t.expectEqualStrings("<summary>\n## Progress\nBoth done.\n</summary>", fresh.store.context.items[0].user.content[0].text.text);
+    try t.expectEqualStrings("third", fresh.store.context.items[1].user.content[0].text.text);
     const old = try load(&disk, &fresh, (try prompt(&fresh, "first", "first"))[0].effect.load);
     try t.expectEqual(1, @backingInt(old[0].event.input_accepted.entry));
     const changed = try load(&disk, &fresh, (try prompt(&fresh, "first", "changed"))[0].effect.load);
     try t.expectEqual(.request_conflict, changed[0].event.input_rejected.kind);
     const child_id = ids.ThreadId.init(100, 7);
-    const opts = @import("../thread.zig").Options{ .id = child_id, .model = fresh.model, .durable = true };
+    const opts = @import("../thread.zig").Options{ .id = child_id, .model = fresh.settings.model, .durable = true };
     var child_disk = try Disk.open(io, tmp.dir, child_id);
     defer child_disk.deinit();
     var child = try Thread.init(t.allocator, opts);
@@ -565,22 +565,22 @@ test "summary marker is atomic, restart reads the suffix and fork owns local coo
     try t.expectEqual(3, child.history().len);
     try t.expect(child.history()[0].request_id == null);
     try t.expectEqual(0, child.history()[2].data.compaction.from.offset);
-    try t.expectEqual(null, child.usage.input);
+    try t.expectEqual(null, child.store.usage.input);
     var reopened = try Thread.init(t.allocator, opts);
     defer reopened.deinit();
     try t.expectEqual(0, (try restore(&child_disk, &reopened)).len);
     const next = try ack(&child_disk, &reopened, (try prompt(&reopened, "third", "new"))[0].effect.commit);
     try t.expectEqual(4, next[4].effect.model.items.len);
     try t.expectEqualStrings("new", next[4].effect.model.items[3].user.content[0].text.text);
-    try t.expectEqual(3, fresh.context.items.len);
+    try t.expectEqual(3, fresh.store.context.items.len);
     const again = try ack(&disk, &fresh, (try fresh.step(.{ .compact = .{ .timestamp = 60, .keep_recent_tokens = 0 } }))[0].effect.commit);
     const final = try answer(&fresh, again[2].effect.model.ticket, "New summary");
     _ = try ack(&disk, &fresh, final);
     var empty = try init();
     defer empty.deinit();
     _ = try restore(&disk, &empty);
-    try t.expectEqual(1, empty.context.items.len);
-    try t.expectEqualStrings("<summary>\nNew summary\n</summary>", empty.context.items[0].user.content[0].text.text);
+    try t.expectEqual(1, empty.store.context.items.len);
+    try t.expectEqualStrings("<summary>\nNew summary\n</summary>", empty.store.context.items[0].user.content[0].text.text);
     try t.expectError(error.NothingToCompact, empty.step(.{ .compact = .{ .timestamp = 61 } }));
 }
 
@@ -640,9 +640,9 @@ test "restart on both sides of publication resumes accepted work once and refres
             const cleanup = (try restore(&disk, &th))[0].effect.commit;
             const actions = try ack(&disk, &th, cleanup);
             try t.expectEqual(2, actions.len);
-            try t.expectEqual(published, th.compaction != null);
+            try t.expectEqual(published, th.store.compaction != null);
             try t.expectEqual(turn, th.currentTurn().?);
-            try t.expectEqual(guide, th.steering.items[0].id);
+            try t.expectEqual(guide, th.store.steering.items[0].id);
             try t.expectEqual(if (published) @as(usize, 0) else 1, actions[0].event.committed.entries.len);
             if (!published) try t.expectEqual(.interrupted, actions[0].event.committed.entries[0].data.usage.status);
             previous = actions[1].effect.discover.ticket;
@@ -688,7 +688,7 @@ test "turn summary backoff restores the committed deadline and frozen retry budg
     defer disk.deinit();
     var th = try init();
     defer th.deinit();
-    th.retry_policy = .{ .max_retries = 1, .base_delay_ms = 23 };
+    th.settings.retry_policy = .{ .max_retries = 1, .base_delay_ms = 23 };
     const first = (try ack(&disk, &th, (try prompt(&th, null, "old"))[0].effect.commit))[4].effect.model;
     _ = try ack(&disk, &th, try answer(&th, first.ticket, "done"));
     const next = (try ack(&disk, &th, (try prompt(&th, null, "current"))[0].effect.commit))[4].effect.model;
@@ -710,7 +710,7 @@ test "turn summary backoff restores the committed deadline and frozen retry budg
     const replay = try restore(&disk, &fresh);
     try t.expectEqual(1, replay.len);
     try t.expectEqual(timer, replay[0].effect.timer);
-    try t.expectEqualDeep(th.usage, fresh.usage);
+    try t.expectEqualDeep(th.store.usage, fresh.store.usage);
     try t.expectEqual(0, (try fresh.step(.{ .wake = .{ .ticket = timer.ticket, .timestamp = 83 } })).len);
     const wake = @import("../thread.zig").Input{ .wake = .{ .ticket = timer.ticket, .timestamp = 84 } };
     const pending = try fresh.step(wake);
@@ -766,7 +766,7 @@ test "input overflow rebuilds once across both summary and conversation restarts
     const failure = try ack(&disk, &again, try overflowReply(&again, conversation.ticket));
     try t.expectEqual(.failed, failure[failure.len - 1].event.turn_end.status);
     try t.expectEqual(.idle, again.status());
-    try t.expect(!again.control.overflow);
+    try t.expect(!again.settings.control.overflow);
 }
 
 test "a queued compact survives restart, drops an entire completed step and preserves the turn" {
@@ -816,7 +816,7 @@ test "a recovered summary chunk retries only its frozen step and publishes one c
         const req = (try ack(&disk, &th, (try prompt(&th, null, &body))[0].effect.commit))[4].effect.model;
         _ = try ack(&disk, &th, try answer(&th, req.ticket, "ok"));
     }
-    const opts = @import("../thread.zig").Options{ .id = id, .model = th.model, .durable = true, .context_window = 900, .keep_recent_tokens = 0 };
+    const opts = @import("../thread.zig").Options{ .id = id, .model = th.settings.model, .durable = true, .context_window = 900, .keep_recent_tokens = 0 };
     var fresh = try Thread.init(t.allocator, opts);
     defer fresh.deinit();
     _ = try restore(&disk, &fresh);
@@ -826,7 +826,7 @@ test "a recovered summary chunk retries only its frozen step and publishes one c
     try t.expectEqual(2, first.items.len);
     const part = try ack(&disk, &fresh, try answer(&fresh, first.ticket, "candidate 1"));
     const second = part[1].effect.model;
-    try t.expectEqual(null, fresh.compaction);
+    try t.expectEqual(null, fresh.store.compaction);
     var resumed = try Thread.init(t.allocator, opts);
     defer resumed.deinit();
     const replay = try ack(&disk, &resumed, (try restore(&disk, &resumed))[0].effect.commit);
@@ -851,7 +851,7 @@ test "a recovered summary chunk retries only its frozen step and publishes one c
     var done = try Thread.init(t.allocator, opts);
     defer done.deinit();
     _ = try restore(&disk, &done);
-    try t.expectEqual(3, done.context.items.len);
+    try t.expectEqual(3, done.store.context.items.len);
 }
 
 test "model preferences publish only on confirmation and survive a lost first receipt" {
@@ -868,8 +868,8 @@ test "model preferences publish only on confirmation and survive a lost first re
         .timestamp = 44,
     } }))[0].effect.commit;
     @memset(&name, 'x');
-    try t.expectEqualStrings("model", th.model.id);
-    try t.expectEqual(0, th.config.revision);
+    try t.expectEqualStrings("model", th.settings.model.id);
+    try t.expectEqual(0, th.settings.config.revision);
     try t.expectEqual(0, first.history.len);
     try t.expect(std.mem.find(u8, first.state, "\"config\":{\"revision\":\"1\",\"model\":\"example/selected\"}") != null);
     try t.expect(std.mem.find(u8, first.state, "resolved") == null);
@@ -878,22 +878,22 @@ test "model preferences publish only on confirmation and survive a lost first re
     const out = try load(&disk, &th, try uncertain(&th, first));
     try t.expectEqual(1, out.len);
     try t.expectEqual(0, out[0].event.committed.entries.len);
-    try t.expectEqual(1, th.config.revision);
-    try t.expectEqualStrings("selected", th.model.id);
+    try t.expectEqual(1, th.settings.config.revision);
+    try t.expectEqualStrings("selected", th.settings.model.id);
     var fresh = try init();
     defer fresh.deinit();
     try t.expectEqual(0, (try restore(&disk, &fresh)).len);
-    try t.expectEqualStrings("selected", fresh.config.model.?.id);
+    try t.expectEqualStrings("selected", fresh.settings.config.model.?.id);
     try t.expectEqual(0, fresh.history().len);
     const next = (try fresh.step(.{ .configure = .{
         .timestamp = 45,
         .inherit = true,
-        .binding = .{ .ref = fresh.model },
+        .binding = .{ .ref = fresh.settings.model },
     } }))[0].effect.commit;
     _ = try ack(&disk, &fresh, next);
-    try t.expectEqual(2, fresh.config.revision);
-    try t.expectEqual(null, fresh.config.model);
-    try t.expectEqual(0, fresh.position.offset);
+    try t.expectEqual(2, fresh.settings.config.revision);
+    try t.expectEqual(null, fresh.settings.config.model);
+    try t.expectEqual(0, fresh.store.position.offset);
 }
 
 test "overflow recovery checks the frozen summary source and uses new preferences only after the last chunk" {
@@ -1026,7 +1026,7 @@ test "automatic compaction restores the reduced first chunk under the summary bu
     var th = try Thread.init(t.allocator, opts);
     defer th.deinit();
     const retry = (try ack(&disk, &th, (try restore(&disk, &th))[0].effect.commit))[1].effect.model;
-    try t.expectEqual(first_id, th.summary.?.first_id.?);
+    try t.expectEqual(first_id, th.summaryJob().?.first_id.?);
     try t.expectEqual(try reduced.retry(), retry.ticket);
     try t.expectEqual(2, retry.items.len);
     const resumed_chunk = try ack(&disk, &th, try answer(&th, retry.ticket, "partial"));
@@ -1180,11 +1180,11 @@ test "large forks stage whole lines invisibly and verify the sealed prefix on pu
     @memset(text, 'a');
     const content = [_]@import("../message.zig").AssistantContent{.{ .text = .{ .text = text } }};
     for (0..10) |_| {
-        const turn = try parent.sequence.take(ids.EntryId);
-        try parent.entries.append(t.allocator, .{ .id = turn, .turn = turn, .timestamp = 90, .data = .{ .message = .{ .user = .{ .content = &.{.{ .text = .{ .text = "ask" } }} } } } });
-        try parent.entries.append(t.allocator, .{ .id = try parent.sequence.take(ids.EntryId), .turn = turn, .timestamp = 91, .data = .{ .message = .{ .assistant = .{ .content = &content, .stop_reason = .stop, .model = parent.model } } } });
+        const turn = try parent.store.sequence.take(ids.EntryId);
+        try parent.store.entries.append(t.allocator, .{ .id = turn, .turn = turn, .timestamp = 90, .data = .{ .message = .{ .user = .{ .content = &.{.{ .text = .{ .text = "ask" } }} } } } });
+        try parent.store.entries.append(t.allocator, .{ .id = try parent.store.sequence.take(ids.EntryId), .turn = turn, .timestamp = 91, .data = .{ .message = .{ .assistant = .{ .content = &content, .stop_reason = .stop, .model = parent.settings.model } } } });
     }
-    try parent.entries.append(t.allocator, .{ .id = try parent.sequence.take(ids.EntryId), .turn = null, .timestamp = 92, .data = .{ .compaction = .{ .from = .{}, .summary = "prior" } } });
+    try parent.store.entries.append(t.allocator, .{ .id = try parent.store.sequence.take(ids.EntryId), .turn = null, .timestamp = 92, .data = .{ .compaction = .{ .from = .{}, .summary = "prior" } } });
     var child = try init();
     defer child.deinit();
     const part = (try child.forkFrom(&parent, 100))[0].effect.commit;
@@ -1209,13 +1209,13 @@ test "large forks stage whole lines invisibly and verify the sealed prefix on pu
     try file.writePositionalAll(io, part.history[0..1], 0);
     const events = try load(&disk, &child, check);
     try t.expectEqual(21, events[0].event.committed.entries.len);
-    try t.expectEqual(2, child.compaction.?.segment);
+    try t.expectEqual(2, child.store.compaction.?.segment);
     var fresh = try init();
     defer fresh.deinit();
     try t.expectEqual(0, (try restore(&disk, &fresh)).len);
-    try t.expectEqual(child.history_bytes, fresh.history_bytes);
-    try t.expectEqual(21, fresh.context.items.len);
-    try t.expectEqualDeep(child.compaction, fresh.compaction);
+    try t.expectEqual(child.store.history_bytes, fresh.store.history_bytes);
+    try t.expectEqual(21, fresh.store.context.items.len);
+    try t.expectEqualDeep(child.store.compaction, fresh.store.compaction);
 }
 
 test "restart completes confirmed Store retirement and leaves unknown or locked data intact" {
@@ -1377,14 +1377,14 @@ test "configuration patches freeze the in-flight request and survive lost receip
     var th = try Thread.init(t.allocator, opts);
     defer th.deinit();
     const req = (try ack(&disk, &th, (try prompt(&th, null, "hello"))[0].effect.commit))[4].effect.model;
-    const pos = th.position;
+    const pos = th.store.position;
     try t.expectError(error.InvalidConfig, th.step(.{ .configure = .{ .timestamp = 45, .reasoning = .high, .reserve_tokens = 0 } }));
     try t.expectError(error.InvalidConfig, th.step(.{ .configure = .{ .timestamp = 45, .clear = &.{.reasoning}, .reasoning = .high } }));
-    try t.expectError(error.InvalidLimits, th.step(.{ .configure = .{ .timestamp = 45, .binding = .{ .ref = th.model, .context_window = 32000, .options = .{ .max_output_tokens = 32000 } } } }));
-    try t.expectEqual(pos, th.position);
+    try t.expectError(error.InvalidLimits, th.step(.{ .configure = .{ .timestamp = 45, .binding = .{ .ref = th.settings.model, .context_window = 32000, .options = .{ .max_output_tokens = 32000 } } } }));
+    try t.expectEqual(pos, th.store.position);
     const c = (try th.step(.{ .configure = .{ .timestamp = 46, .reasoning = .high, .reserve_tokens = 4000, .keep_recent_tokens = 0 } }))[0].effect.commit;
     try t.expectEqual(0, c.history.len);
-    try t.expectEqual(.low, th.model_options.reasoning.?);
+    try t.expectEqual(.low, th.settings.model_options.reasoning.?);
     const proposed = try s.codec.decodeState(a, c.state);
     try t.expectEqual(1, proposed.config.revision);
     try t.expectEqual(0, proposed.execution.?.config_revision);
@@ -1394,9 +1394,9 @@ test "configuration patches freeze the in-flight request and survive lost receip
     try t.expectError(error.OutcomeUnknown, ack(&disk, &th, c));
     const applied = try load(&disk, &th, try uncertain(&th, c));
     try t.expectEqual(0, applied[0].event.committed.entries.len);
-    try t.expectEqual(.high, th.model_options.reasoning.?);
-    try t.expectEqual(pos.offset, th.position.offset);
-    try t.expectEqual(pos.revision + 1, th.position.revision);
+    try t.expectEqual(.high, th.settings.model_options.reasoning.?);
+    try t.expectEqual(pos.offset, th.store.position.offset);
+    try t.expectEqual(pos.revision + 1, th.store.position.revision);
     var fresh = try Thread.init(t.allocator, opts);
     defer fresh.deinit();
     const recovery = (try load(&disk, &fresh, (try fresh.restoreWithNext(58, .{
@@ -1409,8 +1409,8 @@ test "configuration patches freeze the in-flight request and survive lost receip
     try t.expectEqual(.low, retry.options.reasoning.?);
     try t.expectEqual(777, retry.options.max_output_tokens.?);
     try t.expectEqual(0, retry.config_revision);
-    try t.expectEqual(4000, fresh.limits.reserve_tokens);
-    try t.expectEqual(0, fresh.limits.keep_recent_tokens);
+    try t.expectEqual(4000, fresh.settings.limits.reserve_tokens);
+    try t.expectEqual(0, fresh.settings.limits.keep_recent_tokens);
     _ = try ack(&disk, &fresh, try answer(&fresh, retry.ticket, "done"));
     const current = (try ack(&disk, &fresh, (try prompt(&fresh, null, "another"))[0].effect.commit))[4].effect.model;
     try t.expectEqual(.high, current.options.reasoning.?);
@@ -1419,10 +1419,10 @@ test "configuration patches freeze the in-flight request and survive lost receip
     _ = try ack(&disk, &fresh, try answer(&fresh, current.ticket, "done"));
     const clear = (try fresh.step(.{ .configure = .{ .timestamp = 98, .clear = &.{ .reasoning, .reserveTokens, .keepRecentTokens } } }))[0].effect.commit;
     _ = try ack(&disk, &fresh, clear);
-    try t.expectEqual(.low, fresh.model_options.reasoning.?);
-    try t.expectEqual(2000, fresh.limits.reserve_tokens);
-    try t.expect(fresh.config.empty());
-    try t.expectEqual(2, fresh.config.revision);
+    try t.expectEqual(.low, fresh.settings.model_options.reasoning.?);
+    try t.expectEqual(2000, fresh.settings.limits.reserve_tokens);
+    try t.expect(fresh.settings.config.empty());
+    try t.expectEqual(2, fresh.settings.config.revision);
 }
 
 test "unprocessed pages cross segments and compaction without reading unpublished bytes" {
@@ -1494,36 +1494,36 @@ test "a full segment survives a config-only commit and rolls the next two lines 
     }
 
     // Fill with a real user message, including its ID, JSON envelope and LF.
-    var seq = th.sequence;
+    var seq = th.store.sequence;
     const turn = try seq.take(ids.EntryId);
     const row: s.Entry = .{ .id = turn, .turn = turn, .timestamp = 42, .data = .{ .message = .{ .user = .{ .content = &.{.{ .text = .{ .text = "" } }} } } } };
-    const n = s.codec.max_segment - th.position.offset - try row.lineSize();
+    const n = s.codec.max_segment - th.store.position.offset - try row.lineSize();
     const req = try ack(&disk, &th, (try prompt(&th, null, bytes[0..@intCast(n)]))[0].effect.commit);
     const ticket = req[4].effect.model.ticket;
-    try t.expectEqual(s.codec.max_segment, th.position.offset);
-    try t.expectEqual(1, th.position.segment);
+    try t.expectEqual(s.codec.max_segment, th.store.position.offset);
+    try t.expectEqual(1, th.store.position.segment);
     const change = (try th.step(.{ .configure = .{ .timestamp = 43, .keep_recent_tokens = 1234 } }))[0].effect.commit;
     try t.expectEqual(0, change.history.len);
     _ = try ack(&disk, &th, change);
-    try t.expectEqual(1, th.position.segment);
-    try t.expectEqual(s.codec.max_segment, th.position.offset);
+    try t.expectEqual(1, th.store.position.segment);
+    try t.expectEqual(s.codec.max_segment, th.store.position.offset);
     try t.expectError(error.FileNotFound, disk.history.access(io, "000002.jsonl", .{}));
     const reply = try answer(&th, ticket, "last");
     try t.expectEqual(2, std.mem.countScalar(u8, reply.history, '\n'));
     const size = reply.history.len;
     _ = try ack(&disk, &th, reply);
-    try t.expectEqual(2, th.position.segment);
-    try t.expectEqual(size, th.position.offset);
+    try t.expectEqual(2, th.store.position.segment);
+    try t.expectEqual(size, th.store.position.offset);
     try t.expectEqual(s.codec.max_segment, (try disk.history.statFile(io, "000001.jsonl", .{})).size);
     try t.expectEqual(size, (try disk.history.statFile(io, "000002.jsonl", .{})).size);
 
     var fresh = try init();
     defer fresh.deinit();
     try t.expectEqual(0, (try restore(&disk, &fresh)).len);
-    try t.expectEqual(1234, fresh.limits.keep_recent_tokens);
-    try t.expectEqual(18, fresh.context.items.len);
-    try t.expectEqualStrings("last", fresh.context.items[17].assistant.content[0].text.text);
-    try t.expect(fresh.compaction == null);
+    try t.expectEqual(1234, fresh.settings.limits.keep_recent_tokens);
+    try t.expectEqual(18, fresh.store.context.items.len);
+    try t.expectEqualStrings("last", fresh.store.context.items[17].assistant.content[0].text.text);
+    try t.expect(fresh.store.compaction == null);
     const next = (try prompt(&fresh, null, "continue"))[0].effect.commit;
     try t.expectEqual(1, std.mem.countScalar(u8, next.history, '\n'));
     try t.expect(std.mem.find(u8, next.history, "system") == null);
@@ -1533,7 +1533,7 @@ test "a full segment survives a config-only commit and rolls the next two lines 
 }
 
 fn expectLastTen(th: *const Thread) !void {
-    const items = th.context.items;
+    const items = th.store.context.items;
     try t.expectEqual(20, items.len);
     try t.expectEqualStrings("<summary>\nTask and guidance checkpoint\n</summary>", items[0].user.content[0].text.text);
     for (91..100) |step| {
@@ -1578,9 +1578,9 @@ test "one hundred steps keep only the last ten and a summary on restart and fork
         if (step == 79) try t.expectEqualStrings("guide for step 80", next.items[next.items.len - 1].user.content[0].text.text);
     }
     _ = try ack(&disk, &th, try answer(&th, ticket, "step 100"));
-    try t.expectEqual(201, th.context.items.len);
+    try t.expectEqual(201, th.store.context.items.len);
     var keep: u32 = 0;
-    for (th.context.items[182..]) |item| keep += @intCast(try @import("../context.zig").tokens(item));
+    for (th.store.context.items[182..]) |item| keep += @intCast(try @import("../context.zig").tokens(item));
     const begin = (try th.step(.{ .compact = .{ .timestamp = 50, .keep_recent_tokens = keep } }))[0].effect.commit;
     const summary = (try ack(&disk, &th, begin))[2].effect.model;
     try t.expectEqual(182, summary.items.len);

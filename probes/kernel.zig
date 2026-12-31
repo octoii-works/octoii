@@ -294,7 +294,7 @@ fn driveDiscovery(th: *octoii.Thread, batch: []const octoii.Output) ![]const oct
     while (out.len != 0) {
         const last = out[out.len - 1];
         if (last != .effect or last.effect != .discover) break;
-        out = try th.step(.{ .discovered = try octoii.discover(th.env.?, std.testing.io, arena.allocator(), last.effect.discover, 3) });
+        out = try th.step(.{ .discovered = try octoii.discover(th.caps.env.?, std.testing.io, arena.allocator(), last.effect.discover, 3) });
     }
     return out;
 }
@@ -452,10 +452,10 @@ test "progress is provisional and cancellation pairs remaining calls without dis
     );
     const out = try driveDiscovery(&th, try sendCalls(&th, start[4].effect.model.ticket, &.{ write, write }));
     const first = out[out.len - 1].effect.tool;
-    const pos = th.position;
+    const pos = th.store.position;
     const progress: octoii.Input = .{ .tool_progress = .{ .ticket = first.ticket, .output = "working" } };
     try t.expectEqualStrings("working", (try th.step(progress))[0].event.tool_update.output);
-    try t.expectEqual(pos, th.position);
+    try t.expectEqual(pos, th.store.position);
     const result = try octoii.executeTool(env, t.io, a, first, 6);
     const stop = try th.step(.{ .cancel = .{ .turn = turn, .timestamp = 7 } });
     try t.expectEqual(first.ticket, stop[1].effect.cancel);
@@ -686,7 +686,7 @@ test "unreadable instructions reject before acceptance and a stale query cannot 
     var stale = try octoii.discover(e, t.io, a, out[out.len - 1].effect.discover, 4);
     stale.binding = "other";
     try t.expectEqual(0, (try th.step(.{ .discovered = stale })).len);
-    stale.binding = th.catalog.binding.?;
+    stale.binding = th.caps.catalog.binding.?;
     _ = try th.step(.{ .cancel = .{ .turn = th.currentTurn().?, .timestamp = 4 } });
     try t.expectEqual(0, (try th.step(.{ .discovered = stale })).len);
     try t.expectEqual(.idle, th.status());
@@ -818,7 +818,7 @@ test "execute hides external tools, dispatches concurrently and exposes only exp
     try t.expectEqualStrings("tools[\"my-api\"][\"issue.get\"]", r.content[0].text.text);
     try t.expectEqualStrings("[1,2]", r.content[1].text.text);
     try t.expectEqualStrings("<console_output>\nwinner 2\n</console_output>", r.content[2].text.text);
-    try t.expectEqualStrings("{\"both\":[1,2]}", th.code_store);
+    try t.expectEqualStrings("{\"both\":[1,2]}", th.store.code_store);
     const direct = try sendCalls(&th, next.ticket, &.{try callBlock(a, api.name, "{}")});
     const again = direct[direct.len - 1].effect.model;
     try t.expectEqual(.failed, again.items[4].tool_result.status);
@@ -826,7 +826,7 @@ test "execute hides external tools, dispatches concurrently and exposes only exp
     const failed = error_case[error_case.len - 1].effect.model.items[6].tool_result;
     try t.expectEqual(.failed, failed.status);
     try t.expectEqualStrings("preview", failed.content[0].text.text);
-    try t.expectEqualStrings("{\"both\":[1,2]}", th.code_store);
+    try t.expectEqualStrings("{\"both\":[1,2]}", th.store.code_store);
 }
 
 fn flushScript(th: *octoii.Thread, store: octoii.Store, a: std.mem.Allocator, initial: []const octoii.Output) ![]const octoii.Output {
@@ -885,14 +885,14 @@ test "disk restart after B replays B, retries A and verifies a lost atomic Store
         const result = (try th.step(childReply(try first.retry(), 1)))[0].effect.commit;
         const candidate = try th.step(.{ .committed = try store.commit(a, result) });
         const c = candidate[candidate.len - 1].effect.commit;
-        try t.expectEqualStrings("{}", th.code_store);
+        try t.expectEqualStrings("{}", th.store.code_store);
         try t.expectEqualStrings("{\"both\":[1,2]}", c.code_store.?);
         try t.expect(std.mem.find(u8, c.history, "winner 2") != null);
         disk.interrupt = .after_rename;
         try t.expectError(error.OutcomeUnknown, store.commit(a, c));
         const check = (try th.step(.{ .commit_failed = .{ .ticket = c.ticket, .kind = .unknown } }))[0].effect.load;
         const done = try th.step(.{ .loaded = try store.load(a, check) });
-        try t.expectEqualStrings("{\"both\":[1,2]}", th.code_store);
+        try t.expectEqualStrings("{\"both\":[1,2]}", th.store.code_store);
         const req = done[done.len - 1].effect.model;
         _ = try flushScript(&th, store, a, try sendCalls(&th, req.ticket, &.{.{ .text = .{ .text = "ok" } }}));
     }
@@ -902,7 +902,7 @@ test "disk restart after B replays B, retries A and verifies a lost atomic Store
     defer th.deinit();
     const store = octoii.Store.init(&disk);
     try t.expectEqual(0, (try recover(&th, store, a)).len);
-    try t.expectEqualStrings("{\"both\":[1,2]}", th.code_store);
+    try t.expectEqualStrings("{\"both\":[1,2]}", th.store.code_store);
     var child = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(56, 102), .model = opts.model, .code_mode = true });
     defer child.deinit();
     _ = try child.forkFrom(&th, 19);
@@ -910,8 +910,8 @@ test "disk restart after B replays B, retries A and verifies a lost atomic Store
     const out = try sendCalls(&child, req.ticket, &.{try scriptBlock(a, "const v=load('both'); store('both',undefined); return v")});
     const items = out[out.len - 1].effect.model.items;
     try t.expectEqualStrings("[1,2]", items[items.len - 1].tool_result.content[0].text.text);
-    try t.expectEqualStrings("{}", child.code_store);
-    try t.expectEqualStrings("{\"both\":[1,2]}", th.code_store);
+    try t.expectEqualStrings("{}", child.store.code_store);
+    try t.expectEqualStrings("{\"both\":[1,2]}", th.store.code_store);
 }
 
 test "an uncertain unsafe child becomes a catchable interruption and is never run twice" {
@@ -1012,7 +1012,7 @@ test "a sequential child is a barrier and a detached call is cancelled before th
     try t.expectEqual(second, out[out.len - 1].effect.cancel);
     out = try th.step(childReply(second, 8));
     try t.expectEqual(.failed, out[out.len - 1].effect.model.items[4].tool_result.status);
-    try t.expectEqualStrings("{}", th.code_store);
+    try t.expectEqualStrings("{}", th.store.code_store);
 }
 
 test "registration rejects collisions and reserved namespaces" {
@@ -1099,7 +1099,7 @@ test "script concurrency is capped at eight, preserves original slots and cancel
     try t.expectEqual(8, n);
     for (tickets) |ticket| out = try th.step(childReply(ticket, 1));
     try t.expectEqual(.cancelled, out[out.len - 1].event.turn_end.status);
-    try t.expectEqualStrings("{}", th.code_store);
+    try t.expectEqualStrings("{}", th.store.code_store);
 }
 
 test "live VM consumes each delivery once and directory updates only affect the next script" {
@@ -1120,7 +1120,7 @@ test "live VM consumes each delivery once and directory updates only affect the 
     ;
     var out = try sendCalls(&th, req.ticket, &.{try scriptBlock(a, src)});
     const first = out[out.len - 1].effect.tool;
-    const vm = th.vm.machine.?;
+    const vm = th.runtime.vm.machine.?;
     try t.expectEqual(0, vm.consumed);
     var extra = api;
     extra.name = "my-api.another";
@@ -1129,10 +1129,10 @@ test "live VM consumes each delivery once and directory updates only affect the 
     const n = th.history().len;
     out = try th.step(childReply(first.ticket, 4));
     const second = out[out.len - 1].effect.tool;
-    try t.expect(th.vm.machine.? == vm);
+    try t.expect(th.runtime.vm.machine.? == vm);
     try t.expectEqual(1, vm.consumed);
     out = try th.step(childReply(second.ticket, 5));
-    try t.expect(th.vm.machine == null);
+    try t.expect(th.runtime.vm.machine == null);
     const next = out[out.len - 1].effect.model;
     try t.expectEqualStrings("[4,5,1]", next.items[2].tool_result.content[0].text.text);
     try t.expectEqual(n + 1, th.history().len);
@@ -1249,7 +1249,7 @@ test "inline image blocks and data URLs share a content reference and preserve o
     const bad = out[out.len - 1].effect.model.items[4].tool_result;
     try t.expectEqual(.failed, bad.status);
     try t.expectEqualStrings("before", bad.content[0].text.text);
-    try t.expectEqualStrings("{}", th.code_store);
+    try t.expectEqualStrings("{}", th.store.code_store);
 }
 
 test "disk publishes full text and images before state and retires the superseded store after verification" {
@@ -1271,7 +1271,7 @@ test "disk publishes full text and images before state and retires the supersede
     const before = try flushScript(&th, store, a, try sendCalls(&th, req.ticket, &.{try scriptBlock(a, "store('a',1);return 1")}));
     const next = before[before.len - 1].effect.model;
     var hash: [32]u8 = undefined;
-    std.crypto.hash.Blake3.hash(th.code_store, &hash, .{});
+    std.crypto.hash.Blake3.hash(th.store.code_store, &hash, .{});
     const filename = std.fmt.bytesToHex(hash, .lower);
     const begin = try sendCalls(&th, next.ticket, &.{try scriptBlock(a, "store('a',2); image('data:image/png;base64," ++ tiny_png ++ "'); text('head'+'x'.repeat(80000)+'tail')")});
     const parent = try th.step(.{ .committed = try store.commit(a, begin[0].effect.commit) });
@@ -1279,11 +1279,11 @@ test "disk publishes full text and images before state and retires the supersede
     try t.expectEqual(2, c.attachments.len);
     disk.interrupt = .after_rename;
     try t.expectError(error.OutcomeUnknown, store.commit(a, c));
-    try t.expectEqualStrings("{\"a\":1}", th.code_store);
+    try t.expectEqualStrings("{\"a\":1}", th.store.code_store);
     _ = try disk.dir.statFile(t.io, &filename, .{});
     const query = (try th.step(.{ .commit_failed = .{ .ticket = c.ticket, .kind = .unknown } }))[0].effect.load;
     const done = try th.step(.{ .loaded = try store.load(a, query) });
-    try t.expectEqualStrings("{\"a\":2}", th.code_store);
+    try t.expectEqualStrings("{\"a\":2}", th.store.code_store);
     try t.expectError(error.FileNotFound, disk.dir.statFile(t.io, &filename, .{}));
     const result = done[done.len - 1].effect.model.items[4].tool_result;
     const path = result.details.?.object.get("fullOutputPath").?.string;
@@ -1347,21 +1347,22 @@ test "parallel reads checkpoint completed siblings with steering and retry only 
         var th = try octoii.Thread.init(t.allocator, opts);
         defer th.deinit();
         const req = (try publish(&th, store, a, try driveDiscovery(&th, try th.step(start_input))))[4].effect.model;
-        const out = try sendCalls(&th, req.ticket, &.{
+        const out = try publish(&th, store, a, try sendCalls(&th, req.ticket, &.{
             try callBlock(a, "read",
                 \\{"path":"file"}
             ),
             try callBlock(a, "glob",
                 \\{"pattern":"*"}
             ),
-        });
+        }));
         first = out[out.len - 3].effect.tool.ticket;
         const b = out[out.len - 1].effect.tool;
         second = b.ticket;
         const reply = octoii.Input{ .tool_result = try octoii.executeTool(env, t.io, a, b, 4) };
-        try t.expectEqual(second, (try th.step(reply))[0].event.tool_end.ticket);
+        const done_b = try publish(&th, store, a, try th.step(reply));
+        try t.expectEqual(second, done_b[0].event.tool_end.ticket);
         try t.expectEqual(0, (try th.step(reply)).len);
-        try t.expectEqual(1, fixture.position.?.revision);
+        try t.expectEqual(3, fixture.position.?.revision);
         const checkpoint = (try th.step(.{ .prompt = .{ .timestamp = 5, .content = &.{.{ .text = .{ .text = "next" } }} } }))[0].effect.commit;
         _ = try store.commit(a, checkpoint);
         const state = try octoii.decodeState(a, checkpoint.state);
@@ -1379,9 +1380,8 @@ test "parallel reads checkpoint completed siblings with steering and retry only 
         try t.expectEqual(try first.retry(), item.effect.tool.ticket);
     };
     try t.expectEqual(1, count);
-    const call = replay[replay.len - 1].effect.tool;
+    const read = try octoii.executeTool(env, t.io, a, replay[replay.len - 1].effect.tool, 10);
     try t.expectEqual(0, (try restored.step(childReply(first, 1))).len);
-    const read = try octoii.executeTool(env, t.io, a, call, 10);
     const next = try publish(&restored, store, a, try driveDiscovery(&restored, try restored.step(.{ .tool_result = read })));
     const items = next[next.len - 1].effect.model.items;
     try t.expectEqual(5, items.len);
@@ -1407,7 +1407,7 @@ test "top-level parallel window refills, rejects late work and publishes in decl
         \\{"pattern":"example"}
     );
     const calls: [32]octoii.AssistantContent = @splat(block);
-    var out = try sendCalls(&th, req.ticket, &calls);
+    var out = try publish(&th, store, a, try sendCalls(&th, req.ticket, &calls));
     var tickets: [32]octoii.Ticket = undefined;
     var issued: usize = 0;
     for (0..32) |n| {
@@ -1418,14 +1418,14 @@ test "top-level parallel window refills, rejects late work and publishes in decl
         try t.expectEqual(@min(8 + n, 32), issued);
         const ticket = tickets[if (n < 25) 7 + n else 31 - n];
         try t.expectEqual(1, (try th.step(.{ .tool_progress = .{ .ticket = ticket, .output = "working" } })).len);
-        out = try th.step(childReply(ticket, 5));
+        out = try publish(&th, store, a, try th.step(childReply(ticket, 5)));
     }
-    const next = try publish(&th, store, a, out);
+    const next = out;
     const model = next[next.len - 1].effect.model;
     for (model.items[2..], tickets) |item, ticket| try t.expectEqual(ticket.id, item.tool_result.call_id);
     try t.expectEqual(0, (try th.step(childReply(tickets[0], 3))).len);
     _ = try publish(&th, store, a, try sendCalls(&th, model.ticket, &.{.{ .text = .{ .text = "done" } }}));
-    try t.expectEqual(3, fixture.position.?.revision);
+    try t.expectEqual(35, fixture.position.?.revision);
 }
 
 test "native reads overlap, deliver a later completion first and join on cancellation" {
@@ -1496,14 +1496,14 @@ test "native reads overlap, deliver a later completion first and join on cancell
         var fixture: FixtureStore = .{ .owner = a };
         const store = octoii.Store.init(&fixture);
         const req = (try publish(&th, store, a, try driveDiscovery(&th, try th.step(start_input))))[4].effect.model;
-        const out = try sendCalls(&th, req.ticket, &.{
+        const out = try publish(&th, store, a, try sendCalls(&th, req.ticket, &.{
             try callBlock(a, "read",
                 \\{"path":"a"}
             ),
             try callBlock(a, "read",
                 \\{"path":"b"}
             ),
-        });
+        }));
         host.second = out[out.len - 1].effect.tool.ticket.id;
         var driver: octoii.NativeDriver = .{
             .gpa = t.allocator,
@@ -1517,7 +1517,7 @@ test "native reads overlap, deliver a later completion first and join on cancell
             try t.expectError(error.TurnCancelled, driver.drive(&th, out, null));
         } else {
             try driver.drive(&th, out, null);
-            try t.expectEqual(3, fixture.position.?.revision);
+            try t.expectEqual(7, fixture.position.?.revision);
         }
         try t.expect(host.both.isSet());
         try t.expectEqual(2, host.ends);
@@ -1573,8 +1573,8 @@ test "parallel hooks restore both phases and cancellation revokes unstarted call
         revoked += 1;
     };
     try t.expectEqual(1, revoked);
-    try t.expectEqual(.cancelled, th.context.items[2].tool_result.status);
-    try t.expectEqualStrings("patched", th.context.items[3].tool_result.content[0].text.text);
+    try t.expectEqual(.cancelled, th.store.context.items[2].tool_result.status);
+    try t.expectEqualStrings("patched", th.store.context.items[3].tool_result.content[0].text.text);
     try t.expectEqual(0, (try th.step(patch)).len);
 }
 
@@ -1595,7 +1595,7 @@ test "restart after cancellation closes active and queued safe reads without red
         const calls: [12]octoii.AssistantContent = @splat(try callBlock(a, "read",
             \\{"path":"file"}
         ));
-        const out = try sendCalls(&th, req.ticket, &calls);
+        const out = try publish(&th, store, a, try sendCalls(&th, req.ticket, &calls));
         const stale = out[out.len - 1].effect.tool.ticket;
         const cancel: octoii.Input = .{ .cancel = .{ .turn = th.currentTurn().?, .timestamp = 3 } };
         const intent = try th.step(cancel);
@@ -1611,8 +1611,8 @@ test "restart after cancellation closes active and queued safe reads without red
     const final = try publish(&th, store, a, try recover(&th, store, a));
     for (final) |item| try t.expect(item == .event);
     try t.expectEqual(.cancelled, final[final.len - 1].event.turn_end.status);
-    try t.expectEqual(14, th.context.items.len);
-    for (th.context.items[2..]) |item| try t.expectEqual(.cancelled, item.tool_result.status);
+    try t.expectEqual(14, th.store.context.items.len);
+    for (th.store.context.items[2..]) |item| try t.expectEqual(.cancelled, item.tool_result.status);
 }
 
 const ChunkSource = struct {
@@ -1719,7 +1719,7 @@ test "restart retires a new execution log when the script was never published" {
     const retry = try recover(&th, octoii.Store.init(&disk), a);
     try t.expect(retry[0].effect == .commit);
     try t.expectError(error.FileNotFound, disk.dir.statFile(t.io, filename, .{}));
-    try t.expectEqualStrings("{}", th.code_store);
+    try t.expectEqualStrings("{}", th.store.code_store);
 }
 
 test "native hooks repair arguments and transform or withhold a recovered read" {
@@ -1812,75 +1812,6 @@ test "native hooks repair arguments and transform or withhold a recovered read" 
     };
 }
 
-test "environment replacement validates before swapping and publishes only the next declaration" {
-    const t = std.testing;
-    var owner = std.heap.ArenaAllocator.init(t.allocator);
-    defer owner.deinit();
-    const a = owner.allocator();
-    var fixture: FixtureStore = .{ .owner = a };
-    var driver: octoii.NativeDriver = .{ .io = t.io, .gpa = t.allocator, .store = octoii.Store.init(&fixture) };
-    var left: octoii.MemoryFS = .{ .gpa = t.allocator };
-    defer left.deinit();
-    var right: octoii.MemoryFS = .{ .gpa = t.allocator };
-    defer right.deinit();
-    const original: octoii.ExecutionEnv = .{ .fs = left.interface("left"), .cwd = "/left" };
-    var next: octoii.ExecutionEnv = .{ .fs = right.interface("right"), .cwd = "/right" };
-    try original.fs.write.?(original.fs.context, t.io, "/left/AGENTS.md", "Left guidance");
-    try next.fs.write.?(next.fs.context, t.io, "/right/AGENTS.md", "Right guidance");
-    next.fs.write = null;
-    const options = octoii.ThreadOptions{ .id = octoii.ThreadId.init(1, 37), .model = try octoii.ModelRef.parse("demo/test"), .env = original, .durable = true, .code_mode = true, .disabled_tools = &.{"grep"} };
-    var th = try octoii.Thread.init(t.allocator, options);
-    defer th.deinit();
-    const initial = try th.step(start_input);
-    try t.expectEqual(.running, th.status());
-    try t.expectError(error.Busy, th.replaceEnv(next));
-    const first = (try publish(&th, driver.store, a, try driveDiscovery(&th, initial)))[4].effect.model;
-    try t.expect(std.mem.find(u8, first.instructions, "Left guidance") != null);
-    try t.expectError(error.Busy, th.replaceEnv(next));
-    _ = try publish(&th, driver.store, a, try sendCalls(&th, first.ticket, &.{.{ .text = .{ .text = "ok" } }}));
-    const pos = th.position;
-    var missing = next;
-    missing.cwd = "/missing";
-    try t.expectError(error.FileNotFound, driver.replaceEnv(&th, missing));
-    try t.expectEqualStrings("/left", th.env.?.cwd);
-    const old = (try th.replaceEnv(next))[0].effect.discover;
-    const binding = try a.dupe(u8, old.binding);
-    try t.expectError(error.Busy, th.step(start_input));
-    th.cancelEnvChange(old.ticket);
-    const current = (try th.replaceEnv(next))[0].effect.discover;
-    const late = try th.step(.{ .discovered = .{ .ticket = old.ticket, .binding = binding, .timestamp = 5, .result = .failed } });
-    try t.expectEqual(0, late.len);
-    try t.expectError(error.DiscoveryFailed, th.step(.{ .discovered = .{ .ticket = current.ticket, .binding = current.binding, .timestamp = 5, .result = .failed } }));
-    try t.expectEqualStrings("/left", th.env.?.cwd);
-    try driver.replaceEnv(&th, next);
-    try t.expectEqual(pos, th.position);
-    try t.expectEqual(0, th.config.revision);
-    try t.expect(th.catalog.find("write") == null and th.catalog.find("grep") == null);
-    try t.expect(std.mem.find(u8, th.catalog.directory, "\"write\"") == null);
-    const start = try publish(&th, driver.store, a, try th.step(start_input));
-    const second = start[start.len - 1].effect.model;
-    try t.expect(std.mem.find(u8, second.instructions, "Right guidance") != null);
-    try t.expect(std.mem.find(u8, second.instructions, "Left guidance") == null);
-    const delta = th.history()[th.history().len - 1].data.message.system;
-    try t.expectEqual(2, delta.tools_removed.len);
-    try t.expectEqual(0, delta.tools_added.len);
-    _ = try publish(&th, driver.store, a, try sendCalls(&th, second.ticket, &.{.{ .text = .{ .text = "ok" } }}));
-    try driver.replaceEnv(&th, null);
-    const third = (try publish(&th, driver.store, a, try th.step(start_input)))[4].effect.model;
-    try t.expectEqual(1, third.tools.len);
-    try t.expectEqualStrings("execute", third.tools[0].name);
-    try t.expect(std.mem.find(u8, third.instructions, "Right guidance") == null);
-    _ = try publish(&th, driver.store, a, try sendCalls(&th, third.ticket, &.{.{ .text = .{ .text = "ok" } }}));
-    for (th.history()) |row| if (row.data == .message) {
-        _ = try row.data.message.encode(a);
-    };
-    var restored = try octoii.Thread.init(t.allocator, options);
-    defer restored.deinit();
-    _ = try recover(&restored, driver.store, a);
-    _ = try publish(&restored, driver.store, a, try driveDiscovery(&restored, try restored.step(start_input)));
-    try t.expectEqual(4, restored.history()[restored.history().len - 1].data.message.system.tools_added.len);
-}
-
 test "blocked shell progress does not delay capture or affect the exit status" {
     if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
     const t = std.testing;
@@ -1960,7 +1891,7 @@ test "a failed script transcript preserves the preview, images and Store without
         const result = done[done.len - 1].effect.model.items[2].tool_result;
         try t.expectEqual(.completed, result.status);
         try t.expectEqualStrings("output_unavailable", result.diagnostics[0].code.?);
-        try t.expectEqualStrings("{\"count\":1}", th.code_store);
+        try t.expectEqualStrings("{\"count\":1}", th.store.code_store);
         try t.expect(!result.details.?.object.contains("fullOutputPath"));
         try t.expect(std.mem.startsWith(u8, result.content[1].text.text, "HEAD"));
         try t.expect(std.mem.find(u8, result.content[2].text.text, "Could not save") != null);
@@ -2106,7 +2037,7 @@ test "native driver delivers live text on the foreground and never admits a conf
         try t.expectEqual(@as(usize, if (conflict) 65 else 66), host.deltas);
         try t.expectEqual(@intFromBool(!conflict), host.ends);
         try t.expectEqual(.idle, th.status());
-        try t.expectEqual(@as(usize, if (conflict) 1 else 2), th.context.items.len);
+        try t.expectEqual(@as(usize, if (conflict) 1 else 2), th.store.context.items.len);
     }
 }
 
@@ -2195,7 +2126,7 @@ test "native controls revoke a waiting write hook only after configuration publi
     try t.expect(host.cancelled);
     try t.expectEqual(0, host.writes);
     try t.expectEqual(.idle, th.status());
-    try t.expectError(error.FileNotFound, th.env.?.fs.readAll(t.io, a, "/file", 100));
+    try t.expectError(error.FileNotFound, th.caps.env.?.fs.readAll(t.io, a, "/file", 100));
 }
 
 test "offline namespaces park only undispatched calls and restore the frozen contract" {
@@ -2624,13 +2555,13 @@ test "HTTP, host transport and a typed provider share admission and billing" {
         try t.expectEqualStrings("invalid_arguments", items[2].tool_result.diagnostics[0].code.?);
         try t.expectEqual(.completed, items[3].tool_result.status);
         for (items[1].assistant.content, items[2..]) |call, result| try t.expectEqual(call.tool_call.id, result.tool_result.call_id);
-        try t.expectEqual(30, th.usage.input.?);
-        try t.expectEqual(10, th.usage.output.?);
-        try t.expectEqual(6, th.usage.cache_read.?);
-        try t.expectEqual(4, th.usage.cache_write.?);
-        try t.expectEqual(3, th.usage.reasoning.?);
-        try t.expectEqual(50, th.usage.total.?);
-        try t.expectEqual(0.25, th.usage.provider_usd.?);
+        try t.expectEqual(30, th.store.usage.input.?);
+        try t.expectEqual(10, th.store.usage.output.?);
+        try t.expectEqual(6, th.store.usage.cache_read.?);
+        try t.expectEqual(4, th.store.usage.cache_write.?);
+        try t.expectEqual(3, th.store.usage.reasoning.?);
+        try t.expectEqual(50, th.store.usage.total.?);
+        try t.expectEqual(0.25, th.store.usage.provider_usd.?);
     }
 }
 
@@ -2709,12 +2640,12 @@ test "published execute result and Store recover before model dispatch without o
     var fresh = try octoii.Thread.init(t.allocator, opts);
     defer fresh.deinit();
     const pending = try recover(&fresh, store, a);
-    try t.expect(fresh.vm.machine == null);
+    try t.expect(fresh.runtime.vm.machine == null);
     const c = pending[0].effect.commit;
     try t.expect(c.code_store == null and c.execution_log == null);
     const out = try fresh.step(.{ .committed = try store.commit(a, c) });
-    try t.expect(fresh.vm.machine == null);
-    try t.expectEqualStrings("{\"count\":1}", fresh.code_store);
+    try t.expect(fresh.runtime.vm.machine == null);
+    try t.expectEqualStrings("{\"count\":1}", fresh.store.code_store);
     const items = out[out.len - 1].effect.model.items;
     try t.expectEqual(3, items.len);
     try t.expectEqualStrings("1", items[2].tool_result.content[0].text.text);
@@ -2843,12 +2774,12 @@ test "known output capacity rejects excess SDK requests before a model effect" {
     opts.model_options.max_output_tokens = 1024;
     var th = try octoii.Thread.init(t.allocator, opts);
     defer th.deinit();
-    const initial = th.position;
+    const initial = th.store.position;
     try t.expectError(error.InvalidLimits, th.step(.{ .configure = .{
         .timestamp = 1,
         .binding = .{ .ref = try octoii.ModelRef.parse("demo/other"), .context_window = 64000, .max_output_tokens = 512, .options = opts.model_options },
     } }));
-    try t.expectEqual(initial, th.position);
+    try t.expectEqual(initial, th.store.position);
     try t.expectEqual(.idle, th.status());
     const req = (try th.step(start_input))[4].effect.model;
     try t.expectEqualStrings("one", req.model.id);
@@ -3070,7 +3001,7 @@ test "a single script survives interruptions before and after publication withou
             const model = ready[ready.len - 1].effect.model;
             try t.expectEqual(3, model.items.len);
             try t.expectEqualStrings("73", model.items[2].tool_result.content[0].text.text);
-            try t.expectEqualStrings("{\"value\":73}", th.code_store);
+            try t.expectEqualStrings("{\"value\":73}", th.store.code_store);
             const history = try disk.history.readFileAlloc(t.io, "000001.jsonl", a, .limited(65536));
             try t.expectEqual(1, std.mem.count(u8, history, "\"role\":\"tool_result\""));
             continue;
@@ -3113,7 +3044,7 @@ test "an idle fork discovers its own read-only project while the parent refreshe
     other.fs.write = null;
     var parent = try octoii.Thread.init(t.allocator, .{ .id = .init(81, 1), .model = try octoii.ModelRef.parse("demo/one"), .env = project, .durable = true });
     defer parent.deinit();
-    var child = try octoii.Thread.init(t.allocator, .{ .id = .init(81, 2), .model = parent.model, .env = other, .durable = true });
+    var child = try octoii.Thread.init(t.allocator, .{ .id = .init(81, 2), .model = parent.settings.model, .env = other, .durable = true });
     defer child.deinit();
     var source = try octoii.DiskStore.open(t.io, tmp.dir, parent.id);
     defer source.deinit();
@@ -3123,17 +3054,14 @@ test "an idle fork discovers its own read-only project while the parent refreshe
     const rhs = octoii.Store.init(&dest);
     const start = try publish(&parent, lhs, a, try driveDiscovery(&parent, try parent.step(start_input)));
     const req = start[start.len - 1].effect.model;
-    const binding = try a.dupe(u8, parent.catalog.binding.?);
+    const binding = try a.dupe(u8, parent.caps.catalog.binding.?);
     _ = try publish(&parent, lhs, a, try sendCalls(&parent, req.ticket, &.{.{ .text = .{ .text = "shared answer" } }}));
     _ = try publish(&child, rhs, a, try child.forkFrom(&parent, 8));
-    const parent_query = (try parent.replaceEnv(project))[0].effect.discover;
     const child_query = (try child.step(start_input))[0].effect.discover;
     var worker = try t.io.concurrent(octoii.discover, .{ other, t.io, worker_arena.allocator(), child_query, 9 });
     defer _ = worker.cancel(t.io) catch {};
-    const parent_reply = try octoii.discover(project, t.io, a, parent_query, 10);
     const child_reply = try worker.await(t.io);
     const c = try publish(&child, rhs, a, try child.step(.{ .discovered = child_reply }));
-    _ = try parent.step(.{ .discovered = parent_reply });
     const p = try publish(&parent, lhs, a, try parent.step(start_input));
     for ([_]octoii.ModelRequest{ p[p.len - 1].effect.model, c[c.len - 1].effect.model }, 0..) |model, i| {
         try t.expectEqualStrings("shared answer", model.items[1].assistant.content[0].text.text);
@@ -3145,8 +3073,8 @@ test "an idle fork discovers its own read-only project while the parent refreshe
         };
         try t.expectEqual(i == 0, writable);
     }
-    try t.expectEqualStrings(binding, parent.catalog.binding.?);
-    try t.expect(!std.mem.eql(u8, binding, child.catalog.binding.?));
+    try t.expectEqualStrings(binding, parent.caps.catalog.binding.?);
+    try t.expect(!std.mem.eql(u8, binding, child.caps.catalog.binding.?));
     try t.expectEqual(1, right.files.count());
     try t.expectEqualStrings("not shared", left.files.get("/original/local").?);
 }
@@ -3897,12 +3825,13 @@ test "SDK step and native driver consume empty, event-only, action-only and inte
 
             const labels = consumption.items[batch_start..];
             if (events == 0 and effects == 0) saw_empty += 1 else if (events > 0 and effects == 0) saw_events_only += 1 else if (events == 0 and effects > 0) saw_actions_only += 1 else if (transitions >= 2) saw_interleaved += 1;
-            if (labels.len == 5 and
+            if (labels.len == 6 and
                 std.mem.eql(u8, labels[0], "event:message_end") and
-                std.mem.eql(u8, labels[1], "event:tool_start") and
-                std.mem.eql(u8, labels[2], "effect:tool") and
-                std.mem.eql(u8, labels[3], "event:tool_start") and
-                std.mem.eql(u8, labels[4], "effect:tool")) saw_parallel_shape = true;
+                std.mem.eql(u8, labels[1], "event:committed") and
+                std.mem.eql(u8, labels[2], "event:tool_start") and
+                std.mem.eql(u8, labels[3], "effect:tool") and
+                std.mem.eql(u8, labels[4], "event:tool_start") and
+                std.mem.eql(u8, labels[5], "effect:tool")) saw_parallel_shape = true;
             if (labels.len == 3 and
                 std.mem.eql(u8, labels[0], "event:committed") and
                 std.mem.eql(u8, labels[1], "effect:cancel") and
@@ -3952,7 +3881,6 @@ test "SDK step and native driver consume empty, event-only, action-only and inte
                 const self: *@This() = @ptrCast(@alignCast(ctx));
                 try t.expectError(error.Busy, self.driver.drive(self.thread, &.{}, null));
                 try t.expectError(error.Busy, self.driver.configure(self.thread, .{ .timestamp = 1, .reserve_tokens = 128 }));
-                try t.expectError(error.Busy, self.driver.replaceEnv(self.thread, null));
                 try self.events.append(self.alloc, std.meta.activeTag(ev));
                 switch (ev) {
                     .message_update => |u| try self.deltas.append(self.alloc, try self.alloc.dupe(u8, u.delta.text)),

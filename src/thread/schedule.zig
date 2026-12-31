@@ -26,7 +26,7 @@ pub fn estimate(th: anytype, system: ctx.System, items: []const msg.Message, mea
     if (measured_after) |n| {
         if (n > 0 and n <= items.len and items[n - 1] == .assistant) {
             const last = items[n - 1].assistant;
-            if (std.mem.eql(u8, last.model.provider, th.model.provider) and std.mem.eql(u8, last.model.id, th.model.id)) {
+            if (std.mem.eql(u8, last.model.provider, th.settings.model.provider) and std.mem.eql(u8, last.model.id, th.settings.model.id)) {
                 if (ctx.measured(last.usage orelse .{})) |value| {
                     sum = value;
                     start = n;
@@ -35,7 +35,7 @@ pub fn estimate(th: anytype, system: ctx.System, items: []const msg.Message, mea
         }
     }
     if (start == 0) {
-        const base: msg.Message = .{ .system = .{ .content = system.rendered orelse th.instructions, .tools_added = th.available().definitions } };
+        const base: msg.Message = .{ .system = .{ .content = system.rendered orelse th.settings.instructions, .tools_added = th.available().definitions } };
         sum = try ctx.tokens(base);
     }
     for (items[start..]) |item| sum +|= try ctx.tokens(item);
@@ -47,7 +47,7 @@ fn recentMeasurement(th: anytype, change: Change) ?usize {
     var i = change.items.len;
     while (i > 0) {
         i -= 1;
-        if (change.items[i] == .assistant) return th.context.items.len + i + 1;
+        if (change.items[i] == .assistant) return th.store.context.items.len + i + 1;
     }
     return th.measuredAfter();
 }
@@ -68,9 +68,9 @@ fn projectTools(a: Allocator, items: []const msg.Message, cap: u32) ![]const msg
 
 // The cap belongs to the frozen request, even if configuration changed during backoff.
 pub fn replay(th: anytype, change: *Change) !void {
-    const cap = th.active.?.preview_bytes orelse return;
+    const cap = th.phase.active.preview_bytes orelse return;
     change.preview_bytes = cap;
-    if (change.retry_at == null) change.request_items = try projectTools(th.request_arena.allocator(), th.context.items, cap);
+    if (change.retry_at == null) change.request_items = try projectTools(th.runtime.request_arena.allocator(), th.store.context.items, cap);
 }
 
 fn fit(th: anytype, change: *Change, system: ctx.System, all: []const msg.Message, measured: ?usize, hard: u64) !u64 {
@@ -103,7 +103,7 @@ fn fit(th: anytype, change: *Change, system: ctx.System, all: []const msg.Messag
         const after = try estimate(th, system, projected, null);
         if (after <= hard) {
             change.preview_bytes = cap;
-            change.request_items = try projectTools(th.request_arena.allocator(), all, cap);
+            change.request_items = try projectTools(th.runtime.request_arena.allocator(), all, cap);
             return after;
         }
         _ = trial.reset(.free_all);
@@ -112,27 +112,27 @@ fn fit(th: anytype, change: *Change, system: ctx.System, all: []const msg.Messag
 }
 
 pub fn plan(th: anytype, scratch: Allocator, seq: *ids.IdSequence, change: *Change) !void {
-    if (change.resuming or th.preparing != null or change.summary != null or change.summary_end != null) return;
+    if (change.resuming or th.phase.preparingTurn() != null or change.summary != null or change.summary_end != null) return;
     const ended = change.end != null and change.end.?.status == .completed;
-    const requested = th.control.requested;
+    const requested = th.settings.control.requested;
     if (change.next == null and !(ended and requested != null)) return;
-    const budget = th.limits.budget(th.model_options.max_output_tokens);
+    const budget = th.settings.limits.budget(th.settings.model_options.max_output_tokens);
     if (budget == null and requested == null) return;
-    const all = change.request_items orelse try std.mem.concat(scratch, msg.Message, &.{ th.context.items, change.items });
-    const system = change.system orelse th.system;
+    const all = change.request_items orelse try std.mem.concat(scratch, msg.Message, &.{ th.store.context.items, change.items });
+    const system = change.system orelse th.caps.system;
     const hard = if (budget) |b| hardLimit(b) else std.math.maxInt(u64);
     const measured = if (change.request_items != null) null else recentMeasurement(th, change.*);
     const before = if (requested == null) try fit(th, change, system, all, measured, hard) else try estimate(th, system, all, measured);
     if (change.preview_bytes != null) return;
-    if (requested == null and (!budget.?.needsCompaction(before) or th.control.low_returns >= storage.Control.low_return_limit or before < th.control.pause_until)) {
+    if (requested == null and (!budget.?.needsCompaction(before) or th.settings.control.low_returns >= storage.Control.low_return_limit or before < th.settings.control.pause_until)) {
         if (before > hard) return error.ContextOverflow;
         return;
     }
 
-    const n = if (ended) 0 else th.steering.items.len;
+    const n = if (ended) 0 else th.store.steering.items.len;
     const history = all[0 .. all.len - n];
-    const keep = requested orelse th.limits.keep_recent_tokens;
-    var count = ctx.cut(history, th.compaction != null, keep) catch |err| switch (err) {
+    const keep = requested orelse th.settings.limits.keep_recent_tokens;
+    var count = ctx.cut(history, th.store.compaction != null, keep) catch |err| switch (err) {
         error.NothingToCompact => {
             if (before > hard) return error.ContextOverflow;
             return;
@@ -155,7 +155,7 @@ pub fn plan(th: anytype, scratch: Allocator, seq: *ids.IdSequence, change: *Chan
     const binding = th.summaryBinding();
     const chunk_end = try chunkEnd(th.gpa, binding, history[0..count], 0, null) orelse {
         if (!ended and before > hard) return error.ContextOverflow;
-        var control = th.control;
+        var control = th.settings.control;
         control.requested = null;
         change.control = control;
         return;
@@ -168,10 +168,10 @@ pub fn plan(th: anytype, scratch: Allocator, seq: *ids.IdSequence, change: *Chan
         change.entries = change.entries[0 .. len - n];
         change.items = change.items[0 .. change.items.len - n];
         change.system = null;
-        change.begin_turn = th.active == null;
-        change.preparation = .{ .turn = th.currentTurn() orelse change.entries[0].id, .steering = th.steering.items };
+        change.begin_turn = th.phase != .active;
+        change.preparation = .{ .turn = th.currentTurn() orelse change.entries[0].id, .steering = th.store.steering.items };
     }
-    var control = th.control;
+    var control = th.settings.control;
     control.requested = null;
     change.control = control;
     const ticket = change.next orelse ids.Ticket{ .id = try seq.take(ids.CallId) };
@@ -197,11 +197,11 @@ fn nextStep(items: []const msg.Message, first: usize) ?usize {
 }
 
 pub fn boundary(th: anytype, rows: []const storage.Entry, count: usize, total: usize) !storage.Location {
-    if (count < th.context.items.len) return window.start(th, count);
-    const pos = try th.position.advance(rows);
+    if (count < th.store.context.items.len) return window.start(th, count);
+    const pos = try th.store.position.advance(rows);
     if (count == total) return .{ .segment = pos.segment, .offset = pos.offset };
-    var offset: u64 = if (pos.segment == th.position.segment) th.position.offset else 0;
-    var index = th.context.items.len;
+    var offset: u64 = if (pos.segment == th.store.position.segment) th.store.position.offset else 0;
+    var index = th.store.context.items.len;
     for (rows, 0..) |row, i| {
         if (window.visible(rows, i)) {
             if (index == count) return .{ .segment = pos.segment, .offset = offset };
@@ -214,12 +214,12 @@ pub fn boundary(th: anytype, rows: []const storage.Entry, count: usize, total: u
 
 pub fn feedback(th: anytype, job: storage.SummaryJob, change: *Change) !void {
     if (job.reason == .standalone) return;
-    var control = th.control;
+    var control = th.settings.control;
     if (change.window != null) {
-        const after = try estimate(th, th.system, change.items, null);
+        const after = try estimate(th, th.caps.system, change.items, null);
         if (@as(u128, after) * 10 >= @as(u128, job.before) * 9) {
             control.low_returns +|= 1;
-            if (th.limits.budget(th.model_options.max_output_tokens)) |b| control.pause_until = after +| @max(1, hardLimit(b) / 10);
+            if (th.settings.limits.budget(th.settings.model_options.max_output_tokens)) |b| control.pause_until = after +| @max(1, hardLimit(b) / 10);
         } else {
             control.low_returns = 0;
             control.pause_until = 0;
@@ -229,10 +229,10 @@ pub fn feedback(th: anytype, job: storage.SummaryJob, change: *Change) !void {
 }
 
 pub fn verifyContinuation(th: anytype, scratch: Allocator, change: *Change) !void {
-    if (change.next == null or th.preparing == null) return;
-    const budget = th.limits.budget(th.model_options.max_output_tokens) orelse return;
-    const items = change.request_items orelse if (change.window != null) change.items else try std.mem.concat(scratch, msg.Message, &.{ th.context.items, change.items });
-    const input = try fit(th, change, change.system orelse th.system, items, null, hardLimit(budget));
+    if (change.next == null or th.phase.preparingTurn() == null) return;
+    const budget = th.settings.limits.budget(th.settings.model_options.max_output_tokens) orelse return;
+    const items = change.request_items orelse if (change.window != null) change.items else try std.mem.concat(scratch, msg.Message, &.{ th.store.context.items, change.items });
+    const input = try fit(th, change, change.system orelse th.caps.system, items, null, hardLimit(budget));
     if (input > hardLimit(budget)) return error.ContextOverflow;
 }
 
@@ -244,7 +244,7 @@ pub fn failTurn(th: anytype, a: Allocator, seq: *ids.IdSequence, change: *Change
         _ = rows.pop();
         change.system = null;
     }
-    const n = th.steering.items.len;
+    const n = th.store.steering.items.len;
     const unprocessed = try a.alloc(ids.EntryId, n);
     for (rows.items[rows.items.len - n ..], unprocessed) |item, *id| id.* = item.id;
     const end: storage.TurnEnd = .{ .turn = turn, .status = .failed, .unprocessed = unprocessed };
@@ -343,7 +343,7 @@ pub fn chunkEnd(gpa: Allocator, binding: model.Binding, items: []const msg.Messa
 /// A first chunk can include messages in the pending commit. Prepare the
 /// entire projection before publishing it or exposing any borrowed slices.
 pub fn chunkItems(th: anytype, a: Allocator, job: storage.SummaryJob, pending: []const msg.Message) ![]const msg.Message {
-    const prior = th.context.items;
+    const prior = th.store.context.items;
     if (job.end > prior.len + pending.len or job.start >= job.end) return error.IncompleteStep;
     const offset: usize = @intFromBool(job.previous != null);
     const result = try a.alloc(msg.Message, (job.end - job.start) + offset);

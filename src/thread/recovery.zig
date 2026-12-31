@@ -43,14 +43,14 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
     var state = try codec.decodeState(owner.allocator(), snapshot.state);
     try @import("../codemode/log.zig").restore(owner.allocator(), &state, snapshot.execution_log);
     if (state.id != thread.id) return error.WrongThread;
-    thread.config = state.config;
-    try thread.config.ownDisabled(thread.owners.items[0].allocator());
-    if (state.config.model) |ref| thread.config.model = try ref.clone(thread.owners.items[0].allocator());
+    thread.settings.config = state.config;
+    try thread.settings.config.ownDisabled(thread.store.owners.items[0].allocator());
+    if (state.config.model) |ref| thread.settings.config.model = try ref.clone(thread.store.owners.items[0].allocator());
     if (snapshot.code_store) |bytes| {
         if (state.code_store == null or bytes.len != state.code_store.?.size or !std.meta.eql(storage.Blob.of(bytes), state.code_store)) return error.Corrupt;
         try wire.checkJsonBounds(owner.allocator(), bytes, 8 * 1024 * 1024, 1024 * 1024);
         if (bytes[0] != '{') return error.Corrupt;
-        thread.code_store = try thread.owners.items[0].allocator().dupe(u8, bytes);
+        thread.store.code_store = try thread.store.owners.items[0].allocator().dupe(u8, bytes);
     } else if (state.code_store != null) return error.Corrupt;
     const from = try locate(owner.allocator(), snapshot, state);
     const empty = state.position.segment == 1 and state.position.offset == 0 and state.config.revision != 0;
@@ -99,9 +99,9 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
                     if (!before_summary or paired != declared or row.location.before(c.from)) return error.Corrupt;
                     if (std.meta.eql(row.location, state.compaction.?)) {
                         before_summary = false;
-                        try thread.context.insert(gpa, 0, try @import("../context.zig").wrap(arena.allocator(), c.summary));
+                        try thread.store.context.insert(gpa, 0, try @import("../context.zig").wrap(arena.allocator(), c.summary));
                         // A new task can be published between the frozen end and this marker.
-                        const items = thread.context.items;
+                        const items = thread.store.context.items;
                         if (items.len == 1 or items[items.len - 1] != .user) open = null;
                         truncated = open == null;
                     }
@@ -109,14 +109,14 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
                 .message => |m| {
                     if (m == .system) {
                         if (before_summary) {
-                            try thread.entries.append(gpa, row);
+                            try thread.store.entries.append(gpa, row);
                             continue;
                         }
                         if ((open == null and !truncated) or declared != paired or baseline == (m.system.content != null)) return error.Corrupt;
-                        if (!baseline and inherited) first_owned = thread.entries.items.len;
-                        if (m.system.content) |instructions| if (!std.mem.eql(u8, instructions, thread.instructions)) return error.BindingMismatch;
-                        thread.declared.apply(m.system);
-                        try thread.system.restore(arena.allocator(), thread.instructions, m.system.sections);
+                        if (!baseline and inherited) first_owned = thread.store.entries.items.len;
+                        if (m.system.content) |instructions| if (!std.mem.eql(u8, instructions, thread.settings.instructions)) return error.BindingMismatch;
+                        thread.caps.declared.apply(m.system);
+                        try thread.caps.system.restore(arena.allocator(), thread.settings.instructions, m.system.sections);
                         baseline = true;
                     } else {
                         if (truncated) {
@@ -151,7 +151,7 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
                                 !std.mem.eql(u8, calls[paired].name, m.tool_result.name)) return error.Corrupt;
                             paired += 1;
                         }
-                        try thread.context.append(gpa, m);
+                        try thread.store.context.append(gpa, m);
                     }
                 },
                 .turn_end => |end| {
@@ -159,14 +159,14 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
                         open = end.turn;
                         truncated = false;
                     }
-                    if (paired != declared or open != end.turn or (!baseline and !before_summary and end.status == .completed) or end.unprocessed.len > thread.context.items.len or
-                        end.unprocessed.len > thread.entries.items.len) return error.Corrupt;
-                    const tail = thread.entries.items[thread.entries.items.len - end.unprocessed.len ..];
+                    if (paired != declared or open != end.turn or (!baseline and !before_summary and end.status == .completed) or end.unprocessed.len > thread.store.context.items.len or
+                        end.unprocessed.len > thread.store.entries.items.len) return error.Corrupt;
+                    const tail = thread.store.entries.items[thread.store.entries.items.len - end.unprocessed.len ..];
                     for (end.unprocessed, tail) |id, pending| {
                         if (pending.id != id or id == open or pending.turn != open or pending.data != .message or
                             pending.data.message != .user) return error.Corrupt;
                     }
-                    thread.context.items.len -= end.unprocessed.len;
+                    thread.store.context.items.len -= end.unprocessed.len;
                     open = null;
                 },
                 .usage => |u| {
@@ -178,28 +178,28 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
                         @backingInt(u.ticket.id) >= state.next_id) return error.Corrupt;
                 },
             }
-            try thread.entries.append(gpa, row);
+            try thread.store.entries.append(gpa, row);
         }
-        try thread.owners.append(gpa, arena);
+        try thread.store.owners.append(gpa, arena);
     }
     if (before_summary or (state.compaction == null and !baseline and !inherited and !empty)) return error.Corrupt;
     if (inherited and !baseline) {
         if (state.preparation == null) open = null;
-        first_owned = thread.entries.items.len;
-        while (first_owned > 0 and thread.entries.items[first_owned - 1].data == .usage) first_owned -= 1;
+        first_owned = thread.store.entries.items.len;
+        while (first_owned > 0 and thread.store.entries.items[first_owned - 1].data == .usage) first_owned -= 1;
     }
-    thread.baseline = baseline;
-    thread.compaction = state.compaction;
-    thread.window_start = from;
-    thread.history_bytes = total;
-    thread.position = state.position;
-    thread.sequence.next = state.next_id;
+    thread.caps.baseline = baseline;
+    thread.store.compaction = state.compaction;
+    thread.store.window_start = from;
+    thread.store.history_bytes = total;
+    thread.store.position = state.position;
+    thread.store.sequence.next = state.next_id;
     if (state.compaction == null) {
-        const totals = try @import("commit.zig").accumulate(.{}, thread.entries.items[first_owned..]);
+        const totals = try @import("commit.zig").accumulate(.{}, thread.store.entries.items[first_owned..]);
         if (!std.meta.eql(totals, state.usage)) return error.Corrupt;
     }
-    thread.usage = state.usage;
-    thread.control = state.control;
+    thread.store.usage = state.usage;
+    thread.settings.control = state.control;
     if (truncated) {
         if (state.preparation) |prep| open = prep.turn;
         if (state.execution) |ex| open = ex.turn;
@@ -216,44 +216,48 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
                 !std.mem.eql(u8, frozen.ref.provider, expected.ref.provider) or !std.mem.eql(u8, frozen.ref.id, expected.ref.id) or
                 frozen.context_window != expected.context_window or frozen.max_output_tokens != expected.max_output_tokens or frozen.images != expected.images) return error.BindingMismatch;
         }
-        if (paired != declared or job.count <= @as(usize, @intFromBool(state.compaction != null)) or job.count > thread.context.items.len or
+        if (paired != declared or job.count <= @as(usize, @intFromBool(state.compaction != null)) or job.count > thread.store.context.items.len or
             job.ticket.attempt == 0 or @backingInt(job.ticket.id) >= state.next_id or index.seen.contains(@fromBackingInt(@backingInt(job.ticket.id))) or
             !try @import("window.zig").validCut(thread, job)) return error.Corrupt;
-        thread.summary = job;
+        thread.phase = .{ .summarizing = .{ .job = job } };
         try index.seen.put(gpa, @fromBackingInt(@backingInt(job.ticket.id)), {});
     }
     if (state.preparation) |prep| {
         if (prep.turn != open or paired != declared or (!index.seen.contains(prep.turn) and state.compaction == null)) return error.Corrupt;
         if (state.summary) |job| if (job.reason == .standalone) {
             const last = @import("prepare.zig").cutoff(thread.history()) orelse return error.Corrupt;
-            if (last != prep.turn or job.count >= thread.context.items.len or thread.context.items[thread.context.items.len - 1] != .user) return error.Corrupt;
+            if (last != prep.turn or job.count >= thread.store.context.items.len or thread.store.context.items[thread.store.context.items.len - 1] != .user) return error.Corrupt;
         };
-        thread.preparing = prep.turn;
+        if (thread.phase == .summarizing) {
+            thread.phase.summarizing.turn = prep.turn;
+        } else {
+            thread.phase = .{ .preparing = .{ .turn = prep.turn } };
+        }
         try restoreSteering(thread, &index, prep.steering, prep.turn);
     }
     if (state.summary != null or state.preparation != null) {
         if (state.preparation == null and open != null) return error.Corrupt;
-        try thread.owners.append(gpa, owner);
+        try thread.store.owners.append(gpa, owner);
         owner = std.heap.ArenaAllocator.init(gpa);
         return null;
     }
     if (state.execution) |ex| {
         if (!baseline) return error.Corrupt;
-        var last = thread.entries.items.len;
-        while (last > 0 and thread.entries.items[last - 1].data == .usage) last -= 1;
-        if (last == 0 or ex.turn != open or ex.cutoff != thread.entries.items[last - 1].id or
+        var last = thread.store.entries.items.len;
+        while (last > 0 and thread.store.entries.items[last - 1].data == .usage) last -= 1;
+        if (last == 0 or ex.turn != open or ex.cutoff != thread.store.entries.items[last - 1].id or
             ex.ticket.attempt == 0 or ex.ticket.attempt - 1 > ex.retry_policy.max_retries or @backingInt(ex.ticket.id) >= state.next_id or
             index.seen.contains(@fromBackingInt(@backingInt(ex.ticket.id)))) return error.Corrupt;
         if (ex.retry_at != null and (ex.ticket.attempt < 2 or ex.tool != null or ex.reads != null)) return error.Corrupt;
-        if (!ex.cancelling and (if (ex.source) |source| thread.source == null or !std.mem.eql(u8, source, thread.source.?) else thread.source != null)) return error.BindingMismatch;
-        const bound = if (ex.binding) |binding| thread.catalog.binding != null and std.mem.eql(u8, binding, thread.catalog.binding.?) else thread.catalog.binding == null;
+        if (!ex.cancelling and (if (ex.source) |source| thread.settings.source == null or !std.mem.eql(u8, source, thread.settings.source.?) else thread.settings.source != null)) return error.BindingMismatch;
+        const bound = if (ex.binding) |binding| thread.caps.catalog.binding != null and std.mem.eql(u8, binding, thread.caps.catalog.binding.?) else thread.caps.catalog.binding == null;
         if (ex.reads) |batch| {
             if (paired != 0 or declared < 2 or batch.slots.len > declared or ex.cancelling != batch.cancelling or ex.tool != null) return error.Corrupt;
             var live: usize = 0;
             for (calls[0..declared], 0..) |call, i| {
                 const kind = std.meta.stringToEnum(@import("../tools.zig").Builtin, call.name) orelse return error.Corrupt;
                 if (kind.replay() != .safe) return error.Corrupt;
-                if (bound and thread.catalog.find(call.name) == null) return error.BindingMismatch;
+                if (bound and thread.caps.catalog.find(call.name) == null) return error.BindingMismatch;
                 if (i >= batch.slots.len) continue;
                 switch (batch.slots[i]) {
                     .done => |r| if (r.call_id != call.id or !std.mem.eql(u8, r.name, call.name)) return error.Corrupt,
@@ -265,8 +269,8 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
                             (f.stage == .reading or f.stage == .after) != (f.result != null)) return error.Corrupt;
                         switch (f.stage) {
                             .running => {},
-                            .before => if (bound and !thread.hooks.before_tool_call) return error.Corrupt,
-                            .after => if (bound and !thread.hooks.after_tool_call) return error.Corrupt,
+                            .before => if (bound and !thread.settings.hooks.before_tool_call) return error.Corrupt,
+                            .after => if (bound and !thread.settings.hooks.after_tool_call) return error.Corrupt,
                             .reading => if (kind != .read or f.result.?.status != .completed) return error.Corrupt,
                             .checking, .script, .binding_before, .binding => return error.Corrupt,
                         }
@@ -274,7 +278,7 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
                             (try index.seen.getOrPut(gpa, @fromBackingInt(@backingInt(d.id)))).found_existing) return error.Corrupt;
                         if (f.result) |r| if (r.call_id != call.id or !std.mem.eql(u8, r.name, call.name)) return error.Corrupt;
                         if (f.arguments != .object or (f.stage != .before and !try @import("dispatch.zig").valid(owner.allocator(), f))) return error.Corrupt;
-                        if ((bound and !thread.hooks.before_tool_call) or f.stage == .before) {
+                        if ((bound and !thread.settings.hooks.before_tool_call) or f.stage == .before) {
                             const expected = try std.json.Stringify.valueAlloc(owner.allocator(), call.arguments, .{});
                             const actual = try std.json.Stringify.valueAlloc(owner.allocator(), f.arguments, .{});
                             if (!std.mem.eql(u8, expected, actual)) return error.Corrupt;
@@ -304,12 +308,12 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
                     if (slot.call.index >= 128 or used[slot.call.index] or !std.mem.eql(u8, slot.call.name, f.name) or f.script != null or f.stage == .script or f.ticket.attempt == 0 or @backingInt(f.ticket.id) >= state.next_id or (try index.seen.getOrPut(gpa, @fromBackingInt(@backingInt(f.ticket.id)))).found_existing) return error.Corrupt;
                     used[slot.call.index] = true;
                     if ((f.stage == .after or f.stage == .reading) != (f.result != null) or (f.stage == .checking or f.stage == .reading) != (f.discovery != null)) return error.Corrupt;
-                    if (bound and f.stage == .binding_before and !thread.hooks.before_tool_call) return error.Corrupt;
+                    if (bound and f.stage == .binding_before and !thread.settings.hooks.before_tool_call) return error.Corrupt;
                     if (f.waitingBinding() and (f.ticket.attempt != 1 or f.cancelling or f.arguments != .object or std.mem.findScalar(u8, f.name, '.') == null)) return error.Corrupt;
                     if (bound) {
-                        if (!f.waitingBinding() and try @import("../codemode/catalog.zig").compatible(gpa, thread.catalog, script.directory.?, f.name)) {
-                            const d = thread.catalog.lookup(f.name, true) orelse return error.BindingMismatch;
-                            if (d.replay != f.replay or slot.serial != (d.execution_mode == .sequential) or slot.structured != (d.output_schema != null or thread.catalog.find(d.name) != null)) return error.Corrupt;
+                        if (!f.waitingBinding() and try @import("../codemode/catalog.zig").compatible(gpa, thread.caps.catalog, script.directory.?, f.name)) {
+                            const d = thread.caps.catalog.lookup(f.name, true) orelse return error.BindingMismatch;
+                            if (d.replay != f.replay or slot.serial != (d.execution_mode == .sequential) or slot.structured != (d.output_schema != null or thread.caps.catalog.find(d.name) != null)) return error.Corrupt;
                         }
                         if (f.stage != .before and !try @import("dispatch.zig").valid(owner.allocator(), f)) return error.Corrupt;
                         if (f.discovery != null and !std.mem.eql(u8, f.name, "read") and !std.mem.eql(u8, f.name, "edit") and !std.mem.eql(u8, f.name, "write")) return error.Corrupt;
@@ -322,18 +326,18 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
             }
             if (!bound and tool.stage != .running and tool.stage != .script) return error.BindingMismatch;
             if (bound) {
-                const kind = thread.catalog.lookup(tool.name, false) orelse return error.BindingMismatch;
-                if (kind.replay != tool.replay or (tool.stage == .before and !thread.hooks.before_tool_call) or
-                    (tool.stage == .after and !thread.hooks.after_tool_call)) return error.BindingMismatch;
+                const kind = thread.caps.catalog.lookup(tool.name, false) orelse return error.BindingMismatch;
+                if (kind.replay != tool.replay or (tool.stage == .before and !thread.settings.hooks.before_tool_call) or
+                    (tool.stage == .after and !thread.settings.hooks.after_tool_call)) return error.BindingMismatch;
             }
         } else if (paired != declared or !bound) return error.BindingMismatch;
-        if (!ex.cancelling and ex.options.max_output_tokens != null and thread.limits.max_output_tokens != null and
-            ex.options.max_output_tokens.? > thread.limits.max_output_tokens.?) return error.InvalidLimits;
-        if (!ex.cancelling and (!std.mem.eql(u8, thread.model.provider, ex.model.provider) or
-            !std.mem.eql(u8, thread.model.id, ex.model.id))) return error.BindingMismatch;
+        if (!ex.cancelling and ex.options.max_output_tokens != null and thread.settings.limits.max_output_tokens != null and
+            ex.options.max_output_tokens.? > thread.settings.limits.max_output_tokens.?) return error.InvalidLimits;
+        if (!ex.cancelling and (!std.mem.eql(u8, thread.settings.model.provider, ex.model.provider) or
+            !std.mem.eql(u8, thread.settings.model.id, ex.model.id))) return error.BindingMismatch;
         try index.seen.put(gpa, @fromBackingInt(@backingInt(ex.ticket.id)), {});
         try restoreSteering(thread, &index, ex.steering, ex.turn);
-        try thread.owners.append(gpa, owner);
+        try thread.store.owners.append(gpa, owner);
         owner = std.heap.ArenaAllocator.init(gpa);
         return ex;
     }
@@ -345,8 +349,8 @@ fn restoreSteering(thread: anytype, index: *Index, items: []const storage.Entry,
     for (items) |item| {
         if (item.turn != turn or item.data != .message or item.data.message != .user) return error.Corrupt;
         try index.check(thread.gpa, item);
-        thread.steering_bytes += try wire.encodedSize(item.data.message);
-        if (thread.steering_bytes > 4 * 1024 * 1024) return error.Corrupt;
-        try thread.steering.append(thread.gpa, item);
+        thread.store.steering_bytes += try wire.encodedSize(item.data.message);
+        if (thread.store.steering_bytes > 4 * 1024 * 1024) return error.Corrupt;
+        try thread.store.steering.append(thread.gpa, item);
     }
 }

@@ -112,7 +112,7 @@ test "short appends, sync failures and rename failures restore only a complete p
             _ = try fixtures.ack(&fresh, &recovered, try fixtures.answer(&recovered, req.ticket, "finish"));
         }
         const bytes = try fresh.history.readFileAlloc(t.io, "000001.jsonl", a, .limited(32768));
-        try t.expectEqual(recovered.position.offset, bytes.len);
+        try t.expectEqual(recovered.store.position.offset, bytes.len);
         try t.expectEqual(1, std.mem.count(u8, bytes, "finish"));
         try t.expectEqual(1, std.mem.count(u8, bytes, "turn_end"));
     }
@@ -158,7 +158,7 @@ test "every UTF-8 split is ignored beyond the cut and rejected within a committe
             const req = next[next.len - 1].effect.model;
             try t.expectEqualStrings(scalar, req.items[0].user.content[0].text.text);
             const raw = try disk.history.readFileAlloc(t.io, "000001.jsonl", a, .limited(16384));
-            try t.expectEqual(restored.position.offset, raw.len);
+            try t.expectEqual(restored.store.position.offset, raw.len);
             try t.expect(std.mem.startsWith(u8, raw, c.history));
             try t.expect(std.unicode.utf8ValidateSlice(raw));
         }

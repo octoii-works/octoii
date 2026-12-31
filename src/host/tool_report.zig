@@ -263,6 +263,24 @@ pub const Display = struct {
         try w.print("  guidance #{d} accepted\n", .{entry_num});
     }
 
+    fn userText(content: []const oct.Content) Text {
+        for (content) |part| switch (part) {
+            .text => |value| if (value.text.len != 0) return value.text,
+            .image => return "[image]",
+        };
+        return "";
+    }
+
+    fn isUnprocessedInBatch(entries: []const oct.Entry, id: oct.EntryId) bool {
+        for (entries) |row| {
+            if (row.data != .turn_end) continue;
+            for (row.data.turn_end.unprocessed) |unprocessed_id| {
+                if (unprocessed_id == id) return true;
+            }
+        }
+        return false;
+    }
+
     fn injectGuidance(self: *Display, entry: oct.Entry, w: *Writer) !void {
         const turn = entry.turn orelse return;
         if (entry.id == turn) return;
@@ -277,14 +295,7 @@ pub const Display = struct {
         self.highest_guidance_id = @max(self.highest_guidance_id, entry_num);
         self.highest_injected_id = @max(self.highest_injected_id, entry_num);
         self.highest_turn_id = @max(self.highest_turn_id, turn_num);
-        const text = blk: {
-            for (entry.data.message.user.content) |part| switch (part) {
-                .text => |value| if (value.text.len != 0) break :blk value.text,
-                .image => break :blk "[image]",
-            };
-            break :blk "";
-        };
-        const finalized: Guidance = .{ .id = entry.id, .turn = turn, .status = .injected, .preview = .init(text) };
+        const finalized: Guidance = .{ .id = entry.id, .turn = turn, .status = .injected, .preview = .init(userText(entry.data.message.user.content)) };
         self.recordFinalGuidance(finalized);
         if (finalized.preview.len != 0) {
             try w.print("  guidance #{d} applied: {s}\n", .{ entry_num, finalized.preview.text() });
@@ -380,6 +391,8 @@ pub const Display = struct {
                         self.pending[idx] = self.pending[self.pending_count];
                         item.status = .unprocessed;
                         self.recordFinalGuidance(item);
+                    } else {
+                        self.recordFinalGuidance(.{ .id = id, .turn = end.turn, .status = .unprocessed });
                     }
                 }
                 var kept: usize = 0;
@@ -403,7 +416,15 @@ pub const Display = struct {
                     }
                     if (entry.data != .message) continue;
                     switch (entry.data.message) {
-                        .user => try self.injectGuidance(entry, w),
+                        .user => |user| {
+                            if (isUnprocessedInBatch(batch.entries, entry.id)) {
+                                if (self.findPendingIndex(entry.id)) |idx| {
+                                    self.pending[idx].preview = .init(userText(user.content));
+                                }
+                            } else {
+                                try self.injectGuidance(entry, w);
+                            }
+                        },
                         .assistant => |msg| self.remember(msg.content),
                         .tool_result => |result| try self.finish(result, now, w, expanded),
                         else => {},
@@ -602,7 +623,7 @@ test "guidance acceptance, duplicate submission and injection update one display
         try t.expectEqual(0, w.end);
         const turn = start[2].event.turn_start;
         const first_ticket = start[4].effect.model.ticket;
-        const offset_before = th.position.offset;
+        const offset_before = th.store.position.offset;
 
         // Output 1: initial guidance acceptance (empty committed entries + input_accepted).
         const steer: oct.Input = .{ .prompt = .{
@@ -613,7 +634,7 @@ test "guidance acceptance, duplicate submission and injection update one display
         const accepted = try flush(durable, &disk, a, &th, try th.step(steer));
         try t.expectEqual(2, accepted.len);
         try t.expectEqual(0, accepted[0].event.committed.entries.len);
-        try t.expectEqual(offset_before, th.position.offset);
+        try t.expectEqual(offset_before, th.store.position.offset);
         const receipt = accepted[1].event.input_accepted;
         try t.expectEqual(turn, receipt.turn);
         try t.expect(receipt.entry != turn);
@@ -631,11 +652,11 @@ test "guidance acceptance, duplicate submission and injection update one display
 
         // Output 2: duplicate submission with the same RequestId and content produces
         // the exact same input_accepted without a new committed event or display duplicate.
-        const pos_before_dup = th.position;
+        const pos_before_dup = th.store.position;
         const duplicate = try th.step(steer);
         try t.expectEqual(1, duplicate.len);
         try t.expectEqual(receipt, duplicate[0].event.input_accepted);
-        try t.expectEqual(pos_before_dup, th.position);
+        try t.expectEqual(pos_before_dup, th.store.position);
         const len_before_dup = w.end;
         try display.event(duplicate[0].event, 3, &w, false);
         try t.expectEqual(1, display.pending_count);
@@ -843,7 +864,7 @@ test "same turn exceeding 128 cumulative guidance entries across batches stays b
     }
 }
 
-test "steering accepted alongside a non-empty provisional commit still displays and deduplicates" {
+test "steering accepted during committed parallel reads displays and deduplicates" {
     if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -882,10 +903,10 @@ test "steering accepted alongside a non-empty provisional commit still displays 
     const turn = started[2].event.turn_start;
     const first_ticket = started[4].effect.model.ticket;
 
-    // Two parallel safe reads without hooks start provisionally without a commit.
+    // Two parallel safe reads publish the assistant message before dispatch.
     const args_a = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"path\":\"a.txt\"}", .{});
     const args_b = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"path\":\"b.txt\"}", .{});
-    const reads_out = try th.step(.{ .model_event = .{
+    const reads_commit = try th.step(.{ .model_event = .{
         .ticket = first_ticket,
         .timestamp = 3,
         .data = .{ .finished = .{ .content = &.{
@@ -893,6 +914,7 @@ test "steering accepted alongside a non-empty provisional commit still displays 
             .{ .tool_call = .{ .id = @fromBackingInt(11), .name = "read", .arguments = args_b } },
         } } },
     } });
+    const reads_out = try th.step(.{ .committed = try disk.commit(a, reads_commit[0].effect.commit) });
     var call_a: oct.Invocation = undefined;
     var call_b: oct.Invocation = undefined;
     var call_count: usize = 0;
@@ -906,8 +928,7 @@ test "steering accepted alongside a non-empty provisional commit still displays 
     };
     try t.expectEqual(2, call_count);
 
-    // Steering during provisional parallel reads checkpoints the provisional assistant
-    // entry, producing a NON-EMPTY committed.entries batch followed by input_accepted.
+    // Steering during parallel reads updates execution state with an empty entries commit.
     const steer: oct.Input = .{ .prompt = .{
         .request_id = "prov-steer",
         .timestamp = 4,
@@ -916,8 +937,7 @@ test "steering accepted alongside a non-empty provisional commit still displays 
     const steer_commit = try th.step(steer);
     const steer_out = try th.step(.{ .committed = try disk.commit(a, steer_commit[0].effect.commit) });
     try t.expectEqual(2, steer_out.len);
-    try t.expectEqual(1, steer_out[0].event.committed.entries.len);
-    try t.expectEqual(.assistant, std.meta.activeTag(steer_out[0].event.committed.entries[0].data.message));
+    try t.expectEqual(0, steer_out[0].event.committed.entries.len);
     const receipt = steer_out[1].event.input_accepted;
     try t.expectEqual(turn, receipt.turn);
     try t.expect(receipt.entry != turn);
@@ -965,4 +985,73 @@ test "steering accepted alongside a non-empty provisional commit still displays 
     try t.expectEqual(0, display.pending_count);
     const expected_apply = try std.fmt.allocPrint(a, "  guidance #{d} applied: checkpoint guidance\n", .{@backingInt(receipt.entry)});
     try t.expectEqual(1, std.mem.count(u8, w.buffered(), expected_apply));
+}
+
+test "cancelled and failed turns archiving unprocessed guidance never display applied" {
+    var th = try oct.Thread.init(t.allocator, .{
+        .id = oct.ThreadId.init(0x019b8a120000, 12),
+        .model = .{ .provider = "demo", .id = "test" },
+    });
+    defer th.deinit();
+
+    var display: Display = .{ .thread = th.id };
+    var buf: [2048]u8 = undefined;
+    var w = Writer.fixed(&buf);
+
+    // 1. Real Thread cancellation: pending steering is archived in the same
+    //    committed batch as turn_end.unprocessed and must never print "applied".
+    const started = try th.step(.{ .prompt = .{
+        .request_id = "cancel-task",
+        .timestamp = 1,
+        .content = &.{.{ .text = .{ .text = "start" } }},
+    } });
+    for (started) |row| if (row == .event) try display.event(row.event, 1, &w, false);
+    const turn = started[2].event.turn_start;
+
+    w.end = 0;
+    const steered = try th.step(.{ .prompt = .{
+        .request_id = "cancel-steer",
+        .timestamp = 2,
+        .content = &.{.{ .text = .{ .text = "keep this" } }},
+    } });
+    for (steered) |row| if (row == .event) try display.event(row.event, 2, &w, false);
+    const guidance_id = steered[1].event.input_accepted.entry;
+    try t.expectEqual(1, display.pending_count);
+
+    w.end = 0;
+    const cancelled = try th.step(.{ .cancel = .{ .turn = turn, .timestamp = 3 } });
+    for (cancelled) |row| if (row == .event) try display.event(row.event, 3, &w, false);
+    try t.expectEqual(0, w.end);
+    try t.expect(std.mem.find(u8, w.buffered(), "applied") == null);
+    try t.expectEqual(0, display.pending_count);
+    try t.expectEqual(0, display.highest_injected_id);
+    const recorded = display.findGuidance(guidance_id) orelse return error.MissingGuidance;
+    try t.expectEqual(.unprocessed, recorded.status);
+    try t.expectEqualStrings("keep this", recorded.preview.text());
+
+    // 2. Failed turn (including fresh Display after restart without prior pending):
+    //    archived unprocessed steering in committed + turn_end must not print "applied".
+    var fresh: Display = .{ .thread = th.id };
+    w.end = 0;
+    const fail_turn: oct.EntryId = @fromBackingInt(20);
+    const fail_guidance: oct.EntryId = @fromBackingInt(21);
+    const fail_end: oct.EntryId = @fromBackingInt(22);
+    const archived_user: oct.Entry = .{
+        .id = fail_guidance,
+        .turn = fail_turn,
+        .timestamp = 4,
+        .data = .{ .message = .{ .user = .{ .content = &.{.{ .text = .{ .text = "failed turn note" } }} } } },
+    };
+    const archived_end: oct.Entry = .{
+        .id = fail_end,
+        .turn = fail_turn,
+        .timestamp = 4,
+        .data = .{ .turn_end = .{ .turn = fail_turn, .status = .failed, .unprocessed = &.{fail_guidance} } },
+    };
+    try fresh.event(.{ .committed = .{ .entries = &.{ archived_user, archived_end }, .position = .{} } }, 4, &w, false);
+    try fresh.event(.{ .turn_end = .{ .turn = fail_turn, .status = .failed, .unprocessed = &.{fail_guidance} } }, 4, &w, false);
+    try t.expectEqual(0, w.end);
+    try t.expectEqual(0, fresh.highest_injected_id);
+    const failed_recorded = fresh.findGuidance(fail_guidance) orelse return error.MissingGuidance;
+    try t.expectEqual(.unprocessed, failed_recorded.status);
 }

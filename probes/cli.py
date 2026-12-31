@@ -1467,6 +1467,7 @@ def live_input():
         send(b"\x03")
         cancelled_out = until()
         assert b"Turn cancelled" in cancelled_out and b"Guidance accepted." not in cancelled_out, cancelled_out
+        assert b"applied" not in cancelled_out, cancelled_out
         held.release.set()
         send(b"/unprocessed\n")
         listed = until()
@@ -1640,6 +1641,22 @@ def live_input():
             output = requests[-1]["input"][-1]["output"]
             assert output == "answered" if kind == "http" else json.loads(output) == {"id": 17}
             assert "private-choice" not in str(requests[-1])
+        held = Paused("fork draft")
+        answers.append("fork guided")
+        send(b"fork start\n")
+        assert held.started.wait(5)
+        send(b"once only\n")
+        fork_ack = until(b" accepted\r\n")
+        fork_ids = re.findall(rb"guidance #([0-9]+) accepted", fork_ack)
+        assert len(fork_ids) == 1, fork_ack
+        held.release.set()
+        fork_turn = until()
+        assert b"fork guided" in fork_turn
+        assert fork_turn.count(b"guidance #" + fork_ids[0] + b" applied: once only") == 1, fork_turn
+        send(b"/fork\n")
+        forked_out = until()
+        assert b"Thread " in forked_out, forked_out
+        assert b"applied" not in forked_out and b"Tool execute" not in forked_out and b"completed" not in forked_out, forked_out
         send(b"\x04")
         assert process.wait(timeout=5) == 0
         assert_terminal_restored(slave, saved)
@@ -1766,7 +1783,7 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
     batch = run("-p", "--json", "inspect three ways")
     assert batch["text"] == "read batch"
     saved_batch = json.loads((settings / "threads" / batch["threadId"] / "state.json").read_text())
-    assert saved_batch["position"]["revision"] == "3" and saved_batch["execution"] is None
+    assert saved_batch["position"]["revision"] == "7" and saved_batch["execution"] is None
     inputs = requests[-1]["input"]
     declared = [item for item in inputs if item.get("type") == "function_call"]
     paired = [item for item in inputs if item.get("type") == "function_call_output"]

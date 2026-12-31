@@ -56,11 +56,11 @@ test "image steering survives both sides of publication and repeated recovery" {
             _ = try f.ack(&disk, &th, (try f.prompt(&th, "start", "task"))[0].effect.commit);
             turn = th.currentTurn().?;
             try disk.saveImage(a, &bytes);
-            const before = th.position;
+            const before = th.store.position;
             const accepted = try f.ack(&disk, &th, (try th.step(guide))[0].effect.commit);
             try t.expectEqual(0, accepted[0].event.committed.entries.len);
-            try t.expectEqual(before.offset, th.position.offset);
-            try t.expectEqual(before.segment, th.position.segment);
+            try t.expectEqual(before.offset, th.store.position.offset);
+            try t.expectEqual(before.segment, th.store.position.segment);
             entry_id = accepted[1].event.input_accepted.entry;
         }
         {
@@ -72,12 +72,12 @@ test "image steering survives both sides of publication and repeated recovery" {
             const req = retry[retry.len - 1].effect.model;
             try t.expectEqual(1, req.items.len);
             try t.expectEqualSlices(u8, &bytes, try disk.readAttachment(a, .image, &blob));
-            const pos = th.position;
+            const pos = th.store.position;
             const duplicate = try th.step(guide);
             try t.expectEqual(1, duplicate.len);
             try t.expectEqual(entry_id, duplicate[0].event.input_accepted.entry);
             try t.expectEqual(turn, duplicate[0].event.input_accepted.turn);
-            try t.expectEqual(pos, th.position);
+            try t.expectEqual(pos, th.store.position);
             const commit = try f.answer(&th, req.ticket, "reply");
             try t.expectEqual(1, std.mem.count(u8, commit.history, &blob));
             disk.interrupt = if (published) .after_rename else .after_history;
@@ -89,7 +89,7 @@ test "image steering survives both sides of publication and repeated recovery" {
             var th = try f.init();
             defer th.deinit();
             var batch = try f.ack(&disk, &th, (try f.restore(&disk, &th))[0].effect.commit);
-            try t.expectEqual(@as(usize, @intFromBool(!published)), th.steering.items.len);
+            try t.expectEqual(@as(usize, @intFromBool(!published)), th.store.steering.items.len);
             const req = batch[batch.len - 1].effect.model;
             try t.expectEqual(@as(usize, if (published) 3 else 1), req.items.len);
             if (!published) batch = try f.ack(&disk, &th, try f.answer(&th, req.ticket, "reply"));
@@ -106,7 +106,7 @@ test "image steering survives both sides of publication and repeated recovery" {
         try t.expectEqual(0, (try f.restore(&disk, &th)).len);
         try checkGuide(&th, entry_id, &blob);
         try t.expectEqual(entry_id, (try th.step(guide))[0].event.input_accepted.entry);
-        try t.expectEqual(4, th.usage.input.?);
+        try t.expectEqual(4, th.store.usage.input.?);
     }
 }
 
@@ -191,19 +191,19 @@ test "one baseline follows compaction across config changes, lost dispatch and f
         // Keep the third turn, with a system delta between its messages.
         try compact(&disk, &th, 1, body);
         try t.expectEqual(1, countSystems(&th));
-        try t.expect(!th.baseline);
+        try t.expect(!th.caps.baseline);
         const patch = (try th.step(.{ .configure = .{ .timestamp = 52, .reasoning = .high } }))[0].effect.commit;
         const config = try f.ack(&disk, &th, patch);
         try t.expectEqual(0, config[0].event.committed.entries.len);
-        try t.expect(!th.baseline);
+        try t.expect(!th.caps.baseline);
     }
     {
         var th = try Thread.init(t.allocator, opts);
         defer th.deinit();
         try declare(&th, "current.run");
         try t.expectEqual(0, (try f.restore(&disk, &th)).len);
-        try t.expectEqual(.high, th.model_options.reasoning.?);
-        try t.expectEqualStrings(wrapped, th.context.items[0].user.content[0].text.text);
+        try t.expectEqual(.high, th.settings.model_options.reasoning.?);
+        try t.expectEqualStrings(wrapped, th.store.context.items[0].user.content[0].text.text);
         const first = (try f.prompt(&th, null, "continue"))[0].effect.commit;
         try t.expectEqual(2, std.mem.countScalar(u8, first.history, '\n'));
         try t.expectEqual(1, std.mem.count(u8, first.history, "\"role\":\"system\""));
@@ -265,7 +265,7 @@ fn drive(disk: *Disk, th: *Thread, initial: []const kernel.Output) ![]const kern
             .discover => |request| {
                 var scratch = std.heap.ArenaAllocator.init(t.allocator);
                 defer scratch.deinit();
-                const result = try @import("../env/discovery.zig").discover(th.env.?, io, scratch.allocator(), request, 42);
+                const result = try @import("../env/discovery.zig").discover(th.caps.env.?, io, scratch.allocator(), request, 42);
                 out = try th.step(.{ .discovered = result });
             },
             else => break,
@@ -352,7 +352,7 @@ test "steering retains physical order and message identity across compaction, re
     defer fresh.deinit();
     try t.expectEqual(0, (try f.restore(&disk, &fresh)).len);
     try t.expectEqualStrings(original, try turnBytes(a, &fresh, turn, false));
-    try checkOrder(fresh.context.items[1..]);
+    try checkOrder(fresh.store.context.items[1..]);
     opts.id = .init(101, 2);
     var dest = try Disk.open(io, tmp.dir, opts.id);
     defer dest.deinit();
@@ -398,23 +398,23 @@ test "lost publication of the final summary chunk charges each attempt once" {
         const c = try f.answer(&th, ticket.*, if (i == 2) "final" else "candidate");
         if (i < 2) {
             out = try f.ack(&disk, &th, c);
-            try t.expectEqual(null, th.compaction);
+            try t.expectEqual(null, th.store.compaction);
         } else {
             const receipt = c.receipt();
             disk.interrupt = .after_rename;
             try t.expectError(error.OutcomeUnknown, f.ack(&disk, &th, c));
-            try t.expectEqual(10, th.usage.input.?);
+            try t.expectEqual(10, th.store.usage.input.?);
             const confirmed = try f.load(&disk, &th, try f.uncertain(&th, c));
             try t.expectEqual(.completed, confirmed[1].event.compaction_end);
             try t.expectEqual(0, (try th.step(.{ .committed = receipt })).len);
         }
-        try t.expectEqual(2 * (4 + i), th.usage.input.?);
-        try t.expectEqual(4 + i, th.usage.output.?);
+        try t.expectEqual(2 * (4 + i), th.store.usage.input.?);
+        try t.expectEqual(4 + i, th.store.usage.output.?);
     }
     var fresh = try Thread.init(t.allocator, opts);
     defer fresh.deinit();
     try t.expectEqual(0, (try f.restore(&disk, &fresh)).len);
-    try t.expectEqualDeep(th.usage, fresh.usage);
+    try t.expectEqualDeep(th.store.usage, fresh.store.usage);
     try t.expectEqual(4, fresh.history().len);
     for (fresh.history()[0..3], tickets) |entry, ticket| {
         try t.expect(entry.data.usage.summary);
@@ -428,7 +428,7 @@ test "lost publication of the final summary chunk charges each attempt once" {
     var dest = try Disk.open(io, tmp.dir, opts.id);
     defer dest.deinit();
     _ = try f.ack(&dest, &child, (try child.forkFrom(&fresh, 70))[0].effect.commit);
-    try t.expectEqualDeep(@import("../model.zig").UsageTotals{}, child.usage);
+    try t.expectEqualDeep(@import("../model.zig").UsageTotals{}, child.store.usage);
     try t.expectEqual(1, child.history().len);
     try t.expectEqualStrings("final", child.history()[0].data.compaction.summary);
 }
@@ -459,7 +459,7 @@ test "manual compaction waits for the active read and resumes the same turn afte
     for (queued) |o| try t.expect(o == .event);
     try t.expectEqual(0, (try th.step(manual)).len);
     _ = try drive(&disk, &th, try f.prompt(&th, null, "two"));
-    try t.expectEqual(null, th.summary);
+    try t.expectEqual(null, th.summaryJob());
     const launch = try drive(&disk, &th, try deliverText(&th, ticket, "ok"));
     const summary = launch[launch.len - 1].effect.model;
     try t.expectEqual(.summary, summary.purpose);
@@ -509,15 +509,15 @@ fn almostFull(disk: *Disk, th: *Thread) !void {
     defer t.allocator.free(buf);
     @memset(buf, 'x');
     for (0..9) |i| {
-        const n: usize = if (i < 8) buf.len else @intCast(s.codec.max_segment - th.position.offset - 16 * 1024);
+        const n: usize = if (i < 8) buf.len else @intCast(s.codec.max_segment - th.store.position.offset - 16 * 1024);
         const out = try drive(disk, th, try f.prompt(th, null, buf[0..n]));
         const ticket = out[out.len - 1].effect.model.ticket;
         _ = try f.ack(disk, th, try f.answer(th, ticket, "ok"));
     }
-    try t.expectEqual(1, th.position.segment);
+    try t.expectEqual(1, th.store.position.segment);
     try t.expectEqual(1, countSystems(th));
-    try t.expectEqual(null, th.compaction);
-    try t.expectEqual(18, th.usage.input.?);
+    try t.expectEqual(null, th.store.compaction);
+    try t.expectEqual(18, th.store.usage.input.?);
 }
 
 fn sealedDigest(disk: *Disk) ![32]u8 {
@@ -553,16 +553,16 @@ test "cross-segment tool pair and steering survive lost confirmation without reb
     try t.expectEqual(0, countSystems(&th));
     try compact(&disk, &th, 0, "latest summary");
     try t.expectEqual(0, countSystems(&th));
-    try t.expectEqual(1, th.compaction.?.segment);
-    try t.expectEqual(22, th.usage.input.?);
+    try t.expectEqual(1, th.store.compaction.?.segment);
+    try t.expectEqual(22, th.store.usage.input.?);
     const start = try drive(&disk, &th, try f.prompt(&th, null, "read"));
     const call = try startRead(&disk, &th, start[start.len - 1].effect.model.ticket);
     const guide: [32 * 1024]u8 = @splat('g');
     const accepted = try drive(&disk, &th, try f.prompt(&th, null, &guide));
     const entry_id = accepted[1].event.input_accepted.entry;
-    try t.expectEqual(1, th.position.segment);
+    try t.expectEqual(1, th.store.position.segment);
     try t.expectEqual(1, countSystems(&th));
-    try t.expectEqual(27, th.usage.input.?);
+    try t.expectEqual(27, th.store.usage.input.?);
     const prior = try sealedDigest(&disk);
     const config = try drive(&disk, &th, try th.step(.{ .configure = .{ .timestamp = 47, .keep_recent_tokens = 99 } }));
     try t.expectEqual(0, config[0].event.committed.entries.len);
@@ -572,7 +572,7 @@ test "cross-segment tool pair and steering survive lost confirmation without reb
     const query = recorded[recorded.len - 1].effect.discover;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const found = try @import("../env/discovery.zig").discover(th.env.?, io, arena.allocator(), query, 48);
+    const found = try @import("../env/discovery.zig").discover(th.caps.env.?, io, arena.allocator(), query, 48);
     const result = try th.step(.{ .discovered = found });
     const c = result[result.len - 1].effect.commit;
     try t.expectEqual(2, c.position.segment);
@@ -595,13 +595,13 @@ test "cross-segment tool pair and steering survive lost confirmation without reb
     var fresh = try Thread.init(t.allocator, opts);
     defer fresh.deinit();
     try t.expectEqual(0, (try f.restore(&disk, &fresh)).len);
-    try t.expectEqual(29, fresh.usage.input.?);
-    try t.expectEqual(16, fresh.usage.output.?);
-    try t.expectEqualDeep(th.usage, fresh.usage);
+    try t.expectEqual(29, fresh.store.usage.input.?);
+    try t.expectEqual(16, fresh.store.usage.output.?);
+    try t.expectEqualDeep(th.store.usage, fresh.store.usage);
     try t.expectEqual(1, countSystems(&fresh));
-    try t.expectEqual(1, fresh.compaction.?.segment);
-    try t.expectEqual(2, fresh.position.segment);
-    const items = fresh.context.items;
+    try t.expectEqual(1, fresh.store.compaction.?.segment);
+    try t.expectEqual(2, fresh.store.position.segment);
+    const items = fresh.store.context.items;
     try t.expectEqual(6, items.len);
     try t.expectEqualStrings("<summary>\nlatest summary\n</summary>", items[0].user.content[0].text.text);
     try t.expectEqual(call.id, items[2].assistant.content[0].tool_call.id);
@@ -618,17 +618,17 @@ test "a frozen cut at the old end includes a task accepted in the next segment" 
     var th = try f.init();
     defer th.deinit();
     try almostFull(&disk, &th);
-    const old_end = th.position.offset;
+    const old_end = th.store.position.offset;
     const begin = (try th.step(.{ .compact = .{ .timestamp = 50, .keep_recent_tokens = 0 } }))[0].effect.commit;
     const summary = (try f.ack(&disk, &th, begin))[2].effect.model.ticket;
     const task: [32 * 1024]u8 = @splat('n');
     const turn = (try f.ack(&disk, &th, (try f.prompt(&th, "new", &task))[0].effect.commit))[2].event.turn_start;
-    try t.expectEqual(2, th.position.segment);
+    try t.expectEqual(2, th.store.position.segment);
     const issued = try f.ack(&disk, &th, try f.answer(&th, summary, "summary"));
     const req = issued[issued.len - 1].effect.model;
     try t.expectEqual(2, req.items.len);
     try t.expectEqualStrings(&task, req.items[1].user.content[0].text.text);
-    try t.expectEqual(2, th.compaction.?.segment);
+    try t.expectEqual(2, th.store.compaction.?.segment);
     var fresh = try f.init();
     defer fresh.deinit();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -700,7 +700,7 @@ test "unpublished complete history and execution log lines never replay" {
     var fresh = try Thread.init(t.allocator, opts);
     defer fresh.deinit();
     _ = try f.restore(&disk, &fresh);
-    try t.expectEqualStrings("{}", fresh.code_store);
+    try t.expectEqualStrings("{}", fresh.store.code_store);
     try t.expect(std.mem.find(u8, try s.codec.historyBytes(arena.allocator(), fresh.history()), "discarded") == null);
 }
 
@@ -730,7 +730,7 @@ test "lost script receipt, one hundred deliveries, compaction and fork isolate S
         const receipt = c.receipt();
         disk.interrupt = .after_rename;
         try t.expectError(error.OutcomeUnknown, f.ack(&disk, &th, c));
-        try t.expectEqualStrings("{}", th.code_store);
+        try t.expectEqualStrings("{}", th.store.code_store);
         out = try f.load(&disk, &th, try f.uncertain(&th, c));
         const req = out[out.len - 1].effect.model;
         try t.expectEqualStrings("1", req.items[2].tool_result.content[0].text.text);
@@ -739,11 +739,11 @@ test "lost script receipt, one hundred deliveries, compaction and fork isolate S
         _ = try f.ack(&disk, &th, try f.answer(&th, ticket, "saved"));
         break;
     }
-    try t.expectEqualStrings(saved, th.code_store);
+    try t.expectEqualStrings(saved, th.store.code_store);
     var fresh = try Thread.init(t.allocator, opts);
     defer fresh.deinit();
     try t.expectEqual(0, (try f.restore(&disk, &fresh)).len);
-    try t.expectEqualStrings(saved, fresh.code_store);
+    try t.expectEqualStrings(saved, fresh.store.code_store);
 
     const req = (try f.ack(&disk, &fresh, (try f.prompt(&fresh, null, "lookup"))[0].effect.commit))[4].effect.model.ticket;
     out = try execute(&fresh, req, "for(let i=0;i<100;i++) await tools.demo.lookup({i}); return load('count')");
@@ -796,14 +796,14 @@ test "lost script receipt, one hundred deliveries, compaction and fork isolate S
     try t.expectEqual(100, dispatched);
     try t.expect(offset > 100 * payload.len);
     try compact(&disk, &fresh, 0, "lookups complete");
-    try t.expectEqual(1, fresh.context.items.len);
+    try t.expectEqual(1, fresh.store.context.items.len);
     opts.id = .init(101, 8);
     var dest = try Disk.open(io, tmp.dir, opts.id);
     defer dest.deinit();
     var child = try Thread.init(t.allocator, opts);
     defer child.deinit();
     _ = try drive(&dest, &child, try child.forkFrom(&fresh, 70));
-    try t.expectEqualStrings(saved, child.code_store);
+    try t.expectEqualStrings(saved, child.store.code_store);
     const first = (try f.ack(&dest, &child, (try f.prompt(&child, null, "remove"))[0].effect.commit))[4].effect.model.ticket;
     const removed = try drive(&dest, &child, try execute(&child, first, "const n=load('count'); store('count',undefined); return n"));
     const next = removed[removed.len - 1].effect.model;
@@ -812,10 +812,10 @@ test "lost script receipt, one hundred deliveries, compaction and fork isolate S
     var reopened = try Thread.init(t.allocator, opts);
     defer reopened.deinit();
     _ = try f.restore(&dest, &reopened);
-    try t.expectEqualStrings("{}", reopened.code_store);
+    try t.expectEqualStrings("{}", reopened.store.code_store);
     opts.id = f.id;
     var original = try Thread.init(t.allocator, opts);
     defer original.deinit();
     _ = try f.restore(&disk, &original);
-    try t.expectEqualStrings(saved, original.code_store);
+    try t.expectEqualStrings(saved, original.store.code_store);
 }

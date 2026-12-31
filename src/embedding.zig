@@ -135,13 +135,6 @@ pub const Session = struct {
             const data = try wire.read(struct { type: Text, external_tools: []const tools.ToolDefinition, offline_namespaces: []const Text = &.{} }, a, item);
             try self.thread.replaceBindings(data.external_tools, data.offline_namespaces);
             try self.accept(&.{});
-        } else if (std.mem.eql(u8, tag.string, "replace_env")) {
-            const data = try wire.read(struct { type: Text, env: ?Environment }, a, item);
-            try self.accept(try self.thread.replaceEnv(if (data.env) |e| e.describe(&self.fs) else null));
-        } else if (std.mem.eql(u8, tag.string, "cancel_env_change")) {
-            const data = try wire.read(struct { type: Text, ticket: ids.Ticket }, a, item);
-            self.thread.cancelEnvChange(data.ticket);
-            try self.accept(&.{});
         } else {
             const input = try wire.read(kernel.Input, a, item);
             if (input == .tool_result and input.tool_result.image_bytes != null) return error.InvalidMessage;
@@ -197,14 +190,14 @@ test "output allocation failure pauses a consumed input until encoding succeeds"
     const session = try Session.create(allocator.allocator(), fixture);
     defer session.destroy();
     const out = try session.thread.step(.{ .prompt = .{ .timestamp = 1, .content = &.{.{ .text = .{ .text = "once" } }} } });
-    const next = session.thread.sequence.next;
+    const next = session.thread.store.sequence.next;
     allocator.fail_index = allocator.alloc_index;
     try t.expectError(error.OutputPending, session.accept(out));
     try t.expectEqual(0, session.bytes.len);
     try t.expectError(error.OutputPending, session.step("{}"));
     allocator.fail_index = std.math.maxInt(usize);
     try session.retry();
-    try t.expectEqual(next, session.thread.sequence.next);
+    try t.expectEqual(next, session.thread.store.sequence.next);
     try t.expectEqual(1, std.mem.count(u8, session.bytes, "\"type\":\"input_accepted\""));
     try t.expectError(error.NoPendingOutput, session.retry());
 }

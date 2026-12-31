@@ -374,41 +374,6 @@ async function offlineBinding(host) {
   return trace;
 }
 
-async function environment(host) {
-  await host.send(encode({ options: { id, model: "demo/one" } }));
-  const step = input => host.send(encode({ input }));
-  const change = { type: "replace_env", env: { id: "mem", cwd: "/new", writable: true } };
-  const begin = async () => (await step(change)).outputs[0].effect;
-  const found = ({ ticket, binding }) => step({ type: "discovered", timestamp: 2, ticket, binding,
-    result: { type: "found", instructions: [{ path: "/new/AGENTS.md", content: "New guidance" }] } });
-  const stale = await begin();
-  assert.equal(stale.type, "discover");
-  assert.deepEqual(await step(prompt), { error: 4 });
-  await step({ type: "cancel_env_change", ticket: stale.ticket });
-  const active = await begin();
-  assert.notDeepEqual(stale.ticket, active.ticket);
-  assert.deepEqual((await found(stale)).outputs, []);
-  assert.deepEqual(await step(prompt), { error: 4 });
-  assert.deepEqual((await found(active)).outputs, []);
-  const first = await step(prompt);
-  const request = first.outputs.at(-1).effect;
-  assert.equal(request.type, "model");
-  assert(request.instructions.includes("New guidance"));
-  assert(request.tools.some(tool => tool.name === "write"));
-  const remove = { type: "replace_env", env: null };
-  assert.deepEqual(await step(remove), { error: 4 });
-  await step({ type: "model_event", timestamp: 3, ticket: request.ticket,
-    data: { type: "finished", content: [text("Done.")] } });
-  assert.deepEqual((await step(remove)).outputs, []);
-  const second = await step({ ...prompt, requestId: "two", timestamp: 4 });
-  const next = second.outputs.at(-1).effect;
-  assert.equal(next.type, "model");
-  assert(!next.instructions.includes("New guidance"));
-  assert.equal(next.tools?.length ?? 0, 0);
-  await host.send("");
-  return [first, second];
-}
-
 // Close the handle after the summary is durable but before the next reply.
 // Only the saved suffix, summary pointer and Code Mode store survive the restart.
 async function compactedTurn(host) {
@@ -637,7 +602,7 @@ async function outputShapes(host) {
 
   assert(sawEmpty >= 4 && sawEventsOnly >= 6 && sawActionsOnly >= 4 && sawInterleaved >= 1);
   assert(order.some(row => JSON.stringify(row) === JSON.stringify([
-    "event:message_end", "event:tool_start", "effect:tool", "event:tool_start", "effect:tool",
+    "event:message_end", "event:committed", "event:tool_start", "effect:tool", "event:tool_start", "effect:tool",
   ])));
   assert(order.some(row => JSON.stringify(row) === JSON.stringify([
     "event:committed", "effect:cancel", "effect:commit",
@@ -652,7 +617,6 @@ const recording = traceFile ? [] : undefined;
 const hosts = [subprocess(native, true), subprocess(c, false, recording), await reactor(wasm)];
 try {
   assert.deepEqual(await bounds(hosts[1]), await bounds(hosts[2]));
-  assert.deepEqual(await environment(hosts[1]), await environment(hosts[2]));
   let matched = 0;
   const shapes = await outputShapes(hosts[0]);
   for (const host of hosts.slice(1)) assert.deepEqual(await outputShapes(host), shapes);

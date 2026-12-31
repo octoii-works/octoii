@@ -13,7 +13,7 @@ fn fixtureShell(_: *anyopaque, _: std.Io, _: std.mem.Allocator, cmd: api.Command
 
 fn tool(io: std.Io, a: std.mem.Allocator, s: *Session, line: Text) !Text {
     const data = try std.json.parseFromSliceLeaky(struct { file: Text, call: api.Invocation }, a, line, .{});
-    var e = s.thread.env.?;
+    var e = s.thread.caps.env.?;
     if (e.shell) |*shell| shell.exec_fn = fixtureShell;
     const path = "/project/config";
     try e.fs.write.?(e.fs.context, io, path, data.file);

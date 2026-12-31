@@ -213,12 +213,8 @@ fn checkField(spec: V) !void {
     }
     if (eq(u8, kind, "string")) {
         if (spec.object.get("enum")) |values| {
-            try onlyKeys(spec, &(common ++ .{ "enum", "enumNames" }));
+            try onlyKeys(spec, &(common ++ .{"enum"}));
             try checkOptions(values, false);
-            if (spec.object.get("enumNames")) |names| {
-                if (names != .array or names.array.items.len != values.array.items.len) return error.InvalidElicitation;
-                for (names.array.items) |name| if (name != .string or sensitive(name.string)) return error.InvalidElicitation;
-            }
         } else if (spec.object.get("oneOf")) |values| {
             try onlyKeys(spec, &(common ++ .{"oneOf"}));
             try checkOptions(values, true);
@@ -385,7 +381,7 @@ test "host answers must fit the encoded form budget even with shared strings" {
 const selection_form =
     \\{"message":"Choose","requestedSchema":{"type":"object","properties":{
     \\ "single":{"type":"string","oneOf":[{"const":"a","title":"Alpha"}]},
-    \\ "legacy":{"type":"string","enum":["b"],"enumNames":["Beta"]},
+    \\ "plain":{"type":"string","enum":["b"]},
     \\ "many":{"type":"array","items":{"anyOf":[{"const":"a","title":"Alpha"},{"const":"b","title":"Beta"}]},"default":["a"]},
     \\ "list":{"type":"array","minItems":1,"maxItems":1,"items":{"type":"string","enum":["a","b"]}}}}}
 ;
@@ -397,7 +393,7 @@ test "form selections use distinct option values and enforce cardinality" {
     const a = arena.allocator();
     const q = try testQuestion(a, selection_form);
     _ = try q.parseAnswer(a,
-        \\{"single":"a","legacy":"b","many":["b","a"],"list":["b"]}
+        \\{"single":"a","plain":"b","many":["b","a"],"list":["b"]}
     );
     for ([_]Text{
         \\{"single":"Alpha"}
@@ -436,8 +432,6 @@ test "reject malformed or unsupported constraints and sensitive requests before 
         \\{"type":"string","pattern":"^a"}
         ,
         \\{"type":"string","enum":["a","a"]}
-        ,
-        \\{"type":"string","enum":["a"],"enumNames":[]}
         ,
         \\{"type":"string","oneOf":[{"const":"x"}]}
         ,

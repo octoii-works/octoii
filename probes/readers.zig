@@ -142,12 +142,12 @@ test "cancel one reader and destroy its Thread while a sibling uses the same fil
         const model = try oct.ModelRef.parse("demo/one");
         var survivor = try oct.Thread.init(t.allocator, .{ .id = .init(1, 1), .model = model, .env = host.view(if (cancel_file) "/list" else "/read") });
         defer survivor.deinit();
-        var other = try t.io.concurrent(task, .{ survivor.env.?, !cancel_file });
+        var other = try t.io.concurrent(task, .{ survivor.caps.env.?, !cancel_file });
         defer other.cancel(t.io) catch {};
         {
             var stopped = try oct.Thread.init(t.allocator, .{ .id = .init(1, 2), .model = model, .env = host.view(if (cancel_file) "/read" else "/list") });
             defer stopped.deinit();
-            var worker = try t.io.concurrent(task, .{ stopped.env.?, cancel_file });
+            var worker = try t.io.concurrent(task, .{ stopped.caps.env.?, cancel_file });
             defer worker.cancel(t.io) catch {};
             try host.file.blocked.waitTimeout(t.io, timeout);
             try host.dir.blocked.waitTimeout(t.io, timeout);
@@ -173,11 +173,11 @@ test "cancelling skill metadata discovery closes both readers without publishing
     defer arena.deinit();
     const out = try th.step(.{ .prompt = .{ .timestamp = 1, .content = &.{.{ .text = .{ .text = "start" } }} } });
     // Default core discovery skips skill directories completely.
-    const default_reply = try oct.discover(th.env.?, t.io, arena.allocator(), out[0].effect.discover, 2);
+    const default_reply = try oct.discover(th.caps.env.?, t.io, arena.allocator(), out[0].effect.discover, 2);
     try t.expectEqual(0, default_reply.result.found.skills.len);
     try t.expectEqual(0, host.dir.opened);
     host.file = .{};
-    var worker = try t.io.concurrent(oct.extensions.skills.discover, .{ th.env.?, t.io, arena.allocator(), out[0].effect.discover, 2 });
+    var worker = try t.io.concurrent(oct.extensions.skills.discover, .{ th.caps.env.?, t.io, arena.allocator(), out[0].effect.discover, 2 });
     defer _ = worker.cancel(t.io) catch {};
     try host.file.blocked.waitTimeout(t.io, timeout);
     try t.expectError(error.Canceled, worker.cancel(t.io));
@@ -407,7 +407,7 @@ test "missing home, empty working directory and a host without an execution envi
     }
 }
 
-test "cancelling replacement skill discovery keeps the previously installed index" {
+test "cancelling skill discovery releases readers and keeps the previously installed index" {
     if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
     var host: Host = .{};
     defer host.fs.deinit();
@@ -429,12 +429,11 @@ test "cancelling replacement skill discovery keeps the previously installed inde
     try host.write(path, "---\nname: demo\ndescription: Replacement skill\n---\n");
     host.dir.release.set(t.io);
     const next = host.view("/root");
-    const query = (try th.replaceEnv(next))[0].effect.discover;
+    const query: oct.DiscoverRequest = .{ .ticket = .{ .id = @fromBackingInt(99) }, .binding = th.caps.catalog.binding.?, .query = .initial };
     var worker = try t.io.concurrent(oct.extensions.skills.discover, .{ next, t.io, a, query, 4 });
     defer _ = worker.cancel(t.io) catch {};
     try host.file.blocked.waitTimeout(t.io, timeout);
     try t.expectError(error.Canceled, worker.cancel(t.io));
-    th.cancelEnvChange(query.ticket);
     try host.file.check(2);
     try host.dir.check(2);
     const out = try th.step(.{ .prompt = .{ .timestamp = 5, .content = &.{.{ .text = .{ .text = "again" } }} } });
@@ -756,7 +755,7 @@ test "releasing one Thread leaves its sibling's open reader, command and shared 
     var right = shared.bind(&survivor);
     defer right.deinit();
     try right.connect();
-    const target = survivor.env.?;
+    const target = survivor.caps.env.?;
     const reader = try target.fs.openFile(io, a, try target.resolve(a, "data"));
     defer reader.close(io);
     const Job = struct {
@@ -794,7 +793,7 @@ test "releasing one Thread leaves its sibling's open reader, command and shared 
         var left = shared.bind(&retiring);
         defer left.deinit();
         try left.connect();
-        const local = try invoke(a, retiring.env.?, "read", .{ .path = "data" });
+        const local = try invoke(a, retiring.caps.env.?, "read", .{ .path = "data" });
         try t.expectEqualStrings("left", local.output[0].text.text);
         rpc = try io.concurrent(Job.rpc, .{&right});
         for ([_]Text{ "right/running", "rpc" }) |marker| {

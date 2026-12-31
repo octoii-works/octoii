@@ -42,14 +42,14 @@ pub fn main(init: std.process.Init) !void {
                 _ = try publish(gpa, &th, &disk, done);
             }
         }
-        std.debug.print("{d} history bytes in {d} segments\n", .{ total, th.position.segment });
+        std.debug.print("{d} history bytes in {d} segments\n", .{ total, th.store.position.segment });
     } else if (std.mem.eql(u8, mode, "restore")) {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const request = (try th.restore(321))[0].effect.load;
         _ = try th.step(.{ .loaded = try disk.load(arena.allocator(), request) });
         const micros = start.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.toMicroseconds();
-        if (th.context.items.len != 3 or th.history_bytes > 300000 or th.position.segment < 10 or th.status() != .idle) return error.InvalidWindow;
-        std.debug.print("restore {d} us, {d} active history bytes, {d} rows\n", .{ micros, th.history_bytes, th.history().len });
+        if (th.store.context.items.len != 3 or th.store.history_bytes > 300000 or th.store.position.segment < 10 or th.status() != .idle) return error.InvalidWindow;
+        std.debug.print("restore {d} us, {d} active history bytes, {d} rows\n", .{ micros, th.store.history_bytes, th.history().len });
     } else return error.UnknownCase;
 }

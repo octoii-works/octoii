@@ -58,7 +58,7 @@ pub fn withdrawn(config: storage.ThreadConfig, f: Frame, nested: bool) bool {
 }
 
 pub fn revocations(th: anytype, a: Allocator, config: storage.ThreadConfig) ![]const ids.Ticket {
-    const active = th.active orelse return &.{};
+    const active = if (th.phase == .active) th.phase.active else return &.{};
     var tickets: std.ArrayList(ids.Ticket) = .empty;
     if (active.reads) |batch| {
         for (batch.slots) |slot| {
@@ -111,14 +111,14 @@ pub fn checkPath(f: *Frame, seq: *ids.IdSequence) !void {
 }
 
 pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, action: Action) !Change {
-    const active = th.active.?;
+    const active = th.phase.active;
     var rows: std.ArrayList(storage.Entry) = .empty;
     var items: std.ArrayList(msg.Message) = .empty;
     var notices: std.ArrayList(Event) = .empty;
-    const blocks = if (action == .start) action.start.data.message.assistant.content else if (active.provisional) |entry| entry.data.message.assistant.content else try assistant(th.context.items);
+    const blocks = if (action == .start) action.start.data.message.assistant.content else try assistant(th.store.context.items);
     var revoke: []const ids.Ticket = &.{};
     const frame = active.tool;
-    var system = th.system;
+    var system = th.caps.system;
     if (frame) |f| system.instructions = f.instructions;
     var final: ?Result = null;
     var cancel = false;
@@ -146,7 +146,6 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
             .reads = update.batch,
             .launch = update.launch,
             .revoke = revoke,
-            .provisional = !cancel and action != .recover and !th.hooks.before_tool_call and !th.hooks.after_tool_call,
         };
         for (update.batch.slots) |slot| {
             var m: msg.Message = .{ .tool_result = slot.done };
@@ -180,7 +179,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
                 }
                 f.script = null;
                 try notices.append(a, .{ .tool_end = .{ .ticket = f.ticket, .status = r.status } });
-                if (th.hooks.after_tool_call and !cancel and !lost) {
+                if (th.settings.hooks.after_tool_call and !cancel and !lost) {
                     f.stage = .after;
                     f.result = r;
                 } else final = r;
@@ -197,7 +196,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         if (final) |result| {
             var m: msg.Message = .{ .tool_result = result };
             try preview.limit(a, &m.tool_result, preview.maximum);
-            try storage.outputs.stamp(a, &m.tool_result, timestamp, th.output_retention_days);
+            try storage.outputs.stamp(a, &m.tool_result, timestamp, th.settings.output_retention_days);
             const entry: storage.Entry = .{ .turn = active.turn, .timestamp = timestamp, .id = try seq.take(ids.EntryId), .data = .{ .message = m } };
             try rows.append(a, entry);
             try items.append(a, m);
@@ -208,7 +207,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         const call = blocks[cursor].tool_call;
         cursor += 1;
         const kind = th.available().lookup(call.name, false);
-        var f: Frame = .{ .instructions = system.instructions, .ticket = .{ .id = call.id }, .name = call.name, .arguments = call.arguments, .stage = if (th.hooks.before_tool_call) .before else .running, .replay = if (kind) |k| k.replay else .unsafe };
+        var f: Frame = .{ .instructions = system.instructions, .ticket = .{ .id = call.id }, .name = call.name, .arguments = call.arguments, .stage = if (th.settings.hooks.before_tool_call) .before else .running, .replay = if (kind) |k| k.replay else .unsafe };
         if (lost) {
             final = try diagnostic(a, f, .failed, "binding_mismatch", "Original tool binding is unavailable.");
         } else if (cancel) {
@@ -225,16 +224,16 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
     }
 
     try notices.append(a, .{ .step_end = .{ .ticket = active.ticket, .status = if (cancel) .cancelled else if (lost) .failed else .completed } });
-    try rows.appendSlice(a, th.steering.items);
+    try rows.appendSlice(a, th.store.steering.items);
     if (cancel or lost) {
-        const pending = try a.alloc(ids.EntryId, th.steering.items.len);
-        for (th.steering.items, pending) |entry, *slot| slot.* = entry.id;
+        const pending = try a.alloc(ids.EntryId, th.store.steering.items.len);
+        for (th.store.steering.items, pending) |entry, *slot| slot.* = entry.id;
         const end: storage.TurnEnd = .{ .turn = active.turn, .status = if (cancel) .cancelled else .failed, .unprocessed = pending };
         try rows.append(a, .{ .id = try seq.take(ids.EntryId), .turn = active.turn, .timestamp = timestamp, .data = .{ .turn_end = end } });
         return .{ .timestamp = timestamp, .code_store = store, .attachments = attachments, .entries = rows.items, .items = items.items, .end = end, .revoke = revoke, .notices = notices.items };
     }
-    for (th.steering.items) |entry| try items.append(a, entry.data.message);
-    const sections = try system.delta(a, th.system, false);
+    for (th.store.steering.items) |entry| try items.append(a, entry.data.message);
+    const sections = try system.delta(a, th.caps.system, false);
     if (sections.len != 0) try rows.append(a, .{ .timestamp = timestamp, .id = try seq.take(ids.EntryId), .turn = null, .data = .{ .message = .{ .system = .{ .sections = sections } } } });
     return .{ .system = if (sections.len != 0) system else null, .timestamp = timestamp, .code_store = store, .attachments = attachments, .entries = rows.items, .items = items.items, .next = .{ .id = try seq.take(ids.CallId) }, .notices = notices.items };
 }
@@ -253,7 +252,7 @@ pub fn transition(th: anytype, a: Allocator, seq: *ids.IdSequence, f: *Frame, ac
     var final: ?Result = null;
     const lost = action == .recover and !action.recover;
     if (action == .restrict or (action == .recover and !lost and
-        (withdrawn(th.config, f.*, false) or (f.stage == .running and f.replay == .safe and th.config.disabled(f.name)))))
+        (withdrawn(th.settings.config, f.*, false) or (f.stage == .running and f.replay == .safe and th.settings.config.disabled(f.name)))))
         return try diagnostic(a, f.*, .failed, "unavailable", "Tool disabled before dispatch.");
     switch (action) {
         .start, .run_script, .restrict, .rebind => unreachable,
@@ -273,7 +272,7 @@ pub fn transition(th: anytype, a: Allocator, seq: *ids.IdSequence, f: *Frame, ac
         .discovered => |response| {
             const result = response.result;
             f.discovery = null;
-            const update = if (result == .found) @import("../context.zig").merge(a, th.system.instructions, system.instructions, result.found.instructions) catch |err| switch (err) {
+            const update = if (result == .found) @import("../context.zig").merge(a, th.caps.system.instructions, system.instructions, result.found.instructions) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => null,
             } else null;
@@ -285,7 +284,7 @@ pub fn transition(th: anytype, a: Allocator, seq: *ids.IdSequence, f: *Frame, ac
                     try diagnostics.append(a, .{ .severity = .warn, .code = "discovery_failed", .message = "Could not load scoped instructions." });
                     f.result.?.diagnostics = diagnostics.items;
                 }
-                if (th.hooks.after_tool_call) f.stage = .after else final = f.result.?;
+                if (th.settings.hooks.after_tool_call) f.stage = .after else final = f.result.?;
             } else if (update == null) {
                 final = try diagnostic(a, f.*, .failed, "discovery_failed", "Not executed. Could not check scoped instructions.");
             } else if (update.?.unseen) |path| {
@@ -303,9 +302,9 @@ pub fn transition(th: anytype, a: Allocator, seq: *ids.IdSequence, f: *Frame, ac
                 error.OutOfMemory => return err,
                 else => null,
             };
-            if (cancel and th.hooks.after_tool_call) {
+            if (cancel and th.settings.hooks.after_tool_call) {
                 final = try withheld(a, f, result, "hook_failed");
-            } else if ((read or th.hooks.after_tool_call) and !cancel) {
+            } else if ((read or th.settings.hooks.after_tool_call) and !cancel) {
                 f.stage = if (read) .reading else .after;
                 f.result = result;
                 if (r.structured_output != null and f.structured_output == null) f.result = try diagnostic(a, f.*, r.status, "invalid_output", "Invalid structured tool output.");
@@ -337,7 +336,7 @@ pub fn transition(th: anytype, a: Allocator, seq: *ids.IdSequence, f: *Frame, ac
             if (f.stage == .running) {
                 f.cancelling = true;
             } else if (f.result) |result| {
-                final = if (th.hooks.after_tool_call) try withheld(a, f, result, "hook_failed") else result;
+                final = if (th.settings.hooks.after_tool_call) try withheld(a, f, result, "hook_failed") else result;
             } else final = try diagnostic(a, f.*, .cancelled, "cancelled", "Cancelled before dispatch.");
         },
     }
