@@ -62,6 +62,25 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    // Portable ACP v2 wire layer (zero workspace dependencies; tested on Native + WASI).
+    const acp_wire = b.addModule("octoii_acp_wire", .{
+        .root_source_file = b.path("packages/acp/src/wire.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    // Bidirectional ACP v2 runtime (strictly depends only on core + extensions + host).
+    const acp = b.addModule("octoii_acp", .{
+        .root_source_file = b.path("packages/acp/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "octoii_core", .module = core },
+            .{ .name = "octoii_extensions", .module = extensions },
+            .{ .name = "octoii_host", .module = host },
+        },
+    });
+
     const tests = b.step("test", "Run all workspace package and integration tests");
     const bins = b.step("test-bins", "Install tests for a separate target machine");
 
@@ -87,6 +106,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "octoii_extensions", .module = extensions },
                     .{ .name = "octoii_host", .module = host },
                     .{ .name = "octoii_mcp", .module = mcp },
+                    .{ .name = "octoii_acp", .module = acp },
                 },
             }) });
             b.installArtifact(cli);
@@ -181,8 +201,8 @@ pub fn build(b: *std.Build) void {
     });
 
     if (target.result.os.tag == .wasi) {
-        for ([_]*std.Build.Module{ core, extensions, consumer }, [_][]const u8{
-            "octoii-test-core", "octoii-test-extensions", "octoii-test-consumer",
+        for ([_]*std.Build.Module{ core, extensions, acp_wire, consumer }, [_][]const u8{
+            "octoii-test-core", "octoii-test-extensions", "octoii-test-acp-wire", "octoii-test-consumer",
         }) |module, name| {
             const unit = b.addTest(.{ .name = name, .root_module = module });
             unit.stack_size = 4 * 1024 * 1024;
@@ -193,8 +213,8 @@ pub fn build(b: *std.Build) void {
             tests.dependOn(&wasi.step);
         }
     } else {
-        for ([_]*std.Build.Module{ core, extensions, host, mcp, consumer }, [_][]const u8{
-            "octoii-test-core", "octoii-test-extensions", "octoii-test-host", "octoii-test-mcp", "octoii-test-consumer",
+        for ([_]*std.Build.Module{ core, extensions, host, mcp, acp_wire, acp, consumer }, [_][]const u8{
+            "octoii-test-core", "octoii-test-extensions", "octoii-test-host", "octoii-test-mcp", "octoii-test-acp-wire", "octoii-test-acp", "octoii-test-consumer",
         }) |module, name| {
             const unit = b.addTest(.{ .name = name, .root_module = module });
             bins.dependOn(&b.addInstallArtifact(unit, .{}).step);

@@ -52,14 +52,17 @@ octoii/
 │   ├── host/                         # 【无 UI 原生运行时底座，依赖 octoii_core + octoii_extensions】
 │   │   ├── schemas/                  # config.schema.json、project-config.schema.json
 │   │   └── src/                      # root.zig (@import("octoii_host"))、DiskStore、Driver、NativeFS、NativeShell、HTTP、OAuth/Auth、Config 与 tests/
-│   └── mcp/                          # 【独立可选 MCP 客户端，依赖 octoii_core + octoii_host】
-│       ├── schemas/                  # mcp.schema.json、project-mcp.schema.json
-│       └── src/                      # root.zig (@import("octoii_mcp"))、client、config、transport、discovery、modern、elicitation、resources、shared、tests
+│   ├── mcp/                          # 【独立可选 MCP 客户端，依赖 octoii_core + octoii_host】
+│   │   ├── schemas/                  # mcp.schema.json、project-mcp.schema.json
+│   │   └── src/                      # root.zig (@import("octoii_mcp"))、client、config、transport、discovery、modern、elicitation、resources、shared、tests
+│   └── acp/                          # 【双向 ACP v2 协议层与运行时，wire 零依赖，运行时依赖 core + extensions + host】
+│       ├── schemas/                  # acp-v2.schema.json、meta.json（官方 ACP v2 规范快照）
+│       └── src/                      # wire.zig (@import("octoii_acp_wire"))、root.zig (@import("octoii_acp"))、protocol、framing、session_state、transport、client、agent、tests
 ├── apps/
-│   └── cli/                          # 【终端 TUI 前端，装配 core + extensions + host + mcp】
+│   └── cli/                          # 【终端 TUI 前端 + `octoii --acp` 入口，装配 core + extensions + host + mcp + acp】
 │       └── src/                      # main.zig、cli.zig、interaction.zig、login.zig、terminal.zig、tool_report.zig
 ├── docs/                             # 架构、规范、嵌入参考与路线图
-└── probes/                           # 跨宿主与端到端验证套件
+└── probes/                           # 跨宿主与端到端验证套件（含 probes/acp.py）
 ```
 
 依赖方向由 Zig 模块 `.imports` 强制无环：
@@ -71,16 +74,16 @@ octoii/
       extensions ─┘     │                      │
          ▲              │                      │
          └─────── packages/host ◄── packages/mcp
-                        ▲                      ▲
-                        └────────┬─────────────┘
-                              apps/cli
+                    ▲       ▲                  ▲
+      packages/acp ─┘       └────────┬─────────┘
+     (双向 ACP v2，wire 零依赖)      apps/cli
 ```
 
 ---
 
 ## 三、多端与双向 ACP v2 演进蓝图
 
-在已落地的 Monorepo 分层之上，后续将扩展 **双向 ACP v2** 与多端原生应用，保持严格单向依赖：
+在已落地的 Monorepo 分层与 `packages/acp` 双向 ACP v2 协议层之上，后续将扩展原生移动端与桌面端应用，保持严格单向依赖：
 
 ```text
                  packages/core  (独立发行：Zig / C ABI / WASI)

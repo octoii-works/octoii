@@ -9,7 +9,7 @@ Use **Zig 0.17.1**. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/SPEC.
 - Never dispatch tools from a partial model response. Apply identical admission checks to direct tool calls and nested Code Mode subcalls. External tools are accessible only through Code Mode (`execute`, QuickJS-ng).
 - Commit and confirm state before publishing dependent effects or dispatching tools. Reconcile uncertain commits before retrying; never blindly replay unsafe external effects.
 - Keep optional capabilities (such as `skills` and `heuristics`) in `packages/extensions/` (opt-in, default off) without adding fields to `Thread`. Keep zero legacy shims, zero dead code, and zero historical compatibility layers.
-- Keep dependencies strictly acyclic (`packages/core` <- `packages/extensions` <- `packages/host` <- `packages/mcp` <- `apps/cli`). Keep C dependencies declared only once in `packages/core/build.zig.zon` and avoid Rust. Prefer Zig std and minimal C dependencies via `b.addTranslateC`.
+- Keep dependencies strictly acyclic (`packages/core` <- `packages/extensions` <- `packages/host` <- `{packages/mcp, packages/acp}` <- `apps/cli`; `packages/acp`'s `octoii_acp_wire` sub-module has zero workspace dependencies). Keep C dependencies declared only once in `packages/core/build.zig.zon` and avoid Rust. Prefer Zig std and minimal C dependencies via `b.addTranslateC`.
 
 ## Zig and Ownership
 

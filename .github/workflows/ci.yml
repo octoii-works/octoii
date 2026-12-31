@@ -73,6 +73,8 @@ jobs:
           python3 probes/oauth.py
       - name: Check native CLI, recovery and MCP against offline fixtures
         run: python3 probes/cli.py
+      - name: Check bidirectional ACP v2 stdio agent against offline fixtures
+        run: python3 probes/acp.py zig-out/bin/octoii
       - name: Compare installed schemas with offline CLI validation
         if: runner.os == 'Linux'
         run: |
@@ -95,5 +97,7 @@ jobs:
           "$RUNNER_TEMP/musl/bin/octoii-test-extensions"
           "$RUNNER_TEMP/musl/bin/octoii-test-host"
           "$RUNNER_TEMP/musl/bin/octoii-test-mcp"
+          "$RUNNER_TEMP/musl/bin/octoii-test-acp-wire"
+          "$RUNNER_TEMP/musl/bin/octoii-test-acp"
           "$RUNNER_TEMP/musl/bin/octoii-test-cli"
           "$RUNNER_TEMP/musl/bin/octoii-test-consumer"

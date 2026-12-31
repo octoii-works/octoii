@@ -4,6 +4,7 @@ const oct = @import("octoii_core");
 const ext = @import("octoii_extensions");
 const host = @import("octoii_host");
 const mcp = @import("octoii_mcp");
+const acp = @import("octoii_acp");
 const cli = @import("cli.zig");
 const terminal = @import("terminal.zig");
 const oauth_login = @import("login.zig");
@@ -686,6 +687,47 @@ fn checkConfig(init: std.process.Init) !void {
     try cli.write(io, "Configuration valid. No credentials checked or services started.\n");
 }
 
+fn runAcp(init: std.process.Init, opts: cli.Options) !void {
+    const io = init.io;
+    const a = init.arena.allocator();
+    const home = init.environ_map.get("HOME") orelse return error.MissingHome;
+    if (!std.fs.path.isAbsolute(home)) return error.InvalidHome;
+    const home_dir = try Dir.openDirAbsolute(io, home, .{});
+    defer home_dir.close(io);
+    const user = try home_dir.createDirPathOpen(io, ".octoii", .{ .permissions = .fromMode(0o700), .open_options = .{ .follow_symlinks = false } });
+    defer user.close(io);
+    if ((try user.stat(io)).permissions.toMode() & 0o077 != 0) return error.InsecureHome;
+    const threads = try user.createDirPathOpen(io, "threads", .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true, .follow_symlinks = false } });
+    defer threads.close(io);
+
+    const user_cfg = try cfg.readOptional(a, io, user, "config.json");
+    const config = try cfg.parse(a, user_cfg, "{}");
+
+    var http_client: std.http.Client = .{ .allocator = init.gpa, .io = io };
+    defer http_client.deinit();
+
+    var stdio: acp.StdioTransport = undefined;
+    stdio.initStdio(io);
+
+    var agent = acp.Agent.init(.{
+        .gpa = init.gpa,
+        .io = io,
+        .transport = stdio.transport(),
+        .user_dir = user,
+        .threads_dir = threads,
+        .home = home,
+        .environ_map = init.environ_map,
+        .config = config,
+        .http_client = &http_client,
+        .allow_shell = opts.shell,
+        .skills = opts.skills,
+        .heuristics = opts.heuristics,
+        .model_override = opts.model,
+    });
+    defer agent.deinit();
+    try agent.serve();
+}
+
 fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void {
     const io = init.io;
     const a = init.arena.allocator();
@@ -698,6 +740,7 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
     }
     if (args.len == 1 and eq(u8, args[0], "--check-config")) return checkConfig(init);
     const opts = try cli.parse(args);
+    if (opts.acp) return runAcp(init, opts);
     report.verbose = opts.verbose;
     report.interactive = !opts.print;
     const tty = try Io.File.stdin().isTty(io);

@@ -9,8 +9,10 @@ pub const help =
     \\Octoii — coding agent
     \\
     \\Usage: octoii [-p [--json]] [-m provider/model] [-c | -r [id]] [--shell] [--project-mcp] [--skills] [--heuristics] [prompt]
+    \\       octoii --acp [-m provider/model] [--shell] [--skills] [--heuristics]
     \\       octoii --list-providers | --check-config | --help | --version
     \\
+    \\  --acp        Run as a stdio ACP v2 agent (NDJSON on stdin/stdout).
     \\  --list-providers  List built-in connection presets offline.
     \\  --check-config  Validate user and project JSON files offline, including MCP.
     \\
@@ -31,6 +33,7 @@ pub const help =
 ;
 
 pub const Options = struct {
+    acp: bool = false,
     print: bool = false,
     json: bool = false,
     verbose: bool = false,
@@ -53,7 +56,7 @@ pub fn parse(args: []const Text) !Options {
         if (literal or !std.mem.startsWith(u8, arg, "-")) {
             if (opts.task != null) return error.MultiplePrompts;
             opts.task = arg;
-        } else if (eq(u8, arg, "--")) literal = true else if (eq(u8, arg, "-p")) opts.print = true else if (eq(u8, arg, "--json")) opts.json = true else if (eq(u8, arg, "--verbose")) opts.verbose = true else if (eq(u8, arg, "--project-mcp")) opts.project_mcp = true else if (eq(u8, arg, "--skills")) opts.skills = true else if (eq(u8, arg, "--heuristics")) opts.heuristics = true else if (eq(u8, arg, "--shell")) opts.shell = true else if (eq(u8, arg, "-c")) opts.latest = true else if (eq(u8, arg, "-r")) {
+        } else if (eq(u8, arg, "--")) literal = true else if (eq(u8, arg, "--acp")) opts.acp = true else if (eq(u8, arg, "-p")) opts.print = true else if (eq(u8, arg, "--json")) opts.json = true else if (eq(u8, arg, "--verbose")) opts.verbose = true else if (eq(u8, arg, "--project-mcp")) opts.project_mcp = true else if (eq(u8, arg, "--skills")) opts.skills = true else if (eq(u8, arg, "--heuristics")) opts.heuristics = true else if (eq(u8, arg, "--shell")) opts.shell = true else if (eq(u8, arg, "-c")) opts.latest = true else if (eq(u8, arg, "-r")) {
             if (opts.pick or opts.id != null) return error.ConflictingResume;
             if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "-")) {
                 i += 1;
@@ -66,6 +69,7 @@ pub fn parse(args: []const Text) !Options {
             opts.model = args[i];
         } else return error.UnknownArgument;
     }
+    if (opts.acp and (opts.print or opts.json or opts.latest or opts.pick or opts.id != null or opts.task != null)) return error.ConflictingAcpMode;
     if (opts.json and !opts.print) return error.JsonRequiresPrint;
     if (opts.latest and (opts.pick or opts.id != null)) return error.ConflictingResume;
     if (opts.print and opts.pick) return error.MissingThreadId;
@@ -278,6 +282,10 @@ test "argument conflicts, literal prompts and scoped overrides" {
     try t.expectError(error.ConflictingResume, parse(&.{ "-r", "-c" }));
     try t.expectError(error.MissingThreadId, parse(&.{ "-r", "-p" }));
     try t.expectError(error.JsonRequiresPrint, parse(&.{"--json"}));
+    try t.expect((try parse(&.{ "--acp", "--shell", "--skills", "--heuristics", "-m", "demo/a" })).acp);
+    try t.expectError(error.ConflictingAcpMode, parse(&.{ "--acp", "-p", "task" }));
+    try t.expectError(error.ConflictingAcpMode, parse(&.{ "--acp", "-c" }));
+    try t.expectError(error.ConflictingAcpMode, parse(&.{ "--acp", "task" }));
     try t.expectEqualStrings("-p", (try parse(&.{ "-m", "demo/a/b", "--", "-p" })).task.?);
 }
 

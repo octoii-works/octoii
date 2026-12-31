@@ -20,9 +20,10 @@
 - [x] 同步更新顶层 `build.zig`、`.github/workflows/ci.yml` 与全部探针路径。
 
 ### 2. 双向 ACP v2 协议层（`packages/acp`）
-- [ ] 基于 **ACP v2** 设计并实现独立的 `packages/acp` 协议编解码与状态映射（零旧版本兼容包袱）。
-- [ ] **Agent 侧**：将 Octoii `core` + `host` + `extensions` 暴露为标准 ACP v2 Agent（会话、流式增量、工具进度/Diff、权限审批、取消、客户端代理 `ExecutionEnv`）。
-- [ ] **Client 侧**：使 Octoii 多端前端可通过 ACP v2 连接 Octoii 远端/本地守护进程及外部 ACP v2 Agent。
+- [x] 基于官方 **ACP v2** schema（`packages/acp/schemas/acp-v2.schema.json`，严格 `protocolVersion = 2`，拒绝非 2 返回 `-32022`）实现纯便携编解码、有界 NDJSON 帧与状态投影（`octoii_acp_wire`，Native + WASI）。
+- [x] **Agent 侧（2A）**：将 Octoii `core` + `host` + `extensions` 暴露为标准 ACP v2 Agent（`octoii --acp`，覆盖会话生命周期、非阻塞 `session/prompt`、流式 `session/update`、内置工具、`idempotencyKey`、运行中 Steering/配置切换、`session/cancel` 与 `session/resume` 回放）。
+- [x] **Client 侧（2A）**：提供双向 `Client`（支持 `MemoryTransport`、`StdioTransport`、`ChildProcessTransport`、流式状态投影与反向权限/表单回调），完成 `Client <-> Agent` 闭环测试与 `probes/acp.py` 端到端校验。
+- [ ] **阶段 2B 扩展**：CLI Client 模式（`octoii connect`）、权限审批拦截（`session/request_permission`）、MCP Elicitation、会话 `mcpServers` 透传与认证扩展能力（`auth/*`）。
 
 ### 3. 多端原生应用与 FFI 绑定
 - [ ] `bindings/swift`（XCFramework）与 `bindings/kotlin`（Android JNI），复用 `packages/core` C ABI v3 与 `packages/acp`。

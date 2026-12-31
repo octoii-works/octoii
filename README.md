@@ -10,7 +10,8 @@ The core runtime is a single pure state machine (`Thread`) with zero ambient I/O
 - **Optional Extensions** (`packages/extensions/`): Strictly opt-in modules depending only on `octoii_core` (`skills.zig` for `SKILL.md` discovery; `heuristics.zig` for model-curated workspace heuristics).
 - **Native Host Runtime** (`packages/host/`): Headless `std.Io` runtime depending on `octoii_core` + `octoii_extensions` (`DiskStore`, `Driver`, `NativeFS`, `NativeShell`, HTTP/SSE provider, OAuth/API-key credential store, config parser, and config JSON Schemas).
 - **Optional MCP Client** (`packages/mcp/`): Standalone MCP client (`2025-11-25` stateful & `2026-07-28` stateless) depending on `octoii_core` + `octoii_host`, with MCP JSON Schemas.
-- **Terminal CLI** (`apps/cli/`): Interactive terminal frontend assembling `core`, `extensions`, `host`, and `mcp`.
+- **Bidirectional ACP v2 Layer** (`packages/acp/`): Pure portable ACP v2 wire/framing/projection module (`octoii_acp_wire`, tested on Native & WASI) plus bidirectional `Client` and `Agent` (`octoii_acp`, depending only on `octoii_core` + `octoii_extensions` + `octoii_host`). Official ACP v2 schemas live in `packages/acp/schemas/`.
+- **Terminal CLI & ACP Entry** (`apps/cli/`): Interactive terminal frontend and `octoii --acp` stdio ACP v2 agent assembling `core`, `extensions`, `host`, `mcp`, and `acp`.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/SPEC.md](docs/SPEC.md), [docs/EMBEDDING.md](docs/EMBEDDING.md), and [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -56,6 +57,10 @@ octoii --check-config
 # Interactive session (shell, project MCP, skills, heuristics are all opt-in)
 octoii
 octoii --shell --project-mcp --heuristics
+
+# Run as a stdio ACP v2 agent (NDJSON over stdin/stdout)
+octoii --acp
+octoii --acp --shell --skills --heuristics
 
 # One-shot prompt / JSONL output / continue latest thread in cwd
 octoii -p "Summarize build.zig"

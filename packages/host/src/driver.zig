@@ -98,7 +98,30 @@ pub const External = struct {
     call: *const fn (*anyopaque, Io, A, tools.Invocation, u64) anyerror!tools.ToolResult,
 };
 
-pub const Control = union(enum) { configure: kernel.ConfigPatch, prompt: Text, cancel, compact, model: Text, progress: tools.Progress };
+pub const PromptControl = struct {
+    prompt: kernel.Prompt,
+    done: *Io.Event,
+    receipt: ?core.Receipt = null,
+    rejected: ?core.InputError = null,
+    err: ?anyerror = null,
+};
+
+pub const ConfigureControl = struct {
+    patch: kernel.ConfigPatch,
+    done: *Io.Event,
+    err: ?anyerror = null,
+};
+
+pub const Control = union(enum) {
+    configure: kernel.ConfigPatch,
+    configure_request: *ConfigureControl,
+    prompt: Text,
+    prompt_request: *PromptControl,
+    cancel,
+    compact,
+    model: Text,
+    progress: tools.Progress,
+};
 
 pub const Models = struct {
     context: *anyopaque,
@@ -124,6 +147,10 @@ const Env = core.ExecutionEnv;
 
 // A steering commit may invalidate any slice in the outstanding request.
 // Copy the typed request directly, including opaque provider JSON.
+pub fn cloneOutputs(a: A, out: []const Output) ![]const Output {
+    return snapshot(a, out);
+}
+
 fn snapshot(a: A, value: anytype) !@TypeOf(value) {
     const T = @TypeOf(value);
     if (T == Text) return a.dupe(u8, value);
@@ -143,7 +170,12 @@ fn snapshot(a: A, value: anytype) !@TypeOf(value) {
             inline else => |v, tag| return @unionInit(T, @tagName(tag), try snapshot(a, v)),
         },
         .optional => return if (value) |v| try snapshot(a, v) else null,
-        .bool, .int, .float, .@"enum" => return value,
+        .array => |arr| {
+            var copy: T = undefined;
+            for (0..arr.len) |i| copy[i] = try snapshot(a, value[i]);
+            return copy;
+        },
+        .bool, .int, .float, .@"enum", .void => return value,
         else => @compileError("Unsupported request field: " ++ @typeName(T)),
     }
 }
@@ -446,7 +478,8 @@ pub const Driver = struct {
 
     // Resolve only storage effects here. The caller consumes the resulting
     // events and any dependent effects exactly once.
-    fn control(self: *Driver, th: *kernel.Thread, input: Input) ![]const Output {
+    pub fn control(self: *Driver, th: *kernel.Thread, input: Input) ![]const Output {
+        if (self.notifying) return error.Busy;
         var arena = Arena.init(self.gpa);
         defer arena.deinit();
         var out = try th.step(input);
@@ -456,6 +489,73 @@ pub const Driver = struct {
             out = try th.step(try self.storageInput(arena.allocator(), e));
         }
         return out;
+    }
+
+    pub const AcceptResult = union(enum) {
+        accepted: struct { receipt: core.Receipt, out: []const Output },
+        rejected: core.InputError,
+    };
+
+    /// Drives ONLY `.load` effects (never `.commit`, `.model`, `.tool`, or
+    /// `.discover`) so hosts can load persisted thread state and history to
+    /// validate cursors/options before committing any side effects.
+    pub fn loadOnly(self: *Driver, th: *kernel.Thread, initial: []const Output) ![]const Output {
+        if (self.notifying) return error.Busy;
+        var arena = Arena.init(self.gpa);
+        defer arena.deinit();
+        var out = initial;
+        while (out.len == 1 and out[0] == .effect and out[0].effect == .load) {
+            out = try th.step(try self.storageInput(arena.allocator(), out[0].effect));
+        }
+        return out;
+    }
+
+    /// Resolves pending `.load` and `.commit` storage barriers (never dispatching
+    /// `.model`, `.tool`, `.hook`, `.timer`, or `.discover`) so callers can apply
+    /// post-restore `.configure` patches at a clean `exchange == .none` boundary.
+    pub fn settleStorage(self: *Driver, th: *kernel.Thread, initial: []const Output) ![]const Output {
+        if (self.notifying) return error.Busy;
+        var arena = Arena.init(self.gpa);
+        defer arena.deinit();
+        var out = initial;
+        while (true) {
+            var storage_eff: ?core.Effect = null;
+            for (out) |item| {
+                if (item == .effect and (item.effect == .load or item.effect == .commit)) {
+                    if (storage_eff != null) return error.UnexpectedEffect;
+                    storage_eff = item.effect;
+                }
+            }
+            const eff = storage_eff orelse break;
+            out = try th.step(try self.storageInput(arena.allocator(), eff));
+        }
+        return out;
+    }
+
+    /// Drives initial discovery/lookup/commit effects for a prompt until the
+    /// kernel emits `input_accepted` or `input_rejected`, without starting
+    /// model or tool execution yet.
+    pub fn acceptPrompt(self: *Driver, th: *kernel.Thread, p: kernel.Prompt) !AcceptResult {
+        if (self.notifying) return error.Busy;
+        var arena = Arena.init(self.gpa);
+        defer arena.deinit();
+        var out = try th.step(.{ .prompt = p });
+        while (out.len == 1 and out[0] == .effect) {
+            const e = out[0].effect;
+            if (e == .load or e == .commit) {
+                out = try th.step(try self.storageInput(arena.allocator(), e));
+            } else if (e == .discover) {
+                const env = th.caps.env orelse return error.MissingEnvironment;
+                const found = try self.runDiscovery(env, arena.allocator(), e.discover);
+                out = try th.step(.{ .discovered = found });
+            } else break;
+        }
+        for (out) |item| if (item == .event) switch (item.event) {
+            .input_accepted => |receipt| return .{ .accepted = .{ .receipt = receipt, .out = out } },
+            .input_rejected => |failure| return .{ .rejected = failure },
+            else => {},
+        };
+        return error.InputRejected;
     }
 
     pub fn configure(self: *Driver, th: *kernel.Thread, selection: @FieldType(Input, "configure")) !void {
@@ -523,6 +623,39 @@ pub const Driver = struct {
                 } else {
                     for (out) |item| if (item == .effect) return out;
                     for (out) |item| try self.notify(item.event);
+                }
+            },
+            .configure_request => |req| {
+                defer req.done.set(self.io);
+                const out = self.control(th, .{ .configure = req.patch }) catch |err| {
+                    req.err = err;
+                    return err;
+                };
+                if (jobs) |pending| {
+                    if (task.? == .hook) for (out) |item| {
+                        if (item == .effect and item.effect == .cancel and
+                            std.meta.eql(item.effect.cancel, task.?.hook.call.ticket)) return out;
+                    };
+                    try self.siblings(th, pending, out);
+                } else {
+                    for (out) |item| if (item == .effect) return out;
+                    for (out) |item| try self.notify(item.event);
+                }
+            },
+            .prompt_request => |req| {
+                defer req.done.set(self.io);
+                const out = self.control(th, .{ .prompt = req.prompt }) catch |err| {
+                    req.err = err;
+                    return err;
+                };
+                for (out) |item| {
+                    if (item != .event) return error.UnexpectedEffect;
+                    try self.notify(item.event);
+                    switch (item.event) {
+                        .input_accepted => |receipt| req.receipt = receipt,
+                        .input_rejected => |failure| req.rejected = failure,
+                        else => {},
+                    }
                 }
             },
             .progress => |update| {
